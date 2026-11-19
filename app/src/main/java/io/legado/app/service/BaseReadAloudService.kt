@@ -849,6 +849,107 @@ abstract class BaseReadAloudService : BaseService(),
         private set
     protected var isAutoSwitchingChapter = false
 
+    /**
+     * 11-19（真机 13:18:36 / 13:23:15 两连跳章的真根因）：自动切章保护窗口。
+     *
+     * 现场：`nextChapter()` 切章后调 `resumeReadAloud()`——它只发状态、**不重建
+     * contentList**。真正重建段表的路径是 `IntentAction.play → newReadAloud()`。
+     * 于是切章后存在一个窗口：章节已换、段表还是**上一章的**，而上一章段表末尾
+     * 那个 `" "` 是章末标记 → 它一播完就 STATE_ENDED → `updateNextPos` 又判章末
+     * → 再跳一章。日志铁证：13:18:36.144 跳第4章，36.397 打出「章节末尾静音占位符」
+     * 那次播的正是**上一章的空标记**（该时刻并未重建段表），36.652 又跳第5章。
+     *
+     * 修法（方案 A）：切章期间置 true；`updateNextPos` 走到末段时若仍在窗口内，
+     * 不判章末、不跳章，而是**主动重建段表**（把 play 意图发给自己）再接着念。
+     * 保护期有上限（[CHAPTER_SWITCH_GUARD_MAX_WAIT_MS]），源站真给不出正文时
+     * 不无限空转。
+     */
+    @Volatile
+    protected var chapterSwitchGuardUntilMs = 0L
+
+    /**
+     * 段表（contentList）**实际来自**哪一章（0 基；-1 = 还没建过）。
+     *
+     * 11-19 18:2x 真机复发后补：原判「段表是否旧」用的是 `textChapter`，
+     * 但 [newReadAloud] 是**先**把 `textChapter` 赋成新章，**后**（跨过
+     * saveTtsTextJson 的文件 IO）才重建 contentList。真机 18:21:30 实证：
+     * 第8章末尾的空标记播完 → STATE_ENDED → 此时 textChapter 已是第9章、
+     * contentList 还是第8章的 → isContentListStale() 判「段表没旧」→ 放行
+     * 章末判定 → 第9章整章被跳（30.005 跳9、30.727 又跳10，两次只隔 0.7s，
+     * 且「切章保护」一行都没打）。故改为记录「段表自己属于第几章」，
+     * 与 textChapter 解耦——段表真被换掉那一刻才更新。
+     */
+    @Volatile
+    protected var contentListChapterIndex = -1
+
+    /** 切章保护内已重发的次数（仅用于日志，上限由时间窗控制） */
+    @Volatile
+    private var chapterSwitchRetryCount = 0
+
+    protected fun beginChapterSwitchGuard() {
+        chapterSwitchGuardUntilMs = System.currentTimeMillis() + CHAPTER_SWITCH_GUARD_MAX_WAIT_MS
+    }
+
+    /** 段表所属章节是否**已经不是**当前正在读的章节（即 pg 表没跟上切章） */
+    private fun isContentListStale(): Boolean {
+        val built = contentListChapterIndex
+        if (built < 0) return false
+        // 必须用「段表建于第几章」，不能用 textChapter：后者在 newReadAloud 里
+        // 先于 contentList 更新，会把这个窗口误判成「段表已跟上」（18:21 真机实证）。
+        return built != ReadBook.durChapterIndex
+    }
+
+    /**
+     * 切章窗口内的自愈：段表没跟上就重建（发 play 意图走 newReadAloud）。
+     *
+     * 为什么不用 `ReadBook.readAloud()`：它有一道 `textChapter.isCompleted` 门槛，
+     * 新章还在排版时**静默不播**——那样窗口内没人再触发，会卡成无声。
+     * 这里直接发 play 意图，`newReadAloud` 自己能处理「排版未完成」：
+     * pages 为空就等、已排好一部分就先用着，播出后再走正常流程。
+     */
+    protected fun tryRebuildAfterChapterSwitch(): Boolean {
+        if (chapterSwitchGuardUntilMs <= 0L) return false
+        if (System.currentTimeMillis() > chapterSwitchGuardUntilMs) {
+            chapterSwitchGuardUntilMs = 0L
+            chapterSwitchRetryCount = 0
+            AppLog.putDebug("切章保护超时，段表仍未跟上，按原逻辑判章末")
+            return false
+        }
+        if (!isContentListStale()) {
+            // 段表已跟上（newReadAloud 跑过了），解除保护，正常继续
+            chapterSwitchGuardUntilMs = 0L
+            chapterSwitchRetryCount = 0
+            return false
+        }
+        chapterSwitchRetryCount++
+        AppLog.putDebug(
+            "切章保护：段表仍属于第${contentListChapterIndex + 1}章" +
+                "（当前第${ReadBook.durChapterIndex + 1}章），拦截本次章末判定，" +
+                "等段表跟上（第 $chapterSwitchRetryCount 次）"
+        )
+        // 不立刻补发 play：切章时 UI 的 curPageChanged 往往已经发过一次 play，
+        // newReadAloud 跑在 IO 协程里、比这边慢一点点。此刻再发一次会与它互相
+        // 取消（play 一进来就 cancel synthesisTask / playIndexJob），既可能重复
+        // 合成也可能两边都没播成。故先等一拍，确认仍没跟上再补发。
+        lifecycleScope.launch(Dispatchers.Main) {
+            delay(400L)
+            if (chapterSwitchGuardUntilMs > 0L &&
+                System.currentTimeMillis() <= chapterSwitchGuardUntilMs &&
+                isContentListStale()
+            ) {
+                AppLog.putDebug(
+                    "切章保护：${CHAPTER_SWITCH_GUARD_RETRY_MS}ms 后段表仍未跟上，补发重播"
+                )
+                // 直接发 play 意图：绕过 ReadBook.readAloud 的 isCompleted 门槛，
+                // 落点=新章首页段 0（newReadAloud 自己能等 pages 就位）
+                ReadAloud.play(appCtx, play = true, pageIndex = 0, startPos = 0)
+            } else if (!isContentListStale()) {
+                AppLog.putDebug("切章保护：段表已跟上，恢复正常播放")
+            }
+        }
+        return true
+    }
+
     // AI预分析下一首BGM
     internal var pendingNextBgmIndex: Int = -1
     private var lastBgmAnalysisTime: Long = 0L
@@ -1978,6 +2079,9 @@ abstract class BaseReadAloudService : BaseService(),
                 .filter { it.isNotEmpty() }
                 .toMutableList()
                 .apply { add(" ") }
+            // 段表真正换成了新章的内容，才把「段表属于第几章」跟着更新
+            //（必须在赋值之后：isContentListStale 靠它区分「章节已换、段表没换」）
+            contentListChapterIndex = textChapter.chapter.index
             // 换了内容就作废上一轮的分析任务：段落索引已指向新内容，
             // 继续跑会把旧章节的结果写进新章节的记录文件
             clearAiEffectRuntime()
