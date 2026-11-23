@@ -1747,8 +1747,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         // 与算合成进度）。只在段切换时写一次，不是定时写；失败静默。
                         // segText=本段正文前 60 字，UTTS 靠它匹配日志卡片（日志无段号字段）。
                         io.legado.app.help.ReadProgressFile.report(
-                            ReadBook.durChapterIndex, nowSpeak, contentList.size,
-                            contentList.getOrNull(nowSpeak).orEmpty()
+                            ReadBook.durChapterIndex, nowSpeak, speakTotalSegs,
+                            contentList.getOrNull(nowSpeak).orEmpty(),
+                            // 11-23 21:5x：书名/章名与段表同源（黄条指错书的根治）。
+                            // bookName 来自 readAloudBookName（与 textChapter 同一次快照，
+                            // bookUrl 对不上时为空串=UTTS 不显示黄条）；chapterTitle 就是
+                            // 本服务段表所属那一章的标题，不再让读方另读 ReadBook.curTextChapter。
+                            readAloudBookName,
+                            textChapter?.title ?: textChapter?.chapter?.title ?: "",
                         )
                         lastNowSpeak = nowSpeak
                         lastProgressHeartbeatMs = System.currentTimeMillis()
