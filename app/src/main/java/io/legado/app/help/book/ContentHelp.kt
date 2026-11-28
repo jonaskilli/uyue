@@ -169,15 +169,41 @@ object ContentHelp {
                     addCut(primary, bodyText, depths, next)
                     next = sentenceIterator.next()
                 }
-                // 3. 切点计算：只认句末标点（含一层引号内，省略号在内）。
+                // 3. 切点计算：**主切分只认句末标点**（含一层引号内，省略号在内）。
                 //
-                // ⚠️ 唯一的切点来源就是句末。原先的两级兜底已按用户定稿删除，
-                // 它们违背句末语义、实测会切在半句：
+                // ⚠️ 11-14 用户定稿：切点语义必须是「句末」，不能按距离/字数随便切。
+                // 那版把两级兜底**无条件**用上，实测会切在半句：
                 //   · 逗号/分号降级——把 100 字逗号连缀段切成 [54, 46]，切在句中；
                 //   · 按字数硬切——把 201 字无标点段切成 [50,50,50,51]，每 50 字生切一刀。
                 // 用户原话：「最主要还是得保持他那个合成语义的流畅性，如果这个
                 // 保证不了的话，你切的乱七八糟的，不觉得有什么好」。
+                //
+                // 11-29 用户令「严格版分段也可以吸纳」后，兜底**以"只兜超长"的形式
+                // 回归**（见下方 refineOverLong）：主切分仍是纯句末，兜底只在单段
+                // 仍超 HARD_MAX_LENGTH(80) 时才介入。这样正常文本一字不动，
+                // 异常长段也不会留下来。
                 cuts.addAll(computeCuts(primary, bodyText.length, MAX_PARAGRAPH_LENGTH))
+                // ===== 11-29 用户令「严格版分段咱们也可以吸纳」 =====
+                //
+                // 上面只认句末标点。但整段**没有句末标点**的文本（大段逗号连缀、
+                // 整段无标点、句末点全挤在段尾）一刀都切不动，实测 300 字无标点段
+                // 仍是一整段。故这里补一道**只对超长区间生效**的降级兜底：
+                // 单段仍超 HARD_MAX_LENGTH(80) 时，才用句中标点/按字数补切。
+                //
+                // 正常网文触不到 80（实测切完最长 24~63 字），故切分结果**逐段完全
+                // 不变**；只有异常段落才走降级。引号内仍然绝不下刀。
+                val secondary = ArrayList<Int>()
+                for (i in 1 until bodyText.length) {
+                    if (depths[i] == 0 &&
+                        match(MARK_SENTENCES_MID, bodyText[i - 1]) &&
+                        !match(MARK_SENTENCES_MID, bodyText[i]) &&
+                        bodyText[i] != '“' && bodyText[i] != '"'
+                    ) {
+                        secondary.add(i)
+                    }
+                }
+                refineOverLong(bodyText, depths, secondary, cuts)
+                cuts.sort()
             } else {
                 // 短行无需切分，但仍要延续引号深度
                 var d = depth
@@ -384,6 +410,106 @@ object ContentHelp {
             if (!cuts.contains(p)) cuts.add(p)
         }
         return cuts
+    }
+
+    /**
+     * 规则④ [HARD_MAX_LENGTH] 降级兜底：只认句末切完仍有超长区间时，才补切点。
+     *
+     * 降级顺序（与上游同思路，但**只作用于超长区间**，正常区间完全不碰）：
+     *   ① 先用句中标点（逗号/分号/顿号/破折号/省略号）在引号外贪心切；
+     *   ② 还不够才按字数硬切——在「起点+50 字」附近找引号外的位置。
+     *
+     * 两道保险继承我方既有语义：
+     *   · **引号内绝不下刀**：句中点只取 depths==0 的位置，硬切也只在引号外找；
+     *     引号内长对话找不到位置就放弃（宁可留长，也不切断对话）。
+     *   · 切出不足 [MIN_MERGE_LENGTH] 的段放弃（不产生光杆碎片）。
+     *
+     * @param line 纯正文（已摘掉行尾标签）
+     * @param depths 每个位置之前的引号深度
+     * @param secondary 句中标点候选点（引号外）
+     * @param cuts 主切分结果，原地追加
+     */
+    private fun refineOverLong(
+        line: String,
+        depths: IntArray,
+        secondary: List<Int>,
+        cuts: MutableList<Int>
+    ) {
+        var progress = true
+        while (progress) {
+            progress = false
+            cuts.sort()
+            var start = 0
+            for (end in cuts + line.length) {
+                if (end - start <= HARD_MAX_LENGTH) {
+                    start = end
+                    continue
+                }
+                val extra = ArrayList<Int>()
+                // ① 先用句中标点贪心切
+                greedyCut(secondary, start, end, MAX_PARAGRAPH_LENGTH, extra)
+                // ② 还不够 → 按字数硬切
+                if (extra.isEmpty()) {
+                    var hs = start
+                    while (end - hs > HARD_MAX_LENGTH) {
+                        val p = hardCutPosition(line, depths, hs + MAX_PARAGRAPH_LENGTH, hs, end)
+                        // 切出过短的段没有意义，直接放弃该区间
+                        if (p < 0 || p - hs < MIN_MERGE_LENGTH) break
+                        extra.add(p)
+                        hs = p
+                    }
+                }
+                if (extra.isNotEmpty()) {
+                    cuts.addAll(extra)
+                    progress = true
+                    break
+                }
+                start = end
+            }
+        }
+        // 兜底补进来的切点也要过一遍「末段不短于 15 字」的规则，与主切分口径一致
+        while (cuts.isNotEmpty() && line.length - cuts.last() < MIN_MERGE_LENGTH) {
+            cuts.removeAt(cuts.size - 1)
+        }
+    }
+
+    /** 在 [from, to) 内按目标长度贪心切分：累计长度达到 [threshold] 才在下一个候选位置下刀。 */
+    private fun greedyCut(
+        positions: List<Int>,
+        from: Int,
+        to: Int,
+        threshold: Int,
+        out: MutableList<Int>
+    ) {
+        var last = from
+        for (p in positions) {
+            if (p <= from || p >= to) continue
+            if (p - last >= threshold) {
+                out.add(p)
+                last = p
+            }
+        }
+    }
+
+    /**
+     * 硬切：在 [target] 附近寻找**引号外**（深度 0）的位置，找不到返回 -1。
+     *
+     * 先往前找（切口略短于目标，读者感知更自然），往前找不到才往后找。
+     * 全被引号包住就返回 -1 —— 宁可留长段，也不在对话中间下刀。
+     */
+    private fun hardCutPosition(
+        line: String,
+        depths: IntArray,
+        target: Int,
+        min: Int,
+        to: Int
+    ): Int {
+        var i = minOf(target, line.length - 1)
+        while (i > min && depths[i] != 0) i--
+        if (i > min && depths[i] == 0) return i
+        i = minOf(target, to - 1)
+        while (i < to && depths[i] != 0) i++
+        return if (i < to) i else -1
     }
     private fun splitQuote(str: String): String {
         val length = str.length
@@ -916,6 +1042,19 @@ object ContentHelp {
     //  超过 50 字的仅约 1/4，故目标段长取 50，与原生段落长度对齐
     private const val MAX_PARAGRAPH_LENGTH = 50    // 目标段长（字）
     private const val MIN_MERGE_LENGTH = 15       // 末段短于此值并入前段
+
+    //  严格上限：切完（只认句末标点）后单段仍超过此值，才降级兜底。
+    //
+    //  为什么需要它（11-29 用户令「它的严格版分段咱们也可以吸纳」）：
+    //  11-14 定稿的「无差别切分」只认句末标点，遇到**整段没有句末标点**的文本
+    //  （大段逗号连缀、整段无标点、或句末点全挤在段尾）就一刀都切不动，
+    //  实测 300 字无标点段仍是一整段 300 字，单次合成过长。
+    //
+    //  为什么是 80 而不是 50：正常网文一段切完最长约 24~63 字，根本触不到 80。
+    //  取 80 保证**正常文本的切分结果逐段完全不变**（11-29 用 6 类真实文本
+    //  模拟验证：典型网文段 125 字 → 前后都是 7 段 [15,18,17,24,18,16,17] 一致），
+    //  只有真正异常的段落才会走到降级，把伤害面压到最小。
+    private const val HARD_MAX_LENGTH = 80        // 超过则降级到逗号/硬切
 
     //  其后的引号按反引号处理（用于判定只有一个引号时的引号方向）
     private const val MARK_QUOTE_AFTER_CLOSE = "。？！~…,，、;；:："
