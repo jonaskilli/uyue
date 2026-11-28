@@ -238,22 +238,6 @@ class BgmConfigDialog : BaseDialogFragment(R.layout.dialog_bgm_config) {
         return v
     }
 
-    /**
-     * 点加减调音量：当前值不是整五时，第一次只吸附到 5 的倍数
-     * （减向下取整、加向上取整），之后再按 5% 步进；与朗读界面语速加减的吸附规则一致。
-     */
-    private fun stepVolume(seekBar: SeekBar, delta: Int): Int {
-        val cur = seekBar.progress
-        val v = if (cur % 5 == 0) {
-            (cur + delta).coerceIn(0, seekBar.max)
-        } else if (delta > 0) {
-            ((cur + 4) / 5 * 5).coerceIn(0, seekBar.max)
-        } else {
-            (cur / 5 * 5).coerceIn(0, seekBar.max)
-        }
-        seekBar.progress = v
-        return v    }
-
     private fun initEvent() = binding.run {
         switchBgm.setOnCheckedChangeListener { _, isChecked ->
             AppConfig.isBgmEnabled = isChecked
