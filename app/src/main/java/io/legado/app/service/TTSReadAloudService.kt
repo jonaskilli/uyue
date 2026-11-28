@@ -4439,7 +4439,19 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             val shellHits = shellFailCount[segKey] ?: 0
             when {
                 ok -> {
-                    preloadChapterProgress[idx] = from + 1
+                    // ===== 11-29 06:1x：进度必须推到**本批最远那段之后**，不能只 +1 =====
+                    //
+                    // 老单段语义是「备好 from ⇒ 下轮从 from+1 起」。但批量一次带回
+                    // N 段（from, a, b…），而 U阅 读不到这些段（批量只写 UTTS 的
+                    // synth_cache、回静音占位，本地没有缓存文件可 stat）。
+                    // 若仍只写 `from+1`，下一轮探测从 from+1 起会把 a、b… 全判成
+                    // 「空洞」⇒ 重新领取、重新提交 ⇒ **同一批段反复出卡**（用户看到
+                    // 的就是「重复 / 乱」）。批大小 5 会把这种重复放大 5 倍。
+                    //
+                    // 修法：推到本批领取过的**最大段号 + 1**。跳过的段（已备/空白/纯符号）
+                    // 本就不在 batchClaimedIdx 里，但它们的段号 < 最大值，一并越过——
+                    // 它们要么早已备好、要么无需合成，越过它们不会漏。
+                    preloadChapterProgress[idx] = (batchClaimedIdx.maxOrNull() ?: from) + 1
                     preloadSegmentFailCount.remove("$idx|$from")
                     preloadInterruptCount.remove("$idx|$from")
                     // ===== 11-28 复核补修：空壳计数必须在这里清零 =====
