@@ -4073,7 +4073,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // （正文全文+音色标注+段号 N/M）、失败出红行；不破窗、不占播放槽位、
             // 不被 onStop 掐——暂停/播放都不影响备货。传【原始文本】：UTTS 自己跑
             // 规则，不双跑脚本（bcea7a8 原判）。
-            val tts = textToSpeech ?: return false
+            val tts = textToSpeech ?: run {
+                inFlightPreloadSegs.remove(claimKey)   // 11-29 修：早退必须摘牌
+                return false
+            }
             // 11-21 11:5x（用户报「顶部合成进度不显示下一章」）：跨章备货此前绕开
             // synthesizeText 直提引擎，从不刷新 readProgress.json 的合成前沿 →
             // UTTS 日志页顶部恒停播放章。补播放同款上报（reportSynthFront 759 行
@@ -4137,7 +4140,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 val guardEnd = SystemClock.elapsedRealtime() + PRELOAD_FINAL_GUARD_MS
                 var playbackCame = (playbackSubmitAt > playbackSettledAt)
                 while (!playbackCame && SystemClock.elapsedRealtime() < guardEnd) {
-                    if (!currentCoroutineContext().isActive) return false
+                    if (!currentCoroutineContext().isActive) {
+                        inFlightPreloadSegs.remove(claimKey)   // 11-29 修：早退必须摘牌（见下）
+                        return false
+                    }
                     delay(PRELOAD_YIELD_POLL_MS)
                     playbackCame = (playbackSubmitAt > playbackSettledAt) ||
                         (playbackSubmitAt > guardBase)
@@ -4148,6 +4154,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             "（播放笔刚提交，本轮先不备货）"
                     )
                     // 不推进进度、不计失败——下一轮从同一段重来（与原「被播放打断」同语义）
+                    // ===== 11-29 04:4x（真机实锤：章标题段永远漏备）=====
+                    //
+                    // ⚠️ 必须在 return 前**摘掉领取标记**。本分支在 try/finally 之外，
+                    // 而摘牌语句只在 finally 里 ⇒ 这条早退路径会把 claimKey 永久留在
+                    // inFlightPreloadSegs 里 ⇒ 之后每一轮探测都判「这段有人在备」而跳过
+                    // ⇒ **该段永久漏备**，直到播放到它时现场合成。
+                    //
+                    // 真机实证（03:45:25 第39章章标题「第39章」）：提交后 122ms 临门让路，
+                    // 此后整章 2..38 段全备完、唯独第1段永不出现；03:46:12 播放到该段才现场
+                    // 合成（1.0s）。同一窗口 13 次临门让路 ↔ 13 个永久空洞，一一对应。
+                    inFlightPreloadSegs.remove(claimKey)
                     return false
                 }
             }
@@ -4263,6 +4280,21 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
                 interruptedByPlayback -> {
                     // 播放优先是设计内行为：不推进、不计数，下轮立刻重试同一段。
+                    // ===== 11-29 04:5x（真机实锤：进度表已越过本段 ⇒ 永不回补）=====
+                    //
+                    // 「不推进」只在**本路**成立：领取那一步已经把进度表写成 scan，
+                    // 另一路随后领后面的段又会把它继续往前推。本段一旦被打断/让路，
+                    // 它就落在进度表**后面**，而探测只从进度表起点往后扫 ⇒ 永久漏备。
+                    //
+                    // 真机：第41章 11/12 段 03:46:11 被播放打断后，整章只备 2..10、
+                    // 15..37，11~14 全成空洞；换书后第247章 4 段同样。空洞在日志页
+                    // 表现为「该段到播放时才现场合成」。
+                    //
+                    // 修法：本段没确认落盘，就把进度表**回拨**到它（只回拨、不前进）。
+                    runCatching {
+                        val cur = preloadChapterProgress[idx] ?: 0
+                        if (cur > from) preloadChapterProgress[idx] = from
+                    }
                     // 那段确实没备上，必须补；但也不留任何「失败」痕迹。
                     //
                     // ===== 11-27：同段反复被打断要退避（真机第13章第18段被打断 8 次）=====
@@ -4303,6 +4335,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 同一段 3 轮就被判死、永久跳过 ⇒ 真漏段。
                 // 处置与「被播放打断」同款：不推进、不计次、下轮重试。
                 !ok && wasYielded -> {
+                    // 11-29 04:5x：同「被打断」——本段没备上就把进度表回拨到它，
+                    // 否则另一路推进后它永久漏备（真机第41章 13/14、第40章 117 等）。
+                    runCatching {
+                        val cur = preloadChapterProgress[idx] ?: 0
+                        if (cur > from) preloadChapterProgress[idx] = from
+                    }
                     preloadInterruptCount.remove("$idx|$from")
                     AppLog.putDebug(
                         "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 让路（合成器忙），" +
@@ -4317,6 +4355,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 //   · 到达上限 ⇒ 清计数、**故意落到下面的 else 真失败分支**去跳过该段
                 //     （上层若长期坏，必须能往前推进，否则整章永远备不完）。
                 !ok && wasShell && shellHits < PRELOAD_SHELL_MAX_FAILS -> {
+                    // 11-29 04:5x：空壳也要重试本段 ⇒ 进度表同样回拨（理由同「被打断」）
+                    runCatching {
+                        val cur = preloadChapterProgress[idx] ?: 0
+                        if (cur > from) preloadChapterProgress[idx] = from
+                    }
                     preloadInterruptCount.remove("$idx|$from")
                     // 空壳多半是上游全局故障，退避比让路略长，避免每轮都撞同一个坏状态
                     preloadChapterRetryAt[idx] = SystemClock.elapsedRealtime() +
@@ -4357,6 +4400,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         )
                     } else {
                         preloadSegmentFailCount[failKey] = fails
+                        // 11-29 04:5x：还没到上限、要继续重试这段 ⇒ 进度表回拨到它
+                        runCatching {
+                            val cur = preloadChapterProgress[idx] ?: 0
+                            if (cur > from) preloadChapterProgress[idx] = from
+                        }
                         preloadChapterRetryAt[idx] =
                             SystemClock.elapsedRealtime() + PRELOAD_SEGMENT_RETRY_MS
                         AppLog.putDebug(
