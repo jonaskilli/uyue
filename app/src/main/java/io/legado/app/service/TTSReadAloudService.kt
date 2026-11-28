@@ -458,6 +458,23 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * 永远不会有同一段被提交两次。
          */
         private const val PRELOAD_LANE_COUNT = 2
+
+        /**
+         * ===== 11-29 05:5x：一次批量请求带几段 =====
+         *
+         * 取 2 而不是更多（11-15「取消粒度＝整批」结论）：
+         * 用户跳段时整批预热作废，2 段 × 约 2.5s ≈ 5 秒损失，
+         * 与「跳段丢 1 段」的现状相比尚可接受；3 段以上损失开始明显。
+         *
+         * 为什么值得做：实测（11-29 03:42–03:54）音频总时长 435.0 秒 /
+         * 合成总耗时 527.9 秒 = **1.21×**，插件合成比播放慢 21%，全靠缓冲
+         * 6 段（约 48 秒）硬顶。UTTS 批量通道内部是 Semaphore(2) 真并行
+         *（讯飞配音在 allowParallel 白名单，不加跨批锁）⇒ 2 段耗时≈1 段，
+         * 正好把这个 21% 补回来。
+         *
+         * 设为 1 即退回「一次一段」的单段老路（回归基线，行为与改动前逐字一致）。
+         */
+        private const val PRELOAD_BATCH_SEGMENTS = 2
         /**
          * 11-17：慢重试总预算——「永不跳句」模式下给失败段原地重来的总时长。
          *
@@ -1950,6 +1967,116 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         preloadSlots.withPermit {
             preloadOneSegmentLocked(index, rawText, tts)
         }
+
+    /**
+     * ===== 11-29 05:4x：批量提交（一次请求带 N 段，UTTS 内部并行合成）=====
+     *
+     * ## 为什么重新启用这条路（推翻 11-21 e3ee24a2 的取舍）
+     *
+     * 11-21 从 batch 改回单段 `preload_only`，理由是「日志页看不到任何下一章痕迹」。
+     * 但 11-23 19:5x 已经把日志闸放开了（`crossChapterKept` 现在只是个空变量，
+     * 没有 return）——**当时改回单段的唯一理由已经不成立。**
+     *
+     * 而单段路径有个硬伤：**一次请求只能装 1 段，UTTS 内部的并发放不出来**。
+     * 实测（11-29 03:42–03:54 真机）：音频总时长 435.0 秒 / 合成总耗时 527.9 秒
+     * = **1.21×**，即插件合成比播放慢 21%，靠缓冲 6 段（约 48 秒）硬顶。
+     * batch 通道内部是 `Semaphore(2) + async(IO)` 真并行，两条同插件请求
+     * 会真的同时合成（讯飞配音在 `allowParallel` 白名单里，`gateFor()` 直接放行
+     * 不加跨批锁）⇒ 2 段耗时从 2×T 降到约 T，正好把这个 21% 补回来。
+     *
+     * ## 为什么真实音频不需要回传（11-15 已论证，别再试）
+     *
+     * 系统 TTS 的 `callback.onSynthesizeAvailable` 是**连续 PCM 流、无段边界**，
+     * N 段拼起来后调用方无法按段切开落盘。batch 回一段极短静音即可——
+     * 真实音频已经由 UTTS 写进自己的 `synth_cache`（键=文本+音色+参数），
+     * U阅 后续单段请求命中它并收编进 `audio-cache`（现有收编链路，一行不用改）。
+     *
+     * ## 段数取 2 而非更多（11-15 结论：取消粒度＝整批）
+     *
+     * 用户跳段时这一批预热作废。2 段 × 约 2.5s = 最多丢 5 秒，与「跳段丢 1 段」
+     * 的现状相比尚可接受；取 3 段以上损失就开始明显。
+     *
+     * @return **已交给 UTTS 并行合成的段数**（0..entries.size）。注意它是「交付数」
+     *   而不是「已备数」——batch 只回静音占位，本地无法逐段核对 synth_cache。
+     *   返回 0 表示明确失败（超时/让路/提交失败），外层会按失败重试。
+     */
+    private suspend fun preloadSegmentsBatch(
+        entries: List<Pair<Int, String>>,
+        tts: TextToSpeech,
+        segmentTotal: Int,
+        chapterTitle: String,
+    ): Int {
+        if (entries.isEmpty()) return 0
+        val arr = org.json.JSONArray()
+        entries.forEach { (idx, text) ->
+            arr.put(org.json.JSONObject().put("text", text).put("paraIndex", idx))
+        }
+        val json = org.json.JSONObject().put("segments", arr).toString()
+        val params = Bundle().apply {
+            putString("batch_json", json)
+            putInt("para_total", segmentTotal)
+            if (chapterTitle.isNotBlank()) putString("chapter_title", chapterTitle)
+        }
+        // batch 不走 preload_only：UTTS 判据是 `preloadBatch != null || preloadOnly`，
+        // 带 batch_json 已算预热（不进破窗、不占播放槽位），两个都传反而语义重复。
+        val tmp = File(ttsFolderPath, "preload_batch_${System.currentTimeMillis()}.wav")
+        val uid = "PRELOAD_BATCH_${System.currentTimeMillis()}"
+        val completer = CompletableDeferred<File?>()
+        synthesisCompleters[uid] = completer
+        synthesisTargetFiles[uid] = tmp
+        return try {
+            val ret = tts.synthesizeToFile(
+                entries.joinToString("\n") { it.second }, params, tmp, uid
+            )
+            if (ret != TextToSpeech.SUCCESS) {
+                synthesisCompleters.remove(uid)
+                AppLog.putDebug("批量预加载提交失败：${entries.size} 段，跳过本轮")
+                return 0
+            }
+            val delivered = withTimeoutOrNull(preloadSegmentTimeoutMs) { completer.await() }
+            if (uid in preloadYieldIds) {
+                preloadYieldIds.remove(uid)
+                AppLog.putDebug("批量预加载让路（合成器忙）：${entries.size} 段本轮未合成，不计失败")
+                return 0
+            }
+            // ===== 判据的诚实口径（别自欺）=====
+            //
+            // batch 的设计就是**只回一段极短静音**（真实音频在 UTTS 的 synth_cache 里），
+            // 所以这里**没有任何本地证据**能证明「这几段真的备好了」：
+            //   · U阅 读不到 UTTS 进程内的解码结果；
+            //   · synth_cache 虽是公共目录，但键是 hash(文本+音色+参数)，
+            //     U阅 算不出 UTTS 的 keyOf，无法逐段核对。
+            //
+            // 因此这里只能做**两档判断**：
+            //   · 超时 / 让路 / 提交失败 ⇒ 明确失败，返回 0（外层按失败处理，会重试）；
+            //   · 正常回包 ⇒ 视为「已交给 UTTS 并行合成」，**但措辞上不写「已备」**。
+            //
+            // ⚠️ 11-28 出过同类事故（连报 11 次「已备」而磁盘一个文件都没有），
+            // 所以日志里绝不写「已备」二字；「已备」只由后续单段请求**真的命中**
+            // 来证明（那是磁盘事实）。外层记账沿用「引擎回成功即可播」的 11-23 口径，
+            // 代价是极少数情况下会多记 1 段，最坏结果是播放时现场合成一次——
+            // 与「少记导致重复提交、永久漏备」相比，这个方向的错误代价更小。
+            if (delivered == null) {
+                AppLog.putDebug("批量预加载超时：${entries.size} 段，本轮跳过（外层按失败重试）")
+                return 0
+            }
+            AppLog.putDebug(
+                "批量预加载已交 UTTS 并行合成：${entries.size} 段（回包 ${delivered.length()}B 静音占位，" +
+                    "真实音频在 UTTS synth_cache，后续单段请求命中即证明）"
+            )
+            entries.size
+        } catch (e: CancellationException) {
+            synthesisCompleters.remove(uid)
+            throw e
+        } catch (e: Exception) {
+            AppLog.putDebug("批量预加载异常: ${e.localizedMessage}")
+            0
+        } finally {
+            synthesisCompleters.remove(uid)
+            synthesisTargetFiles.remove(uid)
+            runCatching { tmp.delete() }
+        }
+    }
 
     private suspend fun preloadOneSegmentLocked(
         index: Int,
@@ -4169,6 +4296,43 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
             }
 
+            // ===== 11-29 05:5x：成批领取（一次请求带 2 段，UTTS 内部并行合成）=====
+            //
+            // 单段路径的问题：一次请求只能装 1 段，UTTS 的 `Semaphore(2)` 并行
+            // 永远等不到第二个竞争者 ⇒ 实测产能 = 1/单段耗时，比播放慢 21%。
+            //
+            // 这里在领到第 1 段之后，顺手把「后面第一段还没备、也不在飞」的段
+            // 一起领走，凑成 2 段一批交上去。**只领 2 段**：跳段时整批作废，
+            // 2 段 × 约 2.5s ≈ 5 秒损失，与「丢 1 段」的现状相比还可接受
+            //（11-15 结论：取消粒度＝整批，段数越多损失越大）。
+            //
+            // ⚠️ 只在**同一章内**连续领：跨章段的段表/音色归属可能不同，
+            // 且跨章边界要处理的东西（进度表、章切换）都在外层，不去碰。
+            val batchEntries = ArrayList<Pair<Int, String>>(2)
+            batchEntries.add(from to rawText)
+            var secondIdx = -1
+            if (PRELOAD_BATCH_SEGMENTS > 1) {
+                var probe = from + 1
+                while (probe < total && batchEntries.size < PRELOAD_BATCH_SEGMENTS) {
+                    val t = preloaded.segments.getOrNull(probe)
+                    if (t.isNullOrBlank()) { probe++; continue }
+                    // 纯符号段不进批（11-22 的事故：引擎对「......」「——」返回 61B
+                    // 错误体，白烧 2~4 秒 + 两次重试）。单段路径有这道闸，
+                    // 批量路径也必须补——判据用同一个 AppPattern.notReadAloudRegex，
+                    // 保证两条路径对「这段该不该念」的判断永远一致。
+                    if (t.matches(AppPattern.notReadAloudRegex)) { probe++; continue }
+                    if (inFlightPreloadSegs.contains("$idx|$probe")) break
+                    val f = runCatching { getCacheFileForText(t, probe, preloaded.title) }.getOrNull()
+                    if (f != null && f.exists() && f.length() > 0) { probe++; continue }
+                    // 原子领取：抢不到说明另一路刚领走，本批就到这为止
+                    if (inFlightPreloadSegs.add("$idx|$probe")) {
+                        batchEntries.add(probe to t)
+                        secondIdx = probe
+                    }
+                    break
+                }
+            }
+
             try {
                 ok = preloadSlots.withPermit {
                     val submitAt = SystemClock.elapsedRealtime()
@@ -4177,9 +4341,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // preloadOneSegment → 门不可重入 → 与自己死锁：插桩行
                     //（在门内）永远到不了，60s 看门狗每轮掐掉重来，日志上表现为
                     //「提交前→60s 自愈」无限循环、preloadOneSegment 返回行零出现。
-                    val result = preloadOneSegmentLocked(from, rawText, tts, displayTotal, preloaded.title)
+                    //
+                    // 11-29：≥2 段时走批量通道（内部并行），单段仍走老路
+                    //（老路经过真机长期验证，能走就走，减少回归面）。
+                    val result = if (batchEntries.size >= 2) {
+                        preloadSegmentsBatch(batchEntries, tts, displayTotal, preloaded.title) > 0
+                    } else {
+                        preloadOneSegmentLocked(from, rawText, tts, displayTotal, preloaded.title)
+                    }
                     AppLog.put(
                         "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 preloadOneSegment 返回=$result " +
+                            "批=${batchEntries.size} " +
                             "耗时=${(SystemClock.elapsedRealtime() - submitAt) / 1000}s " +
                             "代次变化=${abortGeneration != genBefore}"
                     )
@@ -4206,6 +4378,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 成功后不需要"保留到落盘可见"：成功分支会推进 preloadChapterProgress，
                 // 下一轮扫描从下一段起，本来就不会再扫到这一段。
                 inFlightPreloadSegs.remove(claimKey)
+                // 11-29 05:5x：批量带走的第 2 段也必须一起摘牌。
+                // 漏摘 = 它永久留在集合里 ⇒ 以后每轮探测都判"有人在备"而跳过
+                // ⇒ 该段永久漏备（就是今天 04:4x 修过的那类 bug，别再踩一遍）。
+                if (secondIdx >= 0) inFlightPreloadSegs.remove("$idx|$secondIdx")
             }
             if (!ok && !interruptedByPlayback && abortGeneration != genBefore) {
                 // 等待期间播放重置过（play() 重提播放链会 stop 引擎，在途预热
@@ -4274,8 +4450,19 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 既然这一段真落了盘，就证明缓存键与写入侧是一致的，
                     // 之前累计的轮次全部作废，不能跨轮累积成误判。
                     preloadDesyncRounds.remove(idx)
+                    // 11-29 05:5x：批量里的第 2 段同样要记账、同样要「已备」行。
+                    // 不记的后果（与 11-23 23:5x 同型）：UTTS 那边确实备好了，
+                    // 但 U阅 的缓冲计数与进度表都不知道 ⇒ 缓冲恒少 1 段、
+                    // 下一轮还会去探测它（多付一次 stat）。
+                    if (secondIdx >= 0) {
+                        Companion.preloadPreparedStore
+                            .getOrPut(idx) { java.util.Collections.synchronizedSet(mutableSetOf()) }
+                            .add(secondIdx)
+                    }
                     AppLog.putDebug(
-                        "跨章预加载已备: 第${idx + 1}章 第${from + 1}/$total 段（${preloaded.title.take(12)}）"
+                        "跨章预加载已备: 第${idx + 1}章 第${from + 1}/$total 段" +
+                            (if (secondIdx >= 0) "（含第${secondIdx + 1}段，批${batchEntries.size}）" else "") +
+                            "（${preloaded.title.take(12)}）"
                     )
                 }
                 interruptedByPlayback -> {
