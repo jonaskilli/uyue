@@ -3925,9 +3925,26 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             var scan = from
             // 11-27：本轮探测命中数（见 PRELOAD_DESYNC_MAX_ROUNDS）
             var probeHit = 0
+            // ===== 11-29 修：在飞段必须在**探测阶段**就跳过 =====
+            //
+            // 我上一版把「在飞判断」放在探测之后，结果是个死循环：
+            //   路A 领走第 10 段（在飞）→ 路B 探测第 10 段：缓存文件还没落盘
+            //   → 判「这是空洞」→ break 出循环 → 走领取 → add 失败
+            //   → 打「跳过在飞段」→ **return true（有活）**
+            //   → 调度器立刻再来一轮 → 又探测到同一个第 10 段 → 无限循环。
+            // 两路会疯狂空转刷日志，而真正该备的第 11 段永远轮不到。
+            //
+            // 正确做法：探测的判据要从「文件存在」扩成「文件存在 **或** 已被领走」，
+            // 两个条件任一成立都算「这段不需要我备」，继续往后扫下一个。
+            // 这样路B 会自然地越过第 10 段，去领第 11 段——这才是并发的意义。
             while (scan < total) {
                 val probeRaw = preloaded.segments[scan]
                 if (probeRaw.isBlank()) { scan++; continue }
+                // 已在飞（另一路正在合成）：不是空洞，往后找
+                if (inFlightPreloadSegs.contains("$idx|$scan")) {
+                    scan++
+                    continue
+                }
                 val probe = runCatching {
                     getCacheFileForText(probeRaw, scan, preloaded.title)
                 }.getOrNull()
@@ -4010,11 +4027,25 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 判据用 "章号|段号"：跨章时同一段号可能在不同章重复出现。
             val claimKey = "$idx|$scan"
             if (!inFlightPreloadSegs.add(claimKey)) {
-                // 这段已被另一笔领走（正在合成）：跳过它找下一段，
-                // 而不是 return——否则并发度会被一个在飞段卡住整条链。
-                AppLog.putDebug("跨章预加载跳过在飞段: 第${idx + 1}章第${scan + 1}段")
-                preloadChapterProgress[idx] = scan
-                return true
+                // ===== 11-29：这里**绝不能 return**，必须继续往后找 =====
+                //
+                // 正常不会走到（探测阶段已跳过在飞段），但探测与领取之间仍有极窄的
+                // 竞态窗口：路B 探测完第 10 段时它还没被领走，等 B 走到这里，
+                // 路A 已经领了。此时若 `return true`，调度器会立即再来一轮、
+                // 又卡在同一段上——就是上面注释里那个空转死循环的另一个入口。
+                //
+                // 改为推进 scan 继续往后找。对本章来说这是正确行为：
+                // 「第 10 段有人在备」不等于「本轮没事可做」，第 11 段还等着。
+                // 用一个局部循环变量承接，避免与探测循环的语义纠缠。
+                AppLog.putDebug(
+                    "跨章预加载跳过在飞段: 第${idx + 1}章第${scan + 1}段（转备下一段）"
+                )
+                // ⚠️ 必须写**进度表**而不是只改局部 `from`：`from` 每轮 for 都从
+                // preloadChapterProgress 重新取（见循环开头），只改局部变量会白改。
+                // 推进到 scan+1 是安全的——它是「扫描起点」不是「已备完成」，
+                // 下一轮从那里继续往后探测，不会漏段（逐段探测本身会跳过已备）。
+                preloadChapterProgress[idx] = scan + 1
+                continue
             }
             // 进度表对齐到探测位置：下次从这里继续，O(1) 续跑
             preloadChapterProgress[idx] = scan
