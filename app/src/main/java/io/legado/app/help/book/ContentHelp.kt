@@ -206,14 +206,25 @@ object ContentHelp {
             if (cuts.isEmpty()) {
                 result.append(line).append("\n")
             } else {
+                // ===== 11-29 统一 15 字标准：输出前一次性校验 =====
+                //
+                // 用户 11-29 指出「我其实是在统一标准」。此前 15 字保护分散在
+                // 三处各自实现（computeCuts 的 prev/行尾、hardCutPosition 的
+                // p-hs、兜底收尾的 pop），漏掉第 2 级 greedyCut ——
+                // 它按 50 字间距补逗号切点，可能落在离已有主切点很近处切出碎片。
+                //
+                // 现改为**单点收口**：无论哪一级产的切点，输出前统一过一遍。
+                // 以后新增任何降级级别都自动受这条约束，不必各自记得检查。
+                val finalCuts = finalizeCuts(cuts, bodyText.length)
                 var start = 0
-                for (cut in cuts) {
+                for (cut in finalCuts) {
                     result.append(bodyText, start, cut).append("\n")
                     start = cut
                 }
                 // 最后一段带上被摘下的行尾标签（段评/配图跟着它前面那句话走）
                 result.append(bodyText, start, bodyText.length)
-                result.append(tailTags).append("\n")            }
+                result.append(tailTags).append("\n")
+            }
         }
         // 去掉末尾多出的一个换行，保持与入参一致的行结构
         if (result.isNotEmpty() && result.last() == '\n') {
@@ -503,6 +514,49 @@ object ContentHelp {
                 match(MARK_SENTENCES_MID, prev) && !match(MARK_SENTENCES_MID, cur)
             }
             if (isMid && !out.contains(i)) out.add(i)
+        }
+        return out
+    }
+
+    /**
+     * 统一 15 字标准（11-29 用户令「我其实是在统一标准」）。
+     *
+     * ## 为什么需要它
+     *
+     * `MIN_MERGE_LENGTH = 15` 是「段不能短于 15 字」的**唯一标准**，
+     * 但此前这条标准由三处各自实现，各查各的、覆盖不全：
+     *   · `computeCuts`：查 prev 与行尾两处（第 1 级内部）
+     *   · `hardCutPosition` 调用处：查 `p - hs` 硬切点之间
+     *   · 兜底收尾：pop 掉 <15 的末段
+     * 漏掉的是第 2 级 `greedyCut`——它按 50 字间距补逗号切点，
+     * 完全可能落在离已有主切点很近处，切出 <15 字的碎片。
+     *
+     * ## 做法
+     *
+     * 单点收口：无论切点来自哪一级，输出前统一过一遍这个函数。
+     * 遍历切点，若「上一保留切点（或段首）到本切点」不足 15 字 ⇒ 剔除本切点
+     * （那段自然并回前段）。末段不足 15 字同样剔除最后一个切点。
+     *
+     * 剔除只会让段变长、不会变短，故**文本内容一个字符都不会丢**，
+     * 只是段边界不同（与既有 11-14 定稿「并回前段」语义完全一致）。
+     *
+     * @param cuts 各级产出的切点（可能未排序、可能重复）
+     * @param lineLength 该行纯正文长度
+     * @return 排序去重、且满足 15 字下限的切点
+     */
+    private fun finalizeCuts(cuts: List<Int>, lineLength: Int): List<Int> {
+        if (cuts.isEmpty()) return emptyList()
+        val out = ArrayList<Int>()
+        for (p in cuts.sorted().distinct()) {
+            if (p <= 0 || p >= lineLength) continue
+            val prev = out.lastOrNull() ?: 0
+            // 与上一保留切点距离不足 15 ⇒ 剔除（并回前段）
+            if (p - prev < MIN_MERGE_LENGTH) continue
+            out.add(p)
+        }
+        // 末段不足 15 字 ⇒ 去掉最后一个切点（并回前段），逐个回退直到满足
+        while (out.isNotEmpty() && lineLength - out.last() < MIN_MERGE_LENGTH) {
+            out.removeAt(out.size - 1)
         }
         return out
     }
