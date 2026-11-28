@@ -214,7 +214,7 @@ object ContentHelp {
                 //
                 // 现改为**单点收口**：无论哪一级产的切点，输出前统一过一遍。
                 // 以后新增任何降级级别都自动受这条约束，不必各自记得检查。
-                val finalCuts = finalizeCuts(cuts, bodyText.length)
+                val finalCuts = finalizeCuts(cuts, bodyText)
                 var start = 0
                 for (cut in finalCuts) {
                     result.append(bodyText, start, cut).append("\n")
@@ -375,18 +375,23 @@ object ContentHelp {
         if (pos <= 0 || pos >= line.length) return
         if (depths[pos] > 1) return
         if (match(MARK_SENTENCES_END, line[pos])) return
-        // 11-19 用户实报：换行落在收引号**之前**，下一段以孤立的 `’`/`”` 开头
-        //   `…我现在要见他。` ／ `’这时已经太迟了。`
-        // 挑出来那段的最后一个字是句末标点、切口也合法，问题只是收引号没跟上一段走。
-        // 收引号在语义上属于它收束的那句话，必须留在同一段里 ⇒ 切点顺延到收引号之后。
+        // ===== 段首禁排顺延（11-29 用户令「行首的符号也不能分段」）=====
         //
-        // 只顺延**收引号**，不顺延起引号：以 `“` 开头的段很常见（整段引语，
-        // 实测四本书 103+19 例），那些是正常分段；而以收引号开头的段一本都没有
-        // 正常来源（实测只剩 `）` 与它同源，见 QUOTE_CLOSERS）。紧跟在收引号后面
-        // 的又若是句末标点（`。”` 这种连续符），说明落在两符之间同样不合法，交回上游并入。
+        // 切点之后若紧跟标点，切点一路顺延到它们全部过去，让这些符号留在
+        // **上一段末尾**。任何标点都不该出现在段首。
+        //
+        // 覆盖范围从「收引号」扩到全符号（见 LINE_START_FORBIDDEN 注释）：
+        //   · 收引号/收括号  —— 11-19 用户实报（`…我现在要见他。` / `’这时…`）
+        //   · 省略号         —— 断开语气就断
+        //   · 破折号         —— "你——" "我知道" 拆开读不通（11-29 新增，推翻旧判定）
+        //   · 逗号类         —— 第 2/3 级兜底补切点可能误切在它们前面（11-29 新增）
+        // 起引号/起括号**故意不顺延**：整段引语本就可以以它们开头。
+        //
+        // 连续符号一并吃掉：`。”` `？！` `……` `—》` 这种串整体归前段。
         var p = pos
-        while (p < line.length && match(QUOTE_CLOSERS, line[p])) p++
+        while (p < line.length && match(LINE_START_FORBIDDEN, line[p])) p++
         if (p <= 0 || p >= line.length) return
+        // 顺延后又碰上句末标点？说明这一刀落在两个标点之间，不合法，交回主流程并入
         if (match(MARK_SENTENCES_END, line[p])) return
         if (!out.contains(p)) out.add(p)
     }
@@ -542,15 +547,22 @@ object ContentHelp {
      * @param lineLength 该行纯正文长度
      * @return 排序去重、且满足 15 字下限的切点
      */
-    private fun finalizeCuts(cuts: List<Int>, lineLength: Int): List<Int> {
+    private fun finalizeCuts(cuts: List<Int>, line: String): List<Int> {
+        val lineLength = line.length
         if (cuts.isEmpty()) return emptyList()
         val out = ArrayList<Int>()
         for (p in cuts.sorted().distinct()) {
             if (p <= 0 || p >= lineLength) continue
+            // ===== 段首禁排顺延（11-29）=====
+            // 第 2/3 级（greedyCut / hardCutPosition）产出的切点**不经过 addCut**，
+            // 可能正好把标点顶到段首。这里统一再顺延一次，与 addCut 同口径。
+            var q = p
+            while (q < lineLength && match(LINE_START_FORBIDDEN, line[q])) q++
+            if (q <= 0 || q >= lineLength) continue
             val prev = out.lastOrNull() ?: 0
             // 与上一保留切点距离不足 15 ⇒ 剔除（并回前段）
-            if (p - prev < MIN_MERGE_LENGTH) continue
-            out.add(p)
+            if (q - prev < MIN_MERGE_LENGTH) continue
+            if (!out.contains(q)) out.add(q)
         }
         // 末段不足 15 字 ⇒ 去掉最后一个切点（并回前段），逐个回退直到满足
         while (out.isNotEmpty() && lineLength - out.last() < MIN_MERGE_LENGTH) {
@@ -1217,6 +1229,27 @@ object ContentHelp {
     //    · `“`（起引号）——整段引语本来就以它开头，实测 122 例，顺延会把它吞进上一段；
     //    · `—`（破折号）——对话被打断的停顿，实测 7 例，收尾符集合里本来就没有它。
     private const val QUOTE_CLOSERS = "”’」』）》】〉]"
+
+    //  ===== 段首禁排符号（11-29 用户令「行首的符号也不能分段」）=====
+    //
+    //  规则：**切点之后若紧跟这些符号，切点必须顺延到它们全部过去为止**，
+    //  让这些符号留在上一段末尾。任何标点都不该出现在段首。
+    //
+    //  为什么不能只用 QUOTE_CLOSERS：它只收「收尾符」，漏掉三类实测会出现在段首的：
+    //    · 破折号 `—`——"你——" "我知道" 被拆开就读不通（11-29 推翻 11-19
+    //      「打断裂例属正常」的旧判定：它本就该和前面的话连在一起）
+    //    · 省略号 `…` `‥` `﹏`——"他想了很久……" 断开语气就断了
+    //    · 逗号类 `，、：；·`——第 2/3 级兜底补切点时可能误切在它们前面
+    //
+    //  **故意不收**起引号/起括号（`“ ‘ 「 『 （ 《 【 〈 [ { 〔`）：
+    //  整段引语、整段括号本来就可以以它们开头，实测四本书 122+ 例，
+    //  收进来会把正常分段吞进上一段（11-19 已确认，本次维持）。
+    private const val LINE_START_FORBIDDEN =
+        "”’」』）》】〉]}〕" +      // 收引号 / 收括号
+        "…‥﹏" +                  // 省略号类
+        "—－–―" +                 // 破折号类（对话被打断的停顿，必须连前文）
+        "？。！?!~～" +             // 句末标点
+        "；;，、：:·.,"             // 分号 / 逗号类 / 间隔号
 
     private fun match(rule: String, chr: Char): Boolean {
         return rule.indexOf(chr) != -1
