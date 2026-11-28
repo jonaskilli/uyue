@@ -70,8 +70,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -848,18 +848,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     )
 
     /**
-     * 11-20：预热请求串行门 —— **11-29 已被 [preloadSlots] 取代，本字段不再使用**。
-     *
-     * 保留一行历史，是因为下面所有「进 preloadGate 之前」的注释仍在描述这个坑，
-     * 删除后容易让后来人误以为那段防护是多余的。真正生效的是 [preloadSlots]。
-     *
-     * 原定案（11-15/11-16）：「一次只发 1 个请求，绝不并发撞插件串行门」
-     *（06:40 那次 6 分钟假死的根因就是 4 并发）。
-     */
-    @Deprecated("11-29 改并发方案后由 preloadSlots 取代，勿再使用")
-    private val preloadGate = kotlinx.coroutines.sync.Mutex()
-
-    /**
      * ===== 11-29：预热并发门（取代「恒为 1 路」的旧串行门）=====
      *
      * 用户口径（原话）：「AI 分析都看平台模型的速度，你也改不了，这算固定支出。
@@ -883,7 +871,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      *
      * ⚠️ 必须是公平的调用方式：`withPermit` 按 FIFO 发放，避免某一章饿死。
      */
-    private val preloadSlots = kotlinx.coroutines.sync.Semaphore(2)
+    private val preloadSlots = Semaphore(2)
 
     /**
      * 11-29：**在飞的预加载段**（key = "章号|段号"），用于并发下的原子领取。
