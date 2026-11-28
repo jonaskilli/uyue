@@ -235,7 +235,8 @@ class BgmConfigDialog : BaseDialogFragment(R.layout.dialog_bgm_config) {
             (cur / 5 * 5).coerceIn(0, seekBar.max)
         }
         seekBar.progress = v
-        return v    }
+        return v
+    }
 
     private fun initEvent() = binding.run {
         switchBgm.setOnCheckedChangeListener { _, isChecked ->
