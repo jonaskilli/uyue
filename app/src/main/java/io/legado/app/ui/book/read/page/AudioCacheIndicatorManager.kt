@@ -60,7 +60,11 @@ object AudioCacheIndicatorManager {
         File(sysTtsFolderPath).listFiles()?.filter { it.isFile && it.name.endsWith(".wav") }
             ?.forEach { sysCacheFiles.add(it.name.removeSuffix(".wav")) }
 
-        val title = textChapter.title
+        // 音频缓存文件名由朗读服务按**原始章节名**（chapter.title）计算哈希：
+        // 见 HttpReadAloudService/TTSReadAloudService 的 getFileNameHelper 调用点。
+        // 不能用 textChapter.title——那是「替换规则 + 去引号」后的显示标题，
+        // 本书一旦配了改标题的替换规则或标题带引号，两者不同，标记会全部失效。
+        val title = textChapter.chapter.title
         val speechRateHttp = AppConfig.speechRatePlay + 5
         val fineRateHttp = AppConfig.speechRatePlayFine
         val engine = ReadAloud.ttsEngine ?: "default"
@@ -135,7 +139,11 @@ object AudioCacheIndicatorManager {
         val index = nonEmptyParagraphs.indexOfFirst { it.num == paragraphNum }
         if (index < 0) return null
         val indexPart = "|$index"
-        val title = textChapter.title
+        // 音频缓存文件名由朗读服务按**原始章节名**（chapter.title）计算哈希：
+        // 见 HttpReadAloudService/TTSReadAloudService 的 getFileNameHelper 调用点。
+        // 不能用 textChapter.title——那是「替换规则 + 去引号」后的显示标题，
+        // 本书一旦配了改标题的替换规则或标题带引号，两者不同，标记会全部失效。
+        val title = textChapter.chapter.title
 
         // 1) 尝试 HttpTTS（使用 trim 后的文本，与 HttpReadAloudService.getFileNameHelper 保持一致）
         val speechRateHttp = AppConfig.speechRatePlay + 5
