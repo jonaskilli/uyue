@@ -2698,6 +2698,40 @@ abstract class BaseReadAloudService : BaseService(),
     }
 
     /**
+     * 11-29 04:5x（用户实报「点开正文，朗读高亮不对照当前朗读位置」）：
+     * 界面重建 / 回到前台后，主动**重推一次**当前进度，让红字立刻画到正在读的那一段。
+     *
+     * ## 为什么必须有它（光靠 sticky 不够）
+     * [EventBus.TTS_PROGRESS] 只在「段切换」时推（11-14 ba5df9f 删掉了段内 tick 估算推送），
+     * 而 Activity 的 observe 注册发生在 `onCreate` —— **早于**段表排版完成。
+     * sticky 在注册那一刻就补发，此时 `ReadBook.curTextChapter` 可能为 null 或
+     * `pages` 还是空的，`getReadLength()` 得 0、`getPage()` 得 null ⇒ 红字画不上，
+     * 之后也没有第二次机会（要等下一段）。用户实际感受就是「打开正文，高亮停在
+     * 上一段/根本没有」。
+     *
+     * 真机量化（03:42–03:54，8 次进入阅读页）：首个 ttsStart 延迟
+     * 0.4s / 2.4s / 6.7s / 7.3s / 49.3s / 101.7s —— 差别全看「进来时离下一次
+     * 段切换还有多久」，正是「只在段切换推」的指纹。
+     *
+     * ## 为什么用 `readAloudNumber + 1` 而不是别的值
+     * 与段切换那一笔 `upTtsProgress(readAloudNumber + 1)` 同口径（BaseReadAloudService
+     * 2590 / 2838 / 2885 行都是这个口径）。消费端拿它做
+     * `aloudSpanStart = chapterStart - 本页起点`，必须与段起点同源，否则高亮会偏。
+     *
+     * 判据里加了「章号/书身份必须与界面当前章一致」：界面还停在上一章时重推会把
+     * durChapterPos 写到旧章的坐标系里 ⇒ 页面乱跳。宁可本次不画，等切章后的那笔。
+     */
+    fun republishTtsProgress() {
+        if (!isPlay()) return
+        val tc = textChapter ?: return
+        if (tc.pageSize <= 0 || contentList.isEmpty()) return
+        val book = ReadBook.book ?: return
+        if (book.bookUrl != tc.chapter.bookUrl) return
+        if (ReadBook.durChapterIndex != tc.chapter.index) return
+        upTtsProgress(readAloudNumber + 1)
+    }
+
+    /**
      * 11-14 方案 B（用户拍板）：把**页面**翻到「正在读的段起点」所在的那一页。
      *
      * 背景：朗读单位=段，阅读单位=页，跨页段（半截段）让两者错位。真机实报

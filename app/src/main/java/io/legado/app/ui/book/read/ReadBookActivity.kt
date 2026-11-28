@@ -501,6 +501,30 @@ class ReadBookActivity : BaseReadBookActivity(),
                 ReadBook.syncProgress({ progress -> sureNewProgress(progress) })
             }
         }
+        // ===== 11-29 04:5x：从后台/别的界面回到阅读页也补推一次高亮 =====
+        // 用户场景：朗读在后台走着，点开正文——此时段表已就绪、但下一次段切换可能
+        // 还有十几秒，期间页面上一行红字都没有（见 republishTtsProgress 注释）。
+        republishReadAloudHighlight()
+    }
+
+    /**
+     * 11-29 04:5x：把「当前朗读位置」重新推给界面，让红字立刻对到正在念的那一段。
+     *
+     * 出处：用户实报「点开正文，朗读高亮不对照当前朗读位置」。
+     * 为什么不能只靠 sticky：observe 注册在 onCreate，早于段表排版完成，
+     * sticky 补发那一刻 `curTextChapter`/`pages` 还没好 ⇒ 画不上，之后要等下一段。
+     *
+     * 三个入口都要补（都在「界面刚变得可画」的时机）：
+     *   · contentLoadFinish —— 打开正文、段表排完；
+     *   · onResume —— 从后台/别的界面回来；
+     * 内部自带判据（服务在播 + 章/书身份一致 + 段表非空），不满足就什么都不做。
+     * 用 runCatching 包住：界面时序异常时绝不能影响打开正文。
+     */
+    private fun republishReadAloudHighlight() {
+        runCatching {
+            val svc = BaseReadAloudService.instance ?: return@runCatching
+            svc.republishTtsProgress()
+        }
     }
 
     override fun onPause() {
@@ -1685,6 +1709,11 @@ class ReadBookActivity : BaseReadBookActivity(),
             ReadBook.readAloud()
         }
         loadStates = true
+        // ===== 11-29 04:5x：段表排完后补推一次进度，打开正文立刻画上红字 =====
+        // 详见 BaseReadAloudService.republishTtsProgress 注释：
+        // sticky 补发发生在 onCreate（段表还没排），补不到；这里是「内容真的排好了」
+        // 的第一个时机，重推一次才能把高亮画到正在读的那段。
+        republishReadAloudHighlight()
     }
 
     /**
@@ -3063,7 +3092,20 @@ class ReadBookActivity : BaseReadBookActivity(),
         observeEvent<Boolean>(EventBus.READ_ALOUD_AUDIO_CACHE_REFRESH) {
             ReadBook.loadAudioCacheIndicators(ReadBook.curTextChapter)
         }
-        observeEvent<Int>(EventBus.TTS_PROGRESS) { chapterStart ->
+        // ===== 11-29 04:5x 修（用户实报「点开正文，朗读高亮不对照当前朗读位置」）=====
+        //
+        // 必须用 **sticky**。11-29 合并上游 0b3df20c 时，这一行被上游 66107bf3
+        // 从 `observeEventSticky` 改成了 `observeEvent`（随「滚动模式按可见段定位」
+        // 一起带进来的），后果是：
+        //   · 本 Activity 新建/重建时（点开正文），**收不到**已发布的那笔进度；
+        //   · 而进度只在「段切换」时才推（ba5df9f 起段内 tick 不再推），
+        //     长段十几秒、跨段更久 ⇒ 这期间页面上一个 `isReadAloud` 都没有
+        //     ⇒ 用户看到的就是「打开正文后高亮不跟着当前朗读位置」。
+        // 真机量化（03:42–03:54 日志 8 次进入阅读页）：首个 ttsStart 延迟
+        // 0.4s / 2.4s / 6.7s / 7.3s / 49.3s / 101.7s —— 差别全看「进来时离
+        // 下一次段切换还有多久」，正是 sticky 缺失的指纹。
+        // 改回 sticky：注册即补发最后一笔进度，打开正文立刻画上红字。
+        observeEventSticky<Int>(EventBus.TTS_PROGRESS) { chapterStart ->
             lifecycleScope.launch(IO) {
                 if (BaseReadAloudService.isPlay()) {
                     ReadBook.curTextChapter?.let { textChapter ->
