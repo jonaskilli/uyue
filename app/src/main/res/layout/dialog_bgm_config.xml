@@ -427,6 +427,49 @@
         android:layout_marginTop="4dp">
 
         <TextView
+            android:id="@+id/tv_bgm_min_segment_label"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="单首最少时长(毫秒)"
+            android:textColor="@color/primaryText"
+            android:textSize="14sp" />
+
+        <EditText
+            android:id="@+id/et_bgm_min_segment"
+            android:layout_width="80dp"
+            android:layout_height="wrap_content"
+            android:gravity="end"
+            android:inputType="number"
+            android:text="60000"
+            android:textColor="@color/primaryText"
+            android:textSize="14sp" />
+    </LinearLayout>
+
+    <!-- ===== 背景音乐设置 ===== -->
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginTop="8dp"
+        android:background="@color/bg_divider_line" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="背景音乐设置"
+        android:textColor="@color/primary"
+        android:textSize="13sp"
+        android:textStyle="bold" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:layout_marginTop="4dp">
+
+        <TextView
             android:id="@+id/tv_path_label"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

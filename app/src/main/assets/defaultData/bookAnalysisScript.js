@@ -214,43 +214,72 @@ function _buildSeqContent(t) {
         : Math.max(Math.floor(totalQuoteCount * 0.8), 1);
     // 80% 截断只给下文尾部留缓冲，当前段对话必须全部编号
     if (stopAddIndex < currentDialogCount) stopAddIndex = currentDialogCount;
-    var seqCounter = 0;
-    var seqContent = fullRawText.replace(/“/g, function (match) {
-        seqCounter++;
-        if (seqCounter <= stopAddIndex) return "【" + padZero(seqCounter, 2) + "】" + match;
-        return match;
-    });
 
-    var pairs = [];
-    var belowDialogs = _scanBelowDialogs(below);
-    var seqReg = /【(\d{1,4})】“([^”]*)”/g;
-    var m, k = 0;
-    while ((m = seqReg.exec(seqContent)) !== null) {
-        var isCurrent = k < currentDialogCount;
-        var sourceOffset = 0;
-        if (!isCurrent) {
-            var bd = belowDialogs[k - currentDialogCount];
-            sourceOffset = bd ? bd.sourceOffset : 0;
+    // 下文标题行在原文里的左引号偏移，保存时用于定位要写 0 的章节。
+    var titleLineOffsets = [];
+    var belowLineStart = 0;
+    var belowLines = below.split(/\r?\n/);
+    for (var bi = 0; bi < belowLines.length; bi++) {
+        var belowLine = belowLines[bi];
+        if (_isChapterTitleLine(belowLine)) {
+            var titleLeft = belowLine.indexOf("“");
+            if (titleLeft >= 0) titleLineOffsets.push(belowLineStart + titleLeft);
         }
-        pairs.push({
-            localSeq: m[1],
-            text: m[2],
-            isCurrent: isCurrent,
-            sourceOffset: sourceOffset
-        });
-        k++;
+        belowLineStart += belowLine.length + 1;
     }
+
+    var belowDialogs = _scanBelowDialogs(below);
+    var belowDialogIndex = 0;
+    var seqCounter = 0;
+    var outLines = [];
+    var pairs = [];
+    var currentLineCount = cleanedCurrent.split(/\r?\n/).length;
+    var textLines = fullRawText.split(/\r?\n/);
+    for (var li = 0; li < textLines.length; li++) {
+        var line = textLines[li];
+        var isTitle = _isChapterTitleLine(line);
+        var isCurrent = li < currentLineCount;
+        outLines.push(line.replace(/“/g, function (match, offset) {
+            seqCounter++;
+            var seq = padZero(seqCounter, 2);
+            // 标题引号照常编号给 AI 看；保存时由 isChapterTitle 写成 JSON 序号 0。
+            if (seqCounter > stopAddIndex && !isTitle) return match;
+
+            var right = line.indexOf("”", offset + 1);
+            var rawText = right >= 0
+                ? line.substring(offset + 1, right)
+                : line.substring(offset + 1, Math.min(line.length, offset + 1000));
+            var text = String(rawText || "").replace(/^【[0-9]+】/, "");
+            var sourceOffset = 0;
+            if (isTitle) {
+                sourceOffset = titleLineOffsets.length ? titleLineOffsets.shift() : 0;
+            } else if (!isCurrent) {
+                var bd = belowDialogs[belowDialogIndex++];
+                sourceOffset = bd ? bd.sourceOffset : 0;
+            }
+            pairs.push({
+                localSeq: seq,
+                text: text,
+                isCurrent: isCurrent,
+                isChapterTitle: isTitle,
+                sourceOffset: sourceOffset
+            });
+            return "【" + seq + "】" + match;
+        }));
+    }
+
     if (pairs.length === 0) {
         for (var f = 0; f < currentDialogs.length; f++) {
             pairs.push({
                 localSeq: padZero(f + 1, 2),
                 text: String(currentDialogs[f].text || "").replace(/^【\d+】/, ""),
                 isCurrent: true,
+                isChapterTitle: false,
                 sourceOffset: 0
             });
         }
     }
-    return { text: seqContent, pairs: pairs };
+    return { text: outLines.join("\n"), pairs: pairs };
 }
 
 function prepareNameRequest(taskJson) {

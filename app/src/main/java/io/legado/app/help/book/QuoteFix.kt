@@ -19,7 +19,7 @@ import java.util.regex.Pattern
  */
 object QuoteFix {
 
-    private const val RULES_SIZE = 15
+    private const val RULES_SIZE = 16
 
     /** 标题专用：中文全角双引号一律去掉，不参与正文引号配对规则。 */
     private val titleQuotePattern = Pattern.compile("[“”]")
@@ -43,6 +43,8 @@ object QuoteFix {
 
     private val rules: List<FixRule> by lazy {
         buildList {
+            // 0. HTML 实体归一：&quot; 视为左引号（原 reSegment 入口逻辑迁入）
+            add(plain("&quot;", "“"))
             // 1. 」 归一为反引号
             add(plain("」", "”"))
             // 2. 「 归一为起引号

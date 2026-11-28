@@ -15,6 +15,12 @@ object AiCacheFileUtil {
 
     private const val CACHE_ROOT = "/storage/emulated/0/Download/chajian/xiaoshuo/"
 
+    /** 与朗读脚本 isChapterTitleLine 同源：标题行不参与正文对话序号。 */
+    private val chapterTitleLineRegex =
+        Regex("^\\s*第\\s*[0-9一二三四五六七八九十百千零〇两]+\\s*章")
+
+    fun isChapterTitleLine(line: String): Boolean = chapterTitleLineRegex.containsMatchIn(line)
+
     /**
      * 章节名清洗规则。
      *
@@ -117,6 +123,10 @@ object AiCacheFileUtil {
         val oldFile = getChapterCacheFileByName(bookName, oldChapterTitle)
         if (!oldFile.exists()) return false
         val newFile = getChapterCacheFileByName(bookName, newChapterTitle)
+        if (newFile.exists() && oldFile.absolutePath != newFile.absolutePath) {
+            // 标题清洗后可能撞到另一章的缓存文件，不能把新标题写进别人的 JSON。
+            return false
+        }
         if (!newFile.exists() && !oldFile.renameTo(newFile)) {
             runCatching {
                 oldFile.copyTo(newFile, true)
@@ -195,6 +205,8 @@ object AiCacheFileUtil {
             val roleMap = mutableMapOf<Int, Triple<String, String, String>>()
             results.keys().forEach { key ->
                 val seq = key.toIntOrNull() ?: return@forEach
+                // 序号 0 是标题引号占位，不对应正文对话。
+                if (seq <= 0) return@forEach
                 val obj = results.getJSONObject(key)
                 val name = obj.optString("name", "")
                 if (name.isNotBlank()) {
@@ -207,32 +219,36 @@ object AiCacheFileUtil {
             }
             if (roleMap.isEmpty()) return text
 
-            val sb = StringBuilder()
             var seq = 0
-            var i = 0
-            while (i < text.length) {
-                val ch = text[i]
-                if (ch == '“') {
-                    seq++
-                    sb.append(ch)
-                    roleMap[seq]?.let { (name, gender, age) ->
-                        val genderAge = buildString {
-                            if (gender.isNotBlank()) append(gender)
-                            if (gender.isNotBlank() && age.isNotBlank()) append("/")
-                            if (age.isNotBlank()) append(age)
-                        }
-                        if (genderAge.isNotBlank()) {
-                            sb.append("<<").append(name).append("（").append(genderAge).append("）>>")
+            text.split('\n').joinToString("\n") { line ->
+                if (isChapterTitleLine(line)) {
+                    // 标题行不参与正文对话序号，即使标题里有 “ 也不消耗 seq。
+                    line
+                } else {
+                    val sb = StringBuilder()
+                    for (ch in line) {
+                        if (ch == '“') {
+                            seq++
+                            sb.append(ch)
+                            roleMap[seq]?.let { (name, gender, age) ->
+                                val genderAge = buildString {
+                                    if (gender.isNotBlank()) append(gender)
+                                    if (gender.isNotBlank() && age.isNotBlank()) append("/")
+                                    if (age.isNotBlank()) append(age)
+                                }
+                                if (genderAge.isNotBlank()) {
+                                    sb.append("<<").append(name).append("（").append(genderAge).append("）>>")
+                                } else {
+                                    sb.append("<<").append(name).append(">>")
+                                }
+                            }
                         } else {
-                            sb.append("<<").append(name).append(">>")
+                            sb.append(ch)
                         }
                     }
-                } else {
-                    sb.append(ch)
+                    sb.toString()
                 }
-                i++
             }
-            sb.toString()
         } catch (e: Exception) {
             text
         }

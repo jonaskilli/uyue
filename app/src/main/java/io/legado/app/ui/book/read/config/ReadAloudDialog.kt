@@ -325,7 +325,8 @@ class ReadAloudDialog : BaseDialogFragment(R.layout.dialog_read_aloud),
     override fun onStart() {
         super.onStart()
         (activity as? ReadBookActivity)?.danmakuHost()
-            ?.enter("readAloud", dialog?.window?.decorView as? ViewGroup)        // 书籍级/全局引擎都可能在别处改过，每次显示都按当前引擎重算左侧按钮
+            ?.enter("readAloud", dialog?.window?.decorView as? ViewGroup)
+        // 书籍级/全局引擎都可能在别处改过，每次显示都按当前引擎重算左侧按钮
         updateTtsAppButton()
         // 根据是否显示封面字幕面板，选择全屏延伸 / 底部面板两套窗口模式。
         // 不附加 isRun 条件：未朗读时也要能显示全屏界面并左右滑切换
@@ -425,7 +426,8 @@ class ReadAloudDialog : BaseDialogFragment(R.layout.dialog_read_aloud),
                 binding.llReadAloudTop.gone()
                 binding.ivFullscreenBg.gone()
                 // 共用弹幕浮层：半屏窗口不能被 match_parent 撑满，先隐藏（保留在屏状态）
-                (activity as? ReadBookActivity)?.danmakuHost()?.setVisible(false)                // 场景特效层同样 match_parent，半屏模式必须彻底移除，否则撑满窗口
+                (activity as? ReadBookActivity)?.danmakuHost()?.setVisible(false)
+                // 场景特效层同样 match_parent，半屏模式必须彻底移除，否则撑满窗口
                 binding.sceneEffectView.clearSceneEffects()
                 binding.sceneEffectView.gone()
                 WindowCompat.setDecorFitsSystemWindows(this, true)
@@ -1917,7 +1919,8 @@ class ReadAloudDialog : BaseDialogFragment(R.layout.dialog_read_aloud),
         observeEvent<String>(EventBus.READ_ALOUD_CHAPTER_CHANGED) {
             // 章节变化时更新章节名
             binding.tvChapterName.text = ReadBook.curTextChapter?.title ?: it
-            // 弹幕的切章清理统一由 DanmakuHost 处理            currentSceneEffects = emptyList()
+            // 弹幕的切章清理统一由 DanmakuHost 处理
+            currentSceneEffects = emptyList()
             firedSceneAnchors.clear()
             binding.sceneEffectView.clearSceneEffects()
         }

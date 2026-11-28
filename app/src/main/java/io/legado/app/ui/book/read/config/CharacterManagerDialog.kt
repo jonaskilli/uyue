@@ -374,6 +374,8 @@ class CharacterManagerDialog : DialogFragment() {
         for (p in 0..pageIndex) {
             val pg = chapter.getPage(p) ?: continue
             pg.lines.forEach { line ->
+                // 与 attachAnnotations 同源：标题行不参与对话序号。
+                if (line.isTitle) return@forEach
                 line.columns.forEach { column ->
                     if (column is TextColumn && column.charData == "“") seq++
                 }
@@ -1510,6 +1512,7 @@ class CharacterManagerDialog : DialogFragment() {
                 listOf(
                     bookName,
                     bookName.trim(),
+                    AiCacheFileUtil.sanitizeBookName(bookName),
                     bookName.replace(Regex("[\\\\/:*?\"<>|]"), "_"),
                     bookName.replace(Regex("[\\\\/:*?\"<>|]"), "").trim()
                 ).filter { it.isNotBlank() && it != "." && it != ".." }

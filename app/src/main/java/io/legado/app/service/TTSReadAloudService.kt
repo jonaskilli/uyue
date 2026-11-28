@@ -733,6 +733,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 而那时用户正在听当前段，感知不到）。
      */
     private val forwardSynthQuietMs = 500L    /** 主合成协程 */
+/** 主合成协程 */
     private var synthesisTask: Job? = null
 
     // ==================== 跨章预加载（11-20 重写） ====================
@@ -1389,7 +1390,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             runCatching {
                 val n = countBufferedAhead(
                     nowSpeak,
-                    textChapter?.title ?: textChapter?.chapter?.title ?: "",
+                    textChapter?.chapter?.title ?: textChapter?.title ?: "",
                 )
                 io.legado.app.help.ReadProgressFile.reportBufferedAhead(n)
             }
@@ -1517,7 +1518,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 哈希不匹配 ⇒ 全部判成没备好。两处必须同改，缺一不可。
             countBufferedAhead(
                 nowSpeak,
-                textChapter?.title ?: textChapter?.chapter?.title ?: chapterTitle,
+                textChapter?.chapter?.title ?: textChapter?.title ?: chapterTitle,
             ),
         )
         // 登记后跑的**局部协程**：用服务级 scope（不挂在任何调用方的 job 下），
@@ -2223,7 +2224,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             return getSpeakFileAsMd5(fileName)
         }
         val utteranceId = "${AppConst.APP_TAG}$index"
-        val chapterTitle = textChapter?.title ?: textChapter?.chapter?.title ?: ""
+        // 音频缓存哈希统一按原始章节名，替换/修复后的显示标题不参与。
+        val chapterTitle = textChapter?.chapter?.title ?: ""
         // 11-18 六调：整段预算从**进入本段**就起算（快重试也计入），这样「设 60 秒」
         // 就是真的 60 秒见分晓，而不是「快重试 3 次 + 慢重试再 60 秒」。
         val segmentDeadline = SystemClock.elapsedRealtime() + slowRetryBudgetMs
@@ -2375,7 +2377,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         playErrorNo = 0
         itemRetryPending = false
 
-        val chapterTitle = textChapter?.title ?: textChapter?.chapter?.title ?: ""
+        // 音频缓存哈希统一按原始章节名，替换/修复后的显示标题不参与。
+        val chapterTitle = textChapter?.chapter?.title ?: ""
         val endIndex = if (singleParagraphMode) (nowSpeak + 1).coerceAtMost(contentList.size) else contentList.size
         // 11-16 用户令：「开头我不想要预热，我想在朗读一段时间后才有」。
         // 原此处「点朗读就把开头 4 段打包预热」已删除——真机实证它会与首段播放请求
@@ -2413,6 +2416,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 期间日志页一行不显示。
 
                 val rawText = getRawText(i)
+                val speakText = applyTtsScripts(rawText, paragraphIndex = i)
                 val isEndMarker = i == contentList.lastIndex
                 // 11-14 晚（修「连点下一段顿一下才出声」，原因经日志量化）：
                 // **缓存命中时直接排队播放，不再跑规则脚本、不再走静音判定**。
@@ -2829,7 +2833,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         if (singleParagraphMode) return
         if (nowSpeak < PRELOAD_START_AFTER) return
         if ((nowSpeak - PRELOAD_START_AFTER) % PRELOAD_BATCH_SIZE != 0) return
-        val chapterTitle = textChapter?.title ?: textChapter?.chapter?.title ?: ""
+        val chapterTitle = textChapter?.chapter?.title ?: textChapter?.title ?: ""
         val endIndex = contentList.size
         // ===== 11-16 二修（真机两轮实锤「预合成 8 段命中 1 段 → 0/3」）=====
         //
@@ -3154,14 +3158,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             // 与 reportSynthFront 同一函数、同一基准，两条路写同一字段不打架。
                             countBufferedAhead(
                                 nowSpeak,
-                                textChapter?.title ?: textChapter?.chapter?.title ?: "",
+                                textChapter?.chapter?.title ?: textChapter?.title ?: "",
                             ),
                             // 11-23 21:5x：书名/章名与段表同源（黄条指错书的根治）。
                             // bookName 来自 readAloudBookName（与 textChapter 同一次快照，
                             // bookUrl 对不上时为空串=UTTS 不显示黄条）；chapterTitle 就是
                             // 本服务段表所属那一章的标题，不再让读方另读 ReadBook.curTextChapter。
                             readAloudBookName,
-                            textChapter?.title ?: textChapter?.chapter?.title ?: "",
+                            textChapter?.chapter?.title ?: textChapter?.title ?: "",
                         )
                         lastNowSpeak = nowSpeak
                         lastProgressHeartbeatMs = System.currentTimeMillis()
@@ -3937,7 +3941,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 同一时刻会算出两个不同的数，数字就会来回跳。
                 countBufferedAhead(
                     nowSpeak,
-                    textChapter?.title ?: textChapter?.chapter?.title ?: "",
+                    textChapter?.chapter?.title ?: textChapter?.title ?: "",
                 ),
             )
             AppLog.put(

@@ -340,6 +340,7 @@ class ChapterListFragment : VMBaseFragment<TocViewModel>(R.layout.fragment_chapt
 
             BookHelp.renameChapterCacheFile(book, oldFileName, newFileName)
             AiCacheFileUtil.renameChapterCache(book.name, oldCacheTitle, newCacheTitle)
+            // AI 生图缓存仍按原始章节名，不属于角色标注缓存体系
             AiImagePersistentCache.renameChapter(book.name, chapter.index, oldTitle, newTitle)
             appDb.bookChapterDao.update(chapter)
 

@@ -17,18 +17,15 @@
     <string name="menu_import_github">导入 Github 数据</string>
     <string name="menu_replace_rule">净化替换</string>
     <string name="menu_send">发送</string>
-
     <string name="dialog_title">提示</string>
     <string name="dialog_cancel">取消</string>
     <string name="dialog_confirm">确定</string>
     <string name="dialog_setting">去设置</string>
     <string name="tip_cannot_jump_setting_page">无法跳转至设置界面</string>
-
     <string name="manual_input">手动输入</string>
     <string name="enter_directory_path">请输入目录路径</string>
     <string name="invalid_directory">目录路径无效</string>
     <string name="empty_directory_input">目录路径不能为空</string>
-
     <string name="dynamic_click_retry">点击重试</string>
     <string name="dynamic_loading">正在加载</string>
     <string name="draw">提醒</string>
@@ -222,7 +219,7 @@
     <string name="replace_rule">替换规则</string>
     <string name="replace_to">替换为</string>
     <string name="img_cover">封面</string>
-   <string name="book">书</string>
+    <string name="book">书</string>
     <string name="volume_key_page">音量键翻页</string>
     <string name="mouse_wheel_page">鼠标滚轮翻页</string>
     <string name="click_turn_page">点击翻页</string>
@@ -473,7 +470,6 @@
     <string name="rule_replace_regex">替换规则（replaceRegex）</string>
     <string name="rule_source_regex">资源正则（sourceRegex）</string>
     <string name="rule_pay_action">购买操作（payAction）</string>
-
     <string name="source_icon">图标（sourceIcon）</string>
     <string name="r_articles">列表规则（ruleArticles）</string>
     <string name="r_next">列表下一页规则（ruleNextArticles）</string>
@@ -594,14 +590,12 @@
     <string name="on_change_source">正在换源请等待…</string>
     <string name="chapter_list_empty">目录列表为空</string>
     <string name="text_letter_spacing">字距</string>
-
     <string name="source_tab_base">基本</string>
     <string name="source_tab_search">搜索</string>
     <string name="source_tab_find">发现</string>
     <string name="source_tab_info">详情</string>
     <string name="source_tab_toc">目录</string>
     <string name="source_tab_content">正文</string>
-
     <string name="e_ink_mode">E-Ink 模式</string>
     <string name="e_ink_mode_detail">去除动画，优化电纸书使用体验</string>
     <string name="web_menu">Web 服务</string>
@@ -887,7 +881,8 @@
     <string name="auto_clear_expired">自动清除过期搜索数据</string>
     <string name="auto_clear_expired_summary">超过一天的搜索数据</string>
     <!-- 11-14 用户令：功能已改为「只切超长段」，名字必须跟着改，否则功能变了名没变 -->
-    <string name="re_segment">长段拆分</string>    <string name="fix_quote">双引号修复</string>
+    <string name="re_segment">长段拆分</string>
+    <string name="fix_quote">双引号修复</string>
     <string name="style_name">样式名称：</string>
     <string name="empty_msg_import_book">点击右上角文件夹图标，选择文件夹</string>
     <string name="scan_folder">智能扫描</string>

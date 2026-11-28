@@ -130,15 +130,18 @@ data class TextChapter(
      */
     fun getReadLength(pageIndex: Int): Int {
         if (pageIndex < 0 || pages.isEmpty()) return 0
-        return pages[min(pageIndex, lastIndex)].chapterPosition
-        /*
-        var length = 0
-        val maxIndex = min(pageIndex, pages.size)
-        for (index in 0 until maxIndex) {
-            length += pages[index].charSize
+        val index = min(pageIndex, lastIndex)
+        val position = pages[index].chapterPosition
+        // 存量排版脏数据兜底：某些页 chapterPosition 退化为 0 时，
+        // 用前面各页字符数累加定位，避免朗读起点和高亮跳回第 1 页标题。
+        if (position <= 0 && index > 0) {
+            var length = 0
+            for (i in 0 until index) {
+                length += pages[i].charSize
+            }
+            if (length > 0) return length
         }
-        return length
-        */
+        return position
     }
 
     /**
@@ -245,6 +248,23 @@ data class TextChapter(
         val pageSize = pages.size
         if (pageSize == 0) {
             return -1
+        }
+        // 排版脏数据时所有 chapterPosition 可能退化为 0，此时二分会把任意位置
+        // 判成中间页，导致翻页/高亮错乱。检测非递增序列时改用按页字符数累加定位。
+        var monotonic = true
+        for (i in 1 until pageSize) {
+            if (pages[i].chapterPosition <= pages[i - 1].chapterPosition) {
+                monotonic = false
+                break
+            }
+        }
+        if (!monotonic) {
+            var length = 0
+            for (i in pages.indices) {
+                length += pages[i].charSize
+                if (charIndex < length) return i
+            }
+            return pages.lastIndex
         }
         val bIndex = pages.fastBinarySearchBy(charIndex, 0, pageSize) {
             it.chapterPosition
