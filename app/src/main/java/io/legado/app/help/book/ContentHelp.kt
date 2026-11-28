@@ -192,17 +192,8 @@ object ContentHelp {
                 // 单段仍超 HARD_MAX_LENGTH(80) 时，才用句中标点/按字数补切。
                 //
                 // 正常网文触不到 80（实测切完最长 24~63 字），故切分结果**逐段完全
-                // 不变**；只有异常段落才走降级。引号内仍然绝不下刀。
-                val secondary = ArrayList<Int>()
-                for (i in 1 until bodyText.length) {
-                    if (depths[i] == 0 &&
-                        match(MARK_SENTENCES_MID, bodyText[i - 1]) &&
-                        !match(MARK_SENTENCES_MID, bodyText[i]) &&
-                        bodyText[i] != '“' && bodyText[i] != '"'
-                    ) {
-                        secondary.add(i)
-                    }
-                }
+                // 不变**；只有异常段落才走降级。
+                val secondary = collectMidCuts(bodyText, depths)
                 refineOverLong(bodyText, depths, secondary, cuts)
                 cuts.sort()
             } else {
@@ -412,6 +403,66 @@ object ContentHelp {
             if (!cuts.contains(p)) cuts.add(p)
         }
         return cuts
+    }
+
+    /**
+     * 规则③ 的第 2 级切点：句中标点（逗号/分号/顿号/破折号/省略号）。
+     *
+     * ## 引号口径与第 1 级（句末）保持一致 —— 11-29 补齐
+     *
+     * 第 1 级 `collectSentenceEnds` 明确写着「一层引号内也切」（否则对话多的书
+     * 永远切不动，11-14 实测出版书引号占比 67%~96%）。但本函数初版只认
+     * `depths[i] == 0`（引号外），两级口径不一致，后果是：
+     *
+     *   大段引语里「逗号多、句号少」时 —— ①级切不出点、②级拿不到候选、
+     *   ③级硬切又只在引号外找 ⇒ **三级全废，仍是一整段**。
+     *   实测「引号内 280 字逗号连缀」正是这个结果。
+     *
+     * 现改为与 ①级同口径：允许一层引号内（`depths <= 1`），仍拒绝嵌套引号
+     * （`depths > 1` 不下刀，与 `addCut` 的语义保险一致）。
+     *
+     * ## 半角句点：只认「英文句末」，不认「省略号 / 数字 / 缩写」
+     *
+     * `MARK_SENTENCES_MID` 里含半角 `.`，直接用它会在这些地方误切：
+     *   · 省略号 `...` / `......` —— 断在「没说完」后面，割裂语气
+     *     （技术文档 §二 原始定稿理由：「半角 ... 有意不认」）
+     *   · 数字 `3.14`、缩写 `Mr.`、域名 `a.com` —— 切了就是错的
+     *
+     * 半角点单独判定：**只有「点 + 空白」才算英文句末**，其余情况跳过。
+     * 中文全角标点不受影响，一律照切。
+     *
+     * @return 候选切点（字符下标，切在该位置之前）
+     */
+    private fun collectMidCuts(line: String, depths: IntArray): List<Int> {
+        val out = ArrayList<Int>()
+        for (i in 1 until line.length) {
+            // 引号口径同第 1 级：一层引号内也允许，嵌套引号不下刀
+            if (depths[i] > 1) continue
+            val prev = line[i - 1]
+            val cur = line[i]
+            if (cur == '“' || cur == '"') continue
+            val isMid = if (prev == '.') {
+                // 半角点：只在「英文句末」时算切点，即 `点 + 空白` 且**前面不是点**。
+                //
+                // ⚠️ 11-29 用户点出的坑：「怕省略号不标准被分开」。
+                // 省略号在中文文本里常被写成半角 `...` / `......`，若后面恰有空格
+                // （`他犹豫了很久... 然后走了`），只判「点+空白」就会把省略号切开。
+                // 故必须再排除「前一个字符也是点」——那说明这一串是省略号，
+                // 不管后面有没有空格都不切。
+                //
+                // 实测覆盖（11-29）：
+                //   `... 后跟空格`     → 不切 ✅（本次修的就是它）
+                //   `...... 后跟空格`  → 不切 ✅
+                //   `He said hello. T` → 切   ✅英文句末
+                //   `3.14`（后跟数字） → 不切 ✅
+                //   `a.com`（后跟字母）→ 不切 ✅
+                cur.isWhitespace() && (i < 2 || line[i - 2] != '.')
+            } else {
+                match(MARK_SENTENCES_MID, prev) && !match(MARK_SENTENCES_MID, cur)
+            }
+            if (isMid && !out.contains(i)) out.add(i)
+        }
+        return out
     }
 
     /**
