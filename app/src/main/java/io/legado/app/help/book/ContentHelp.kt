@@ -306,7 +306,35 @@ object ContentHelp {
         var i = 0
         while (i < line.length) {
             val inQuote = depths[i] == 1
-            if ((depths[i] == 0 || inQuote) && match(MARK_SENTENCES_END, line[i])) {                var end = i + 1
+            if ((depths[i] == 0 || inQuote) && match(MARK_SENTENCES_END, line[i])) {
+                // ===== 11-29 用户令「波浪号也处理一下」：`~` 单独判定 =====
+                //
+                // `~` 与 `。！？` 语义不同：它是**语气符号**，可能出现在句尾
+                // （`同意啦~`），也可能夹在半句中间延长语气（`好~我知道了`）。
+                // 前者断在它后面合理，后者断开就是割裂半句——
+                // 技术文档 §六 原文也是这个顾虑（「波浪号是语气符号，断在它后面
+                // 会割裂半句」），只是那句说的是 UTTS 的正则，U阅 这边一直没实现。
+                //
+                // 判据：**`~` 后面紧跟的是标点/引号/空白/行尾 ⇒ 算句末；紧跟汉字 ⇒ 不算**。
+                //   同意啦~            → 行尾      ⇒ 切 ✅
+                //   同意啦~！          → 跟标点    ⇒ 切 ✅（由下方扫描连符处理）
+                //   好~我知道了        → 跟汉字    ⇒ 不切 ✅（避免割裂半句）
+                var isRealEnd = true
+                if (line[i] == '~') {
+                    var k = i + 1
+                    while (k < line.length &&
+                        (match(MARK_SENTENCES_END, line[k]) || match(QUOTE_CLOSERS, line[k]))
+                    ) {
+                        k++
+                    }
+                    // k 指向该句末串之后第一个字符；还是汉字/字母数字则说明 `~` 在句中
+                    isRealEnd = k >= line.length || !line[k].isLetterOrDigit()
+                }
+                if (!isRealEnd) {
+                    i++
+                    continue
+                }
+                var end = i + 1
                 while (end < line.length &&
                     (match(MARK_SENTENCES_END, line[end]) || match(QUOTE_CLOSERS, line[end]))
                 ) {
@@ -393,9 +421,23 @@ object ContentHelp {
         // 规则②：每个候选点都切
         for (p in positions) {
             if (p <= 0 || p >= lineLength) continue
-            // 规则③：切出来不足 MIN_MERGE_LENGTH 的，不设切点（等于并回前段）。
-            // 判定看「这一段相对上一个切点有多长」，不是相对段首——
-            // 否则连续几个短句会被反复跳过，最后一段反而超长。
+            // ===== 规则③：切出来不足 MIN_MERGE_LENGTH(15) 字的段，怎么处理 =====
+            //
+            // **不是删掉、不是丢内容，而是「不在那里下刀」** —— 切点跳过之后，
+            // 那一小段自然被并进**前一段**（因为下一个合法切点到来前不切）。
+            // 所以最终文本一个字符都不会少，只是段首尾边界不同。
+            //
+            // 判定看「这一段相对上一个切点有多长」，不是相对段首：
+            // 若按段首算，连续几个短句会被反复跳过，累计到最后一段反而超长。
+            //
+            // 例：`“尝尝。”这是什么。天太黑了。他转身就走。……`（>50 字）
+            //   `“尝尝。”` 只有 5 字 ⇒ 跳过这个切点 ⇒ 并进后面那句
+            //   ⇒ 得到 `“尝尝。”这是什么。` 而不是让 5 字独立成段。
+            //
+            // 为什么必须并回（11-14 用户实测定稿）：每段都要单独发一次合成请求，
+            // 5 个字独立开口、独立收尾、段间还停一拍，恰恰破坏用户最在意的
+            // 合成语义连贯性。实测《明雾烟》10 个超长段完全放任会切出
+            // `[5, 33, 17]`、`[5, 44]` 这类光杆碎片。
             val prev = cuts.lastOrNull() ?: 0
             if (p - prev < MIN_MERGE_LENGTH) continue
             // 末尾残段过短也并回：不在这里切，让它留在最后一段里
