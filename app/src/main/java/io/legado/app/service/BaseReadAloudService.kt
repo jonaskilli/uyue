@@ -2456,8 +2456,6 @@ abstract class BaseReadAloudService : BaseService(),
             if (singleParagraphMode || continueFromParagraph) {
                 // 两者都要求从段落开头朗读，而非从页面/章节的中间位置切入
                 paragraphStartPos = 0
-            } else if (locateByParagraph) {
-                paragraphStartPos = 0
             } else {
                 // 11-13 下午口径统一（用户拍板「第三条要从段首读」）：翻页跟随
                 //（startPos==0）无论按页与否都从完整段首读。此前非按页模式算
@@ -2552,8 +2550,6 @@ abstract class BaseReadAloudService : BaseService(),
                     //
                     // toLast 的复位时机保持不变（它控制的是落点是否算到上一章末段，
                     // 与跳段无关）。
-                    }
-                    // 11-13 晚 用户纠正：**不做任何跳段**，点「朗读」恒从当前落点段读。
                     //
                     // 历史：这个「nowSpeak != 0 就跳下一段」的分支是当年为绕开
                     // 「页首半截段从断字处起读」而设的权宜之计——跳过当前段就等于
