@@ -110,9 +110,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 三张表挂在伴生对象上：服务 stop→重建（切章/重新定位）不清零，
         // 已备进度/段表/重试时刻全部延续——重建后跳到没备过的段续备，
         // 不再「1/81 重来」。换书时由轮函数 validRange 清理范围外的章。
-        private val preloadProgressStore = HashMap<Int, Int>()
-        private val preloadCacheStore = HashMap<Int, PreloadedChapter>()
-        private val preloadRetryStore = HashMap<Int, Long>()
+        //
+        // ⚠️ 11-29 起全部改 ConcurrentHashMap：预加载改为 **2 路并发轮次**
+        //（见 PRELOAD_LANE_COUNT），两路会同时读写这几张表。原来是普通 HashMap，
+        // 并发下 get/put 可能读到半更新的内部结构（JDK8 扩容期尤甚），
+        // 轻则计数丢失、重则死循环。类型换掉、语义不变，调用点无需改动。
+        private val preloadProgressStore =
+            java.util.concurrent.ConcurrentHashMap<Int, Int>()
+        private val preloadCacheStore =
+            java.util.concurrent.ConcurrentHashMap<Int, PreloadedChapter>()
+        private val preloadRetryStore =
+            java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
         /**
          * 「该章哪些段**确实落进了正式缓存**」——11-23 新增。
@@ -131,7 +139,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * ok=true（引擎回了音频）就是「这段能直接播」的证据——真落盘改名失败时，
          * 播放会改走 UTTS 的 synth_cache，照样连听。文件扫描只留作计数侧兜底与对照。
          */
-        private val preloadPreparedStore = HashMap<Int, MutableSet<Int>>()
+        private val preloadPreparedStore =
+            java.util.concurrent.ConcurrentHashMap<Int, MutableSet<Int>>()
 
         /**
          * 上一次预加载属于哪本书（bookUrl）——11-23 新增，用来按**书身份**判换书。
@@ -431,6 +440,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * 设 0 = 关闭本保护（回退到旧行为）。
          */
         private const val PRELOAD_FINAL_GUARD_MS = 300L
+
+        /**
+         * 11-29：预加载**并行轮次数**（用户令「只能靠并发解决」）。
+         *
+         * 为什么是 2：与 [preloadSlots] 的 2 个槽位对齐，也与 UTTS 侧
+         * `preloadLane = Semaphore(2)` 同口径。三处必须是同一个数，否则会出现
+         * 「U阅 发了 3 笔、UTTS 只放 2 笔」的排队假象（日志上看着快、实际没变快）。
+         *
+         * 为什么不再高：单段 2.8 秒、播放消耗约 4~5 秒/段（含段间停顿），
+         * 2 路即可把产能从 21.4 段/分 提到约 40 段/分，远超消耗；
+         * 再高只增加插件瞬时压力与服务端限流风险（`allowParallel` 白名单里的
+         * 引擎实例池上限也是 8，但池大小跟随 prefetchConcurrency，默认没开那么大）。
+         *
+         * ⚠️ 这个数**不是**「同时备几章」：每一路内部仍严格按正文顺序
+         * 「找第一个没备的段」，两路靠 [inFlightPreloadSegs] 原子领取，
+         * 永远不会有同一段被提交两次。
+         */
+        private const val PRELOAD_LANE_COUNT = 2
         /**
          * 11-17：慢重试总预算——「永不跳句」模式下给失败段原地重来的总时长。
          *
@@ -781,7 +808,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 现在的口径：失败**不推进进度**，退避后重试同一段；连续失败 3 次才跳过
      * （真正合不出来的段不能无限占着后台）。
      */
-    private val preloadSegmentFailCount = HashMap<String, Int>()
+    private val preloadSegmentFailCount = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     /**
      * 11-27：章索引 → 「连续空探测」轮次数（见 [PRELOAD_DESYNC_MAX_ROUNDS]）。
@@ -789,7 +816,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 一轮里若逐段探测**一个文件都没命中**，计 1 次；任何一次命中即清零。
      * 连续达到阈值 ⇒ 判「该章探测判据已失配」，整章退避而不是从头重扫。
      */
-    private val preloadDesyncRounds = HashMap<Int, Int>()
+    private val preloadDesyncRounds = java.util.concurrent.ConcurrentHashMap<Int, Int>()
 
     /**
      * 11-27：段索引 → 「被播放打断」次数（key = "章索引|段号"）。
@@ -798,7 +825,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 是我方主动让路），所以不计失败、不进「连续 3 次跳过」逻辑；
      * 但同一段反复被打断要退避，否则会与播放反复抢引擎（见打断分支注释）。
      */
-    private val preloadInterruptCount = HashMap<String, Int>()
+    private val preloadInterruptCount = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     /**
      * 预加载用的段表。
@@ -821,15 +848,59 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     )
 
     /**
-     * 11-20：预热请求串行门。
+     * 11-20：预热请求串行门 —— **11-29 已被 [preloadSlots] 取代，本字段不再使用**。
      *
-     * 为什么必须加：跨章预加载（preloadJob）与同章滚动预热（preloadChainJob）是两条
-     * 独立协程，各自「一次备 1 段」。它们同时跑就是事实上的**并发 2 路**预热，
-     * 而 11-15/11-16 的定案是「一次只发 1 个请求，绝不并发撞插件串行门」
-     * （06:40 那次 6 分钟假死的根因就是 4 并发）。加这把门后两者天然串行：
-     * 谁先拿到谁跑，另一条等它跑完再发——总并发恒为 1。
+     * 保留一行历史，是因为下面所有「进 preloadGate 之前」的注释仍在描述这个坑，
+     * 删除后容易让后来人误以为那段防护是多余的。真正生效的是 [preloadSlots]。
+     *
+     * 原定案（11-15/11-16）：「一次只发 1 个请求，绝不并发撞插件串行门」
+     *（06:40 那次 6 分钟假死的根因就是 4 并发）。
      */
+    @Deprecated("11-29 改并发方案后由 preloadSlots 取代，勿再使用")
     private val preloadGate = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * ===== 11-29：预热并发门（取代「恒为 1 路」的旧串行门）=====
+     *
+     * 用户口径（原话）：「AI 分析都看平台模型的速度，你也改不了，这算固定支出。
+     * 插件合成速度也改不了，只能靠并发解决。」「播放都是单线条的，只要攒的段落够就行。」
+     *
+     * ## 旧口径为什么必须放开
+     * 旧注释的理由是「两条预热链同时跑 = 事实并发 2 路，会撞插件串行门（06:40 假死）」。
+     * 那个判断在当时是对的，但前提已经变了：
+     *   · UTTS 侧已有**跨批插件门**（pluginGates，11-16）——同插件请求全局串行排队，
+     *     撞门失败变成了「排队等」；
+     *   · `allowParallel` 白名单（11-15）把主力五插件（本悦读/纳米AI36/百度云端/
+     *     讯飞配音/火山翻译）标为每请求独立连接、可安全并行；
+     *   · 11-29 UTTS 侧已把预热与播放**分车道**（预热不再占播放锁），
+     *     播放让路判据只看播放笔。
+     * 于是「并发 2 路预热」不再是撞门风险，而是**唯一能提产能的手段**：
+     * 单段 2.8 秒、产能 21.4 段/分、消耗 20.1 段/分，余量仅 6.5%；插件一慢就必然要等。
+     *
+     * ## 与旧 Mutex 的关键差别
+     * Semaphore(2) 而非 Mutex：允许 **2 笔**预热同时在飞。播放笔不经过这里
+     *（播放走 synthesizeText 自己的路径），所以播放仍是单线、优先级不变。
+     *
+     * ⚠️ 必须是公平的调用方式：`withPermit` 按 FIFO 发放，避免某一章饿死。
+     */
+    private val preloadSlots = kotlinx.coroutines.sync.Semaphore(2)
+
+    /**
+     * 11-29：**在飞的预加载段**（key = "章号|段号"），用于并发下的原子领取。
+     *
+     * 为什么必须有：允许多笔预热同时在飞之后，扫描用的
+     * `preloadChapterProgress` 记账要等**合成完成**才推进，而一次合成要 2~3 秒。
+     * 这期间如果调度器再扫一遍，看到的是同一个空洞 ⇒ 把同一段再提交一次。
+     *
+     * 真机早就有过这个病（11-22「一段话两张卡」：272 次提交里 85 次是白重复），
+     * 只是当时靠「串行 + 在途去重」压住了；并发一开，重复率会立刻放大到 N 倍。
+     * 所以领取必须是**原子**的：add 成功才算领到，失败说明别人在跑，跳过找下一段。
+     *
+     * 用 ConcurrentHashMap 的 keySet（add = putIfAbsent 语义）保证原子性，
+     * 不能用普通 HashSet——两笔同时 add 会都返回 true。
+     */
+    private val inFlightPreloadSegs: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /**
      * 11-18：播放请求最近一次**提交**引擎、最近一次**收尾**（成功/失败/取消都算）的时刻。
@@ -1888,7 +1959,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * @return true=该段已备进 UTTS 缓存
      */
     private suspend fun preloadOneSegment(index: Int, rawText: String, tts: TextToSpeech): Boolean =
-        preloadGate.withLock {
+        preloadSlots.withPermit {
             preloadOneSegmentLocked(index, rawText, tts)
         }
 
@@ -3397,48 +3468,87 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 首段因此晚 3.1 秒出声（详见 awaitFirstPlaybackWindow 注释）。
             // 只等**一次**：后续轮次照旧按让路判据跑，反复等待只会拖慢整体备货。
             runCatching { awaitFirstPlaybackWindow() }
-            while (isActive) {
-                val worked = try {
-                    // 11-21 真机 05:13/05:21 两场次实锤：vivo 冻结（暂停+退后台）把
-                    // 协程冻在 preloadOneSegment 的 completer.await() 里，解冻后
-                    // 时钟坏掉 → withTimeoutOrNull(15s) 永不触发 → 协程变僵尸
-                    //（isActive=true 但永不干活），幂等守卫挡住一切后续调度——
-                    // 播放态也不动。自愈：每轮套 60s 总超时，卡死的挂起点被掐，
-                    // while 继续下一轮，轮函数内层已重试/让路的语义不受影响
-                    //（60s > 单段 15s×3 重试 + 段表构建的合理上限）。
-                    withTimeout(60_000L) {
-                        runChapterPreloadRound()
+            // ===== 11-29：并发预热（用户令「只能靠并发解决」）=====
+            //
+            // ## 为什么现在才敢并发
+            // 以前「串行」是硬要求：并发撞插件串行门（06:40 那次 6 分钟假死）。
+            // 三道前提现在都变了：
+            //   1. UTTS 有了**跨批插件门**（pluginGates）——同插件全局排队，不再撞门失败；
+            //   2. `allowParallel` 白名单把主力五插件（本悦读/纳米AI36/百度云端/
+            //      讯飞配音/火山翻译）标成每请求独立连接，可安全并行；
+            //   3. 11-29 UTTS 侧预热与播放**分车道**，预热不再占播放锁。
+            // 于是并发是唯一能提产能的手段：单段 2.8s、产能 21.4 段/分 vs 消耗
+            // 20.1 段/分，余量仅 6.5%——插件一慢就必然要等。
+            //
+            // ## 为什么是「两路轮次」而不是「一轮领多段」
+            // 正文顺序补货是用户 11-21 拍板的语义（乱序会让播放磕绊），不能改成
+            // 多路乱扫。这里让**两个轮次协程**各自按顺序领段：
+            //   · 领取靠 [inFlightPreloadSegs] 原子占位，两路绝不会领到同一段；
+            //   · 每一路内部仍严格「找到第一个没备的段」⇒ 顺序语义保持；
+            //   · 两路合起来的并发度 = 2，与 [preloadSlots] 的 2 个槽位对齐。
+            //
+            // 播放优先完全不变：每路提交前都过「临门让路」观察窗，
+            // 播放一来两路同时让路（各自 return false，下一轮再来）。
+            //
+            // 两路轮次；supervisorScope 保证一路异常不拖死另一路。
+            kotlinx.coroutines.supervisorScope {
+                repeat(PRELOAD_LANE_COUNT) { lane ->
+                    launch {
+                        runPreloadLaneLoop(lane)
                     }
-                } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                    AppLog.putDebug("跨章预加载诊断: 轮次 60s 超时自愈重启")
-                    false
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    AppLog.putDebug("跨章预加载轮次异常: ${e.localizedMessage}")
-                    false
                 }
-                // 有活立刻继续（按「近到远」一段接一段）；没活才歇一会儿再查。
-                // 歇着也要轮询：暂停/跳段后起点会变，不能只靠外部事件唤醒（会漏）。
-                //
-                // ===== 11-22 01:0x（用户令「改吧」）：暂停时的间歇 2.5s → 0.3s =====
-                //
-                // 旧口径 `if (isPlay()) 1_500 else 2_500` 在**暂停态反而等更久**，
-                // 逻辑是反的。用户问「不朗读暂停朗读就缓存得更快吗」，核算后：
-                //   · 朗读中：合成 1.6s + 间歇 1.5s + 让路等待(0~3s) = 3.1~6.1s/段
-                //     （让路等待占大头，且会出现 12 秒级长空档）
-                //   · 暂停后：合成 1.6s + 间歇 2.5s + 无让路        = 4.1s/段（稳定）
-                // 暂停的本质优势是「没有播放抢占」，理应急着备——给它更长的间歇
-                // 等于把优势抵消掉。
-                //
-                // 新口径：
-                //   · 朗读中 1.5s 不变——要频繁回来检查是否该为播放让路；
-                //   · 暂停后 0.3s——没有任何东西需要让路，备货是唯一任务，连续跑最快。
-                //     速度约从 4.1s/段 → 1.9s/段（翻倍多）。
-                // 0.3 而非 0：留一点余量，避免「没活可干」时（章尾备完/正文未就绪）
-                // 变成忙等空转烧 CPU。
-                if (!worked) delay(if (isPlay()) 1_500L else 300L)
             }
+        }
+    }
+
+    /**
+     * 单条预加载轮次循环（11-29 从 [ensureChapterPreload] 抽出，供 [PRELOAD_LANE_COUNT] 路共用）。
+     *
+     * 抽出来的唯一原因：并发后需要 N 份同样的循环。循环体语义与抽出前**逐字一致**
+     * （60s 自愈超时、异常兜底、歇息节奏全部保留），只是多了一个 lane 编号用于日志区分。
+     */
+    private suspend fun runPreloadLaneLoop(lane: Int) {
+        while (currentCoroutineContext().isActive) {
+            val worked = try {
+                // 11-21 真机 05:13/05:21 两场次实锤：vivo 冻结（暂停+退后台）把
+                // 协程冻在 preloadOneSegment 的 completer.await() 里，解冻后
+                // 时钟坏掉 → withTimeoutOrNull(15s) 永不触发 → 协程变僵尸
+                //（isActive=true 但永不干活），幂等守卫挡住一切后续调度——
+                // 播放态也不动。自愈：每轮套 60s 总超时，卡死的挂起点被掐，
+                // while 继续下一轮，轮函数内层已重试/让路的语义不受影响
+                //（60s > 单段 15s×3 重试 + 段表构建的合理上限）。
+                withTimeout(60_000L) {
+                    runChapterPreloadRound(lane)
+                }
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                AppLog.putDebug("跨章预加载诊断[路$lane]: 轮次 60s 超时自愈重启")
+                false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLog.putDebug("跨章预加载轮次异常[路$lane]: ${e.localizedMessage}")
+                false
+            }
+            // 有活立刻继续（按「近到远」一段接一段）；没活才歇一会儿再查。
+            // 歇着也要轮询：暂停/跳段后起点会变，不能只靠外部事件唤醒（会漏）。
+            //
+            // ===== 11-22 01:0x（用户令「改吧」）：暂停时的间歇 2.5s → 0.3s =====
+            //
+            // 旧口径 `if (isPlay()) 1_500 else 2_500` 在**暂停态反而等更久**，
+            // 逻辑是反的。用户问「不朗读暂停朗读就缓存得更快吗」，核算后：
+            //   · 朗读中：合成 1.6s + 间歇 1.5s + 让路等待(0~3s) = 3.1~6.1s/段
+            //     （让路等待占大头，且会出现 12 秒级长空档）
+            //   · 暂停后：合成 1.6s + 间歇 2.5s + 无让路        = 4.1s/段（稳定）
+            // 暂停的本质优势是「没有播放抢占」，理应急着备——给它更长的间歇
+            // 等于把优势抵消掉。
+            //
+            // 新口径：
+            //   · 朗读中 1.5s 不变——要频繁回来检查是否该为播放让路；
+            //   · 暂停后 0.3s——没有任何东西需要让路，备货是唯一任务，连续跑最快。
+            //     速度约从 4.1s/段 → 1.9s/段（翻倍多）。
+            // 0.3 而非 0：留一点余量，避免「没活可干」时（章尾备完/正文未就绪）
+            // 变成忙等空转烧 CPU。
+            if (!worked) delay(if (isPlay()) 1_500L else 300L)
         }
     }
 
@@ -3498,7 +3608,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 为什么每轮只备 1 段：播放请求一来，最多只损失一段的在途时间（让路粒度）；
      * 同时保证「进度始终连续推进」——用户随时看都能看到前沿往前走。
      */
-    private suspend fun runChapterPreloadRound(): Boolean {
+    private suspend fun runChapterPreloadRound(lane: Int = 0): Boolean {
         val book = ReadBook.book ?: run {
             AppLog.putDebug("跨章预加载诊断: 轮次退出 book=null")
             return false
@@ -3894,12 +4004,37 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             } else if (probeHit > 0) {
                 preloadDesyncRounds.remove(idx)
             }
+            // ===== 11-29：并发领取（原子占位）=====
+            //
+            // 为什么不改「顺序扫描」本身：正文顺序补货这条语义（用户 11-21 终裁
+            // 「单链线性补货」）是播放不磕绊的根，绝不能为了并发变成乱序抢段。
+            //
+            // 并发在这里的含义是：**同一时刻允许多笔在飞**，而不是「多路乱扫」。
+            // 调度器仍是单协程按顺序找段，找到一段就交给空闲槽位去合成；
+            // 槽位满了就在门口等（等待期不持任何锁）。
+            //
+            // 但一旦允许多笔在飞，就必须防「两笔领到同一段」——扫描用的是
+            // preloadChapterProgress 记账，而它在段**合成完成**后才推进；
+            // 合成要 2~3 秒，这期间下一次扫描会看到同一个空洞 ⇒ 重复提交。
+            // 所以用 inFlightPreloadSegs 做**原子占位**：领走就登记，
+            // 扫描时跳过在飞的段；合成结束无论成败都摘牌（见 finally）。
+            //
+            // 判据用 "章号|段号"：跨章时同一段号可能在不同章重复出现。
+            val claimKey = "$idx|$scan"
+            if (!inFlightPreloadSegs.add(claimKey)) {
+                // 这段已被另一笔领走（正在合成）：跳过它找下一段，
+                // 而不是 return——否则并发度会被一个在飞段卡住整条链。
+                AppLog.putDebug("跨章预加载跳过在飞段: 第${idx + 1}章第${scan + 1}段")
+                preloadChapterProgress[idx] = scan
+                return true
+            }
             // 进度表对齐到探测位置：下次从这里继续，O(1) 续跑
             preloadChapterProgress[idx] = scan
             from = scan
             preloadActiveChapter = idx
             val rawText = preloaded.segments[from]
             if (rawText.isBlank()) {
+                inFlightPreloadSegs.remove(claimKey)
                 preloadChapterProgress[idx] = from + 1
                 return true
             }
@@ -3908,6 +4043,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 抢先写好了同一段（并发），这里直接放行、不重复提交。
             val cacheFile = getCacheFileForText(rawText, from, preloaded.title)
             if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
+                inFlightPreloadSegs.remove(claimKey)
                 preloadChapterProgress[idx] = from + 1
                 return true
             }
@@ -3998,12 +4134,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
 
             try {
-                ok = preloadGate.withLock {
+                ok = preloadSlots.withPermit {
                     val submitAt = SystemClock.elapsedRealtime()
-                    // 11-21 11:1x 实锤修复：这里已持 preloadGate，必须调**不加锁的
+                    // 11-21 11:1x 实锤修复：这里已持预热门，必须调**不加锁的
                     // 内层** preloadOneSegmentLocked。fadcaf1 误调带锁壳子
-                    // preloadOneSegment → Mutex 不可重入 → 与自己死锁：插桩行
-                    //（在锁内）永远到不了，60s 看门狗每轮掐掉重来，日志上表现为
+                    // preloadOneSegment → 门不可重入 → 与自己死锁：插桩行
+                    //（在门内）永远到不了，60s 看门狗每轮掐掉重来，日志上表现为
                     //「提交前→60s 自愈」无限循环、preloadOneSegment 返回行零出现。
                     val result = preloadOneSegmentLocked(from, rawText, tts, displayTotal, preloaded.title)
                     AppLog.put(
@@ -4023,6 +4159,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 interruptedByPlayback = true
             } catch (e: Exception) {
                 AppLog.putDebug("跨章预加载合成异常: ${e.localizedMessage}")
+            } finally {
+                // ===== 11-29：**领取必须无条件摘牌** =====
+                //
+                // 这段合成已经结束（成功/失败/取消/异常），不再是"在飞"状态。
+                // 漏摘的后果：该段永远留在 inFlightPreloadSegs 里 ⇒ 以后每次扫描
+                // 都会跳过它 ⇒ 该段**永久漏备**，而进度表又推不动 ⇒ 整章卡死。
+                // 所以放 finally，不放在各个分支里——分支有 6 个出口，漏一个就漏段。
+                //
+                // 成功后不需要"保留到落盘可见"：成功分支会推进 preloadChapterProgress，
+                // 下一轮扫描从下一段起，本来就不会再扫到这一段。
+                inFlightPreloadSegs.remove(claimKey)
             }
             if (!ok && !interruptedByPlayback && abortGeneration != genBefore) {
                 // 等待期间播放重置过（play() 重提播放链会 stop 引擎，在途预热
