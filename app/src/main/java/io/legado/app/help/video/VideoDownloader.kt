@@ -735,6 +735,7 @@ object VideoDownloader {
             )
         }
     }
+
     
     /**
      * 已下载视频的 bookUrl 列表，顺序与"已缓存视频"列表一致。
@@ -1069,7 +1070,8 @@ object VideoDownloader {
     // （表现为下载记录里多集视频刷不出封面）。所以封面一旦拿到就存进
     // 视频自己的下载目录，之后一律优先用本地文件，跟着视频走、永远刷得出来。
 
-    /** 封面在下载目录里的落地文件：Download/A保存视频/<dirName>/cover.jpg */    private fun coverFileOf(dirName: String): File = File(rootDir(), "$dirName/cover.jpg")
+    /** 封面在下载目录里的落地文件：Download/A保存视频/<dirName>/cover.jpg */
+    private fun coverFileOf(dirName: String): File = File(rootDir(), "$dirName/cover.jpg")
 
     /**
      * 校验文件头是不是真图片（JPEG / PNG / GIF / WEBP 魔数）。
@@ -2681,7 +2683,8 @@ object VideoDownloader {
 
     /** 一个无下载记录的缓存条目：整份分片文件夹，或一个成品 mp4 */
     data class OrphanCache(
-        /** 所属视频的保存目录名（Download/A保存视频/<dirName>） */        val dirName: String,
+        /** 所属视频的保存目录名（Download/A保存视频/<dirName>） */
+        val dirName: String,
         /** 分片文件夹名 / mp4 文件名（不含 .mp4 后缀） */
         val title: String,
         /** true = m3u8 分片文件夹；false = 单文件 mp4 */

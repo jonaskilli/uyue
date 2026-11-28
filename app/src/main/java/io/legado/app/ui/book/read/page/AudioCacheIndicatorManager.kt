@@ -98,6 +98,7 @@ object AudioCacheIndicatorManager {
             )
             if (sysCacheFiles.contains(sysFileName)) {
                 cachedParagraphMap[paragraph.num] = File("${sysTtsFolderPath}$sysFileName.wav")
+                return@forEachIndexed
             }
         }
     }

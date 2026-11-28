@@ -2534,7 +2534,8 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
         if (hasNext) {
             // 切章时的「取消旧分析 + 按新章号重新排期」已由 ReadBook 的统一钩子完成。
             // 这里不能再取消：moveToNextChapter 内部已经同步启动新一轮分析，
-            // 在此取消会把刚排出来的新任务杀掉，朗读自动换章就永远处理不了后续章节。            // 自动切章：下一章通常已排版好，不会走 newReadAloud / contentLoadFinish，
+            // 在此取消会把刚排出来的新任务杀掉，朗读自动换章就永远处理不了后续章节。
+            // 自动切章：下一章通常已排版好，不会走 newReadAloud / contentLoadFinish，
             // 必须在恢复合成前同步重落盘 data.json，保证朗读脚本读到的是新窗口内容
             ReadBook.saveTtsTextJson(force = true)
             // 跨章接续：上一章放到一半的歌，本章接着放后半段

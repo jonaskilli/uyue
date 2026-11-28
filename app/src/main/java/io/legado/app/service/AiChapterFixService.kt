@@ -93,12 +93,14 @@ object AiChapterFixService {
     }
 
     /** 登记自动分析任务；同书若还有没跑完的，先取消旧的（调用方持有 jobLock） */
-    private fun registerAutoJob(bookUrl: String, job: Job) {        autoJobs[bookUrl]?.cancel()
+    private fun registerAutoJob(bookUrl: String, job: Job) {
+        autoJobs[bookUrl]?.cancel()
         autoJobs[bookUrl] = job
     }
 
     /** 只清掉自己：旧任务的完成回调绝不会把新登记的任务清掉 */
-    private fun clearAutoJob(bookUrl: String, job: Job) {        autoJobs.remove(bookUrl, job)
+    private fun clearAutoJob(bookUrl: String, job: Job) {
+        autoJobs.remove(bookUrl, job)
     }
 
     /** 切章时调用：还没分析完就停掉，未完成的章节不写回、不落盘、不标记完成 */
@@ -210,6 +212,7 @@ object AiChapterFixService {
         }
         return job
     }
+
     /** 兜底判定「单键值吞并了别的段落」时被比对段落的最小长度，避免短对话误判 */
     private const val MIN_SWALLOW_LEN = 8
 

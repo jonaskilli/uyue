@@ -125,7 +125,8 @@ object ContentHelp {
      *
      * ⚠️ 11-14 用户定稿：切点**只认句末标点**，不做任何字数硬切/逗号降级。
      * 原先的「超长区间降级到逗号、再无位置才按字数硬切」已删除，
-     * 因为它会把句子从中间切断，破坏合成语义的连贯。     *
+     * 因为它会把句子从中间切断，破坏合成语义的连贯。
+     *
      * @param str 待分段内容，行间以 \n 分隔
      */
     private fun splitLongParagraph(str: StringBuilder): StringBuilder {
@@ -310,7 +311,8 @@ object ContentHelp {
      *    同层引号按开合配对（见 nextQuoteDepth），不会出现 ≥2；
      *  · 只认句末标点（。！？；…），引号内的逗号仍然不切——
      *    所以不会把一句话从中间切断，也不会动「他说：」这种引入语；
-     *  · 连续句末标点（？！、……）与紧随的反引号归入本段，不在其中下刀。     */
+     *  · 连续句末标点（？！、……）与紧随的反引号归入本段，不在其中下刀。
+     */
     private fun collectSentenceEnds(line: String, depths: IntArray, out: MutableList<Int>) {
         var i = 0
         while (i < line.length) {
@@ -759,8 +761,6 @@ object ContentHelp {
                             remove = true
                         }
                         if (remove) {
-                            string.setCharAt(i, '“')
-                            string.setCharAt(i - 2, '”')
                             arrayQuote.removeAt(size - 1)
                             mod[size - 1] = 1
                             mod[size] = -1
@@ -835,16 +835,14 @@ object ContentHelp {
                     if (opend) mod[i] = 2 else mod[i] = -2
                 }
             }
-            //        修正，断尾必须封闭引号
+            //        断尾引号的状态修正（不改写引号，方向由 QuoteFix 负责）
             if (opend) {
                 if (arrayQuote[size - 1] - string.length > -3) {
                     //if((match(MARK_QUOTATION,string.charAt(string.length()-1)) || match(MARK_QUOTATION,string.charAt(string.length()-2)))){
                     if (size > 1) mod[size - 2] = 4
                     // 0<=i<size,故无需判断size>=1
                     mod[size - 1] = -4
-                } else if (!match(MARK_SENTENCES_SAY, string[string.length - 2])) string.append(
-                    "”"
-                )
+                }
             }
 
 
@@ -960,30 +958,25 @@ object ContentHelp {
             }
         }
 
-//     根据段落状态修正引号方向、计算需要插入引号的位置
-//     ins_quote跟随array_quote   ins_quote[i]!=0,则array_quote.get(i)的引号前需要前插入'”'
+//     根据段落状态计算需要在引号前插入换行的位置（不改写引号，方向由 QuoteFix 负责）
+//     insQuote[i] 为 true 表示当前引号前需要插入换行以分隔对话
         val insQuote = BooleanArray(size)
         opend = false
         for (i in 0 until size) {
-            val p = arrayQuote[i]
             if (mod[i] > 0) {
-                string.setCharAt(p, '“')
                 if (opend) insQuote[i] = true
                 opend = true
             } else if (mod[i] < 0) {
-                string.setCharAt(p, '”')
                 opend = false
             } else {
                 opend = !opend
-                if (opend) string.setCharAt(p, '“') else string.setCharAt(p, '”')
             }
         }
         insN = ArrayList(HashSet(insN))
         insN.sort()
 
-//     完成字符串拼接（从string复制、插入引号和换行
-//     ins_quote 在引号前插入一个引号。   ins_quote[i]!=0,则array_quote.get(i)的引号前需要前插入'”'
-//     ins_n 插入换行。数组的值表示插入换行符的位置
+//     完成字符串拼接（从string复制、按需插入换行）
+//     insQuote 在引号前插入换行；insN 插入换行。数组的值表示插入换行符的位置
         val buffer = StringBuilder((str.length * 1.15).toInt())
         var j = 0
         var progress = 0
@@ -995,7 +988,7 @@ object ContentHelp {
 //            把引号前的换行符与内容相间插入
             while (j < insN.size) {
 
-//                如果下一个换行符在当前引号前，那么需要此次处理.如果紧挨当前引号，需要考虑插入引号的情况
+//                如果下一个换行符在当前引号前，那么需要此次处理
                 if (nextLine >= quote) break
                 nextLine = insN[j]
                 buffer.append(string, progress, nextLine + 1)
@@ -1007,11 +1000,8 @@ object ContentHelp {
                 buffer.append(string, progress, quote + 1)
                 progress = quote + 1
             }
-            if (insQuote[i] && buffer.length > 2) {
-                if (buffer[buffer.length - 1] == '\n') buffer.append('“') else buffer.insert(
-                    buffer.length - 1,
-                    "”\n"
-                )
+            if (insQuote[i] && buffer.length > 2 && buffer[buffer.length - 1] != '\n') {
+                buffer.insert(buffer.length - 1, "\n")
             }
         }
         while (j < insN.size) {
@@ -1182,7 +1172,7 @@ object ContentHelp {
     private const val MARK_SENTENCES_END_P = ".？。！?!~…"
 
     //  句中标点，由于某些网站常把“，”写为"."，故英文句点按照句中标点判断
-    private const val MARK_SENTENCES_MID = ".，、,—"
+    private const val MARK_SENTENCES_MID = ".，、,—…"
     private const val MARK_SENTENCES_SAY = "问说喊唱叫骂道着答"
 
     //  XXX说：“”的冒号

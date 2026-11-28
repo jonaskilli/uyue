@@ -243,49 +243,57 @@ object LocalBook {
 
         val results = JSONObject()
         var seq = 0
-        var i = 0
+        var lineStart = 0
 
-        while (i < content.length) {
-            if (content[i] == '“') {
-                // 每个左双引号都要计数：序号表示该对话是全章第几个，
-                // 朗读脚本按这个序号定位，不能只统计有标注的。
-                seq++
-                val afterQuote = content.substring(i + 1)
+        content.split('\n').forEach { line ->
+            val isTitleLine = AiCacheFileUtil.isChapterTitleLine(line)
+            var i = 0
+            while (i < line.length) {
+                if (line[i] == '“') {
+                    val afterQuote = content.substring(lineStart + i + 1)
 
-                // 只有紧跟 <<...>> 标注的对话才保存。
-                // 无标注的不写入：否则朗读脚本会按 dialogText 命中缓存，
-                // 却取不到姓名，判定为「已识别」而不再调用 AI 分析，
-                // 最终用默认发音人播放。
-                val annotationMatch = annotationRegex.find(afterQuote)
-                if (annotationMatch != null && annotationMatch.range.first == 0) {
-                    val obj = JSONObject()
-                    val inner = annotationMatch.groupValues[1].trim()
-                    val detailMatch = annotationDetailRegex.matchEntire(inner)
-                    if (detailMatch != null) {
-                        obj.put("name", detailMatch.groupValues[1].trim())
-                        obj.put("gender", detailMatch.groupValues[2].trim())
-                        val age = detailMatch.groupValues[3].trim()
-                        if (age.isNotEmpty()) obj.put("age", age)
-                    } else {
-                        obj.put("name", inner)
+                    // 只有紧跟 <<...>> 标注的对话才保存。
+                    // 无标注的不写入：否则朗读脚本会按 dialogText 命中缓存，
+                    // 却取不到姓名，判定为「已识别」而不再调用 AI 分析，
+                    // 最终用默认发音人播放。
+                    val annotationMatch = annotationRegex.find(afterQuote)
+                    if (annotationMatch != null && annotationMatch.range.first == 0) {
+                        // 标题行不参与正文对话序号，标题引号统一写进序号 0；正文仍从 1 开始。
+                        val key = if (isTitleLine) {
+                            "0"
+                        } else {
+                            seq++
+                            seq.toString()
+                        }
+                        val obj = JSONObject()
+                        val inner = annotationMatch.groupValues[1].trim()
+                        val detailMatch = annotationDetailRegex.matchEntire(inner)
+                        if (detailMatch != null) {
+                            obj.put("name", detailMatch.groupValues[1].trim())
+                            obj.put("gender", detailMatch.groupValues[2].trim())
+                            val age = detailMatch.groupValues[3].trim()
+                            if (age.isNotEmpty()) obj.put("age", age)
+                        } else {
+                            obj.put("name", inner)
+                        }
+
+                        // 标注后的文本到下一个 " 之间是对话文本
+                        val afterAnnotation = afterQuote.substring(annotationMatch.value.length)
+                        val endIdx = afterAnnotation.indexOf('”')
+                        val dialogText = if (endIdx >= 0) {
+                            afterAnnotation.substring(0, endIdx).trim()
+                        } else {
+                            afterAnnotation.trim()
+                        }
+                        obj.put("dialogText", dialogText)
+
+                        results.put(key, obj)
+                        i += minOf(annotationMatch.value.length, line.length - i - 1)
                     }
-
-                    // 标注后的文本到下一个 " 之间是对话文本
-                    val afterAnnotation = afterQuote.substring(annotationMatch.value.length)
-                    val endIdx = afterAnnotation.indexOf('”')
-                    val dialogText = if (endIdx >= 0) {
-                        afterAnnotation.substring(0, endIdx).trim()
-                    } else {
-                        afterAnnotation.trim()
-                    }
-                    obj.put("dialogText", dialogText)
-
-                    // 有标注的条目才写入，序号仍是全章真实位置，不重新编号
-                    results.put(seq.toString(), obj)
-                    i += annotationMatch.value.length
                 }
+                i++
             }
-            i++
+            lineStart += line.length + 1
         }
 
         if (results.length() == 0) {
@@ -294,7 +302,7 @@ object LocalBook {
         }
 
         val json = JSONObject()
-        json.put("title", chapter.title)
+        json.put("title", AiCacheFileUtil.chapterCacheTitle(book, chapter))
         json.put("results", results)
         json.put("contentHash", contentHash)
 

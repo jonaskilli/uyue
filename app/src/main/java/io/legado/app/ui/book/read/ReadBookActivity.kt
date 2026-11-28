@@ -877,7 +877,8 @@ class ReadBookActivity : BaseReadBookActivity(),
         } else {
             // 返回键可中断这一次任务，但不影响其它切章调度
             waitDialog?.setOnCancelListener { job.cancel() }
-        }    }
+        }
+    }
 
     override fun onMenuItemClick(item: MenuItem): Boolean {
         return onCompatOptionsItemSelected(item)
@@ -2683,17 +2684,31 @@ class ReadBookActivity : BaseReadBookActivity(),
                         val (index, line) = pos
                         if (ReadBook.durChapterIndex != index) {
                             ReadBook.openChapter(index, line.chapterPosition, false) {
-                                ReadBook.readAloud(startPos = line.pagePosition)
+                                ReadBook.readAloud(
+                                    startPos = line.pagePosition,
+                                    startParagraph = line.paragraphNum
+                                )
                             }
                         } else {
                             ReadBook.durChapterPos = line.chapterPosition
-                            ReadBook.readAloud(startPos = line.pagePosition)
+                            ReadBook.readAloud(
+                                startPos = line.pagePosition,
+                                startParagraph = line.paragraphNum
+                            )
                         }
                     } else {
                         ReadBook.readAloud()
                     }
                 } else {
-                    ReadBook.readAloud()
+                    // 翻页模式：直接把界面当前显示的页 index 传给朗读服务，
+                    // 让它按该页首行定位，绕开 chapterPosition 反算可能退化到章首的问题。
+                    val curTextPage = binding.readView.curPage.textPage
+                    val chapter = ReadBook.curTextChapter
+                    val pageIndex = if (chapter != null
+                        && curTextPage.chapterIndex == ReadBook.durChapterIndex
+                        && curTextPage.index >= 0 && curTextPage.index < chapter.pageSize
+                    ) curTextPage.index else null
+                    ReadBook.readAloud(pageIndex = pageIndex)
                 }
             }
 
@@ -2706,11 +2721,17 @@ class ReadBookActivity : BaseReadBookActivity(),
                         val (index, line) = pos
                         if (ReadBook.durChapterIndex != index) {
                             ReadBook.openChapter(index, line.chapterPosition, false) {
-                                ReadBook.readAloud(startPos = line.pagePosition)
+                                ReadBook.readAloud(
+                                    startPos = line.pagePosition,
+                                    startParagraph = line.paragraphNum
+                                )
                             }
                         } else {
                             ReadBook.durChapterPos = line.chapterPosition
-                            ReadBook.readAloud(startPos = line.pagePosition)
+                            ReadBook.readAloud(
+                                startPos = line.pagePosition,
+                                startParagraph = line.paragraphNum
+                            )
                         }
                     } else {
                         ReadBook.readAloud()
@@ -3088,6 +3109,9 @@ class ReadBookActivity : BaseReadBookActivity(),
             lifecycleScope.launch(IO) {
                 if (BaseReadAloudService.isPlay()) {
                     ReadBook.curTextChapter?.let { textChapter ->
+                        // 记录跟随前的页码。滚动模式下如果朗读位置仍在同一页，
+                        // 保持当前滚动偏移、只刷新高亮，避免从“半页中间”跳回页首的割裂感。
+                        val pageBefore = ReadBook.durPageIndex
                         ReadBook.durChapterPos = chapterStart
                         val pageIndex = ReadBook.durPageIndex
                         // 11-14 二次修（用户实报「乱翻乱点后高亮不准」，真因=半截段）：
@@ -3103,7 +3127,13 @@ class ReadBookActivity : BaseReadBookActivity(),
                             (chapterStart - textChapter.getReadLength(pageIndex)).coerceAtLeast(0)
                         textChapter.getPage(pageIndex)
                             ?.upPageAloudSpan(aloudSpanStart)
-                        upContent()
+                        if (ReadBook.isScroll && pageIndex == pageBefore) {
+                            // 同页跟随：不重置 pageOffset，原地显示并刷新高亮
+                            readView.upContent(resetPageOffset = false)
+                        } else {
+                            // 跨页（或翻页模式）：正常切换页面
+                            upContent()
+                        }
                     }
                 }
             }

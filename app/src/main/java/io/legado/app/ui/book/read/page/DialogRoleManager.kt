@@ -749,6 +749,7 @@ object DialogRoleManager {
                         && column.charData == "“"
                     ) {
                         globalSeq++
+                        // 缓存序号 0 是脚本给章节标题引号留的占位，正文对话从 1 开始，这里天然不会取到 0。
                         val role = cache[globalSeq] ?: return@forEachIndexed
                         if (role.name.isBlank()) return@forEachIndexed
 

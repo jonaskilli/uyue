@@ -168,6 +168,7 @@ class FullscreenAiImageDialog : BaseDialogFragment(R.layout.dialog_fullscreen_im
 
         initSceneEffect()
     }
+
     /** 场景特效层初始化：按开关显示；弹窗重建时从 Store 恢复本章结果 */
     private fun initSceneEffect() {
         sceneEffectViewRef = binding.sceneEffectView

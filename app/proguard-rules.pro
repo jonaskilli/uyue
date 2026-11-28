@@ -187,6 +187,14 @@ cn.hutool.core.util.**{*;}
 -keep class io.ktor.** { *; }
 -keep class kotlinx.serialization.** { *; }
 -keep class io.legado.app.help.hunyuan.** { *; }
+# KTOR-7298 双保险：embeddedServer 经 ServiceLoader 发现 engine factory，
+# 混淆/裁剪 META-INF/services 或 factory 类会导致 release 包启动失败。
+-keepattributes RuntimeVisibleAnnotations, AnnotationDefault
+-keep class * implements io.ktor.server.engine.ApplicationEngineFactory { *; }
+-keep class * implements io.ktor.client.engine.HttpClientEngineFactory { *; }
+-keep class META-INF.services.** { *; }
+-dontwarn io.ktor.**
+-dontwarn kotlinx.serialization.**
 
 
 -dontwarn com.sun.nio.file.SensitivityWatchEventModifier

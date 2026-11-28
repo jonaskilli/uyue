@@ -110,6 +110,7 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
      * 弹出提示；老用户已落盘的值照常读取，不受影响。
      */
     var sourceToast: Boolean
+        // 默认弹出书源提示：未落盘过时返回 true。老用户已落盘的值照常读取，不受影响。
         get() = appCtx.getPrefBoolean(PreferKey.sourceToast, true)
         set(value) {
             appCtx.putPrefBoolean(PreferKey.sourceToast, value)
@@ -1278,6 +1279,7 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
         AiEffectStore.clearAll()
     }
 
+
     /**
      * 删除当前正在阅读/朗读章节的缓存音频（HttpTTS + 系统TTS）。
      * @return 删除的文件数量；若无法定位当前章节则返回 -1
@@ -1303,17 +1305,6 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
         // notifyCacheCleared 会同时作废内存缓存并重挂当前章。
         io.legado.app.ui.book.read.page.DialogRoleManager.notifyCacheCleared(book.name)
         return true
-    }
-
-    /**
-     * 删除当前正在阅读/朗读章节中，所有名为 [roleName] 的角色所在段落的缓存音频（HttpTTS + 系统TTS）。
-     * @return 删除的文件数量（0 表示未定位到当前章节或无匹配）
-     */
-    fun deleteCurrentChapterRoleAudioCache(roleName: String): Int {
-        val book = io.legado.app.model.ReadBook.book ?: return 0
-        val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, io.legado.app.model.ReadBook.durChapterIndex)
-            ?: return 0
-        return io.legado.app.service.HttpTtsAudioCache.deleteChapterRoleAudioCache(book, chapter, roleName)
     }
 
     /**

@@ -472,7 +472,8 @@ object ReadBook : CoroutineScope by MainScope() {
      * 调度在单例服务里完成，锁屏、关屏、阅读界面销毁都不受影响。
      */
     private fun rescheduleAiChapterFix() {
-        AiChapterFixService.onChapterChanged()    }
+        AiChapterFixService.onChapterChanged()
+    }
 
     fun moveToNextChapter(upContent: Boolean, upContentInPlace: Boolean = true): Boolean {
         if (durChapterIndex < simulatedChapterSize - 1) {
@@ -936,8 +937,10 @@ object ReadBook : CoroutineScope by MainScope() {
                 contentProcessor.getTitleReplaceRules(),
                 book.getUseReplaceRule()
             )
-            // 标题里的全角双引号去掉：TextChapter.title 同时是「角色缓存的键」，
-            // 与脚本写盘、data.json 首行必须同源（见 AiCacheFileUtil.chapterCacheTitle）。
+            // 这里只处理**阅读界面显示**用的标题（去引号）。
+            // 注意：TextChapter.title 同时是「角色缓存的键」，故显示口径也必须与
+            // 脚本写盘 / data.json 首行同源——统一由 AiCacheFileUtil.chapterCacheTitle
+            // 提供（内部同样走 getDisplayTitle + QuoteFix.fixTitle）。
             if (book.getFixQuote()) displayTitle = QuoteFix.fixTitle(displayTitle)
             val contents = contentProcessor
                 .getContent(book, chapter, content, includeTitle = false)
@@ -1041,8 +1044,10 @@ object ReadBook : CoroutineScope by MainScope() {
                 contentProcessor.getTitleReplaceRules(),
                 book.getUseReplaceRule()
             )
-            // 标题里的全角双引号去掉：TextChapter.title 同时是「角色缓存的键」，
-            // 与脚本写盘、data.json 首行必须同源（见 AiCacheFileUtil.chapterCacheTitle）。
+            // 这里只处理**阅读界面显示**用的标题（去引号）。
+            // 注意：TextChapter.title 同时是「角色缓存的键」，故显示口径也必须与
+            // 脚本写盘 / data.json 首行同源——统一由 AiCacheFileUtil.chapterCacheTitle
+            // 提供（内部同样走 getDisplayTitle + QuoteFix.fixTitle）。
             if (book.getFixQuote()) displayTitle = QuoteFix.fixTitle(displayTitle)
             val contents = contentProcessor
                 .getContent(book, chapter, content, includeTitle = false)
@@ -1208,6 +1213,7 @@ object ReadBook : CoroutineScope by MainScope() {
             val prevCount = if (durChapterIndex > 0) 1 else 0
             val fromIndex = durChapterIndex - prevCount
             val sb = StringBuilder()
+            val contentProcessor = ContentProcessor.get(book)
             var chapterCount = 0
             for (i in 0 until limit + prevCount) {
                 val idx = fromIndex + i
@@ -1264,6 +1270,7 @@ object ReadBook : CoroutineScope by MainScope() {
      * 与 [saveTtsTextJson] 的差异：不节流、不动朗读进度记录（lastSaved*），
      * 窗口起点由分析位置决定——脚本（locateParagraphInFullText 等）在分析每个
      * 章节时都能拿到"该位置"的上下文，与朗读时的行为完全一致。
+     * 与朗读窗口一致，往前多带一章，保证章首也能取到上一章末尾的上下文。
      *
      * @return 窗口拼接文本（清洗后），空表示无可分析内容
      */
@@ -1271,10 +1278,12 @@ object ReadBook : CoroutineScope by MainScope() {
         val book = book ?: return null
         return kotlin.runCatching {
             val limit = AppConfig.audioPreDownloadNum + 2
+            val prevCount = if (startIndex > 0) 1 else 0
+            val fromIndex = startIndex - prevCount
             val sb = StringBuilder()
-            for (i in 0 until limit) {
-                val idx = startIndex + i
-                if (idx >= chapterSize) break
+            for (i in 0 until limit + prevCount) {
+                val idx = fromIndex + i
+                if (idx < 0 || idx >= chapterSize) break
                 val ch = appDb.bookChapterDao.getChapter(book.bookUrl, idx) ?: break
                 val raw = BookHelp.getContent(book, ch)
                 if (!raw.isNullOrBlank()) {

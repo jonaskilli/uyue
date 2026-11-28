@@ -52,7 +52,8 @@ class AiBookSourceActivity : BaseActivity<ActivityAiBookSourceBinding>() {
     /** 导入书籍：用户选中的书源地址 */
     private var selectedSourceUrl: String? = null
 
-    /** 校验模式：由书源管理条目菜单进入，载入书源后等用户补充参考网址并点按钮 */    private var checkMode = false
+    /** 校验模式：由书源管理条目菜单进入，载入书源后等用户补充参考网址并点按钮 */
+    private var checkMode = false
     private var checkSource: BookSource? = null
 
     override fun onActivityCreated(savedInstanceState: Bundle?) {
@@ -76,7 +77,8 @@ class AiBookSourceActivity : BaseActivity<ActivityAiBookSourceBinding>() {
 
     /**
      * 载入书源管理里选中的书源：按书源自身的设定自动勾选校验方式，
-     * 并把网址、关键词、类型回填到界面；不自动开跑，用户可补充参考页面后再点按钮。     */
+     * 并把网址、关键词、类型回填到界面；不自动开跑，用户可补充参考页面后再点按钮。
+     */
     private fun loadCheckSource(url: String) {
         binding.tvProgress.text = "正在读取书源…"
         lifecycleScope.launch {
@@ -105,7 +107,8 @@ class AiBookSourceActivity : BaseActivity<ActivityAiBookSourceBinding>() {
                 append("已载入书源「${source.bookSourceName}」（${if (video) "视频源" else "文本小说"}）。\n")
                 append("可按需填写关键词 / 书籍信息页 / 目录页 / 章节正文页网址作为参考，")
                 append("然后点「校验并修正」。")
-            }        }
+            }
+        }
     }
 
     /** 校验并修正已有书源：不重写整份书源，只修验证失败的环节 */
@@ -140,7 +143,8 @@ class AiBookSourceActivity : BaseActivity<ActivityAiBookSourceBinding>() {
                 videoMode = binding.cbVideo.isChecked,
                 manualBookInfo = bookInfoUrl,
                 manualTocUrl = tocUrl,
-                manualContentUrl = contentUrl            ) { message ->
+                manualContentUrl = contentUrl
+            ) { message ->
                 runOnUiThread { binding.tvProgress.text = message }
             }
             binding.btnGenerate.alpha = 1f
@@ -163,7 +167,8 @@ class AiBookSourceActivity : BaseActivity<ActivityAiBookSourceBinding>() {
                             .append(v.step).append("：").append(v.message).append('\n')
                     }
                     if (res.verify.any { !it.ok && it.blocking }) {
-                        append("（仍有失败环节，可补充参考网址后再点一次「校验并修正」重试）")                    } else if (res.verify.any { !it.ok }) {
+                        append("（仍有失败环节，可补充参考网址后再点一次「校验并修正」重试）")
+                    } else if (res.verify.any { !it.ok }) {
                         append("（仅封面未通过，其余链路可用）")
                     } else {
                         append("（全部通过）")

@@ -58,6 +58,7 @@ import io.legado.app.model.ReadBook
 import io.legado.app.receiver.MediaButtonReceiver
 import io.legado.app.ui.book.read.ReadBookActivity
 import io.legado.app.ui.book.read.page.entities.TextChapter
+import io.legado.app.ui.book.read.page.entities.TextPage
 import io.legado.app.help.audio.GainAudioProcessor
 import io.legado.app.data.appDb
 import io.legado.app.utils.LogUtils
@@ -2179,7 +2180,7 @@ abstract class BaseReadAloudService : BaseService(),
             var pos = startPos
             val page = textChapter.getPage(pageIndex)!!
 
-            // ===== 摘上游 66107bf/05a68a6 的段号定位能力（最小接入版）=====
+            // ===== 段号定位（摘上游 66107bf/05a68a6 + a33415ef，最小接入版）=====
             // 只对显式 startParagraph>0 的入口生效（当前唯一来源：段落小喇叭，
             // 05a68a6 传 startParagraph=paragraphNum 定位目标段）。
             // 为什么不用上游整块：上游把「翻页/滚动入口」也改走 topParaNum 定位，
@@ -2187,6 +2188,10 @@ abstract class BaseReadAloudService : BaseService(),
             // 那套算法里）；我方这些入口的落点算法已实测打磨，不替换。
             // paragraphNum 是排版时按段落结束符递增生成的，与 chapterPosition 无关，
             // 编辑正文后 chapterPosition 错乱也不影响段号定位。
+            //
+            // 11-29 合并上游：补入 a33415ef 的 isParagraphComplete 判定（首段完整
+            // 就不跳、直接从它读）。该能力与我方算法正交：它只回答「这一段的各行是否
+            // 都落在同一页」，不参与落点换算，正好用在「小喇叭定位到某段」之后。
             if (startParagraph > 0 && startParagraph <= contentList.size &&
                 !readAloudByPage && !toLast && pendingGengxinResumeIndex < 0
             ) {
@@ -2197,7 +2202,8 @@ abstract class BaseReadAloudService : BaseService(),
                 paragraphStartPos = 0
                 AppLog.putDebug(
                     "段号定位: startParagraph=$startParagraph nowSpeak=$nowSpeak " +
-                        "readAloudNumber=$readAloudNumber"
+                        "readAloudNumber=$readAloudNumber " +
+                        "段完整=${isParagraphComplete(startParagraph)}"
                 )
             }
             // 11-14 二次修（用户实报「乱翻乱点后高亮不准、朗读段落不准，可能跟半截段
@@ -2423,6 +2429,8 @@ abstract class BaseReadAloudService : BaseService(),
             if (singleParagraphMode || continueFromParagraph) {
                 // 两者都要求从段落开头朗读，而非从页面/章节的中间位置切入
                 paragraphStartPos = 0
+            } else if (locateByParagraph) {
+                paragraphStartPos = 0
             } else {
                 // 11-13 下午口径统一（用户拍板「第三条要从段首读」）：翻页跟随
                 //（startPos==0）无论按页与否都从完整段首读。此前非按页模式算
@@ -2511,6 +2519,8 @@ abstract class BaseReadAloudService : BaseService(),
                     //
                     // toLast 的复位时机保持不变（它控制的是落点是否算到上一章末段，
                     // 与跳段无关）。
+                    }
+                    // 11-13 晚 用户纠正：**不做任何跳段**，点「朗读」恒从当前落点段读。
                     //
                     // 历史：这个「nowSpeak != 0 就跳下一段」的分支是当年为绕开
                     // 「页首半截段从断字处起读」而设的权宜之计——跳过当前段就等于
@@ -2562,6 +2572,29 @@ abstract class BaseReadAloudService : BaseService(),
         }.onError {
             AppLog.put("启动朗读出错\n${it.localizedMessage}", it, true)
         }
+    }
+
+    /**
+     * 判断某段落是否完整（没有被分页切分）：该段落的所有行是否都落在同一个 TextPage。
+     * 依据排版时的 paragraphNum，与可能损坏的 chapterPosition 无关。
+     * 仅用于翻页模式判断首段是否可直接朗读。
+     */
+    private fun isParagraphComplete(paraNum: Int): Boolean {
+        if (paraNum <= 0) return false
+        val chapter = textChapter ?: return false
+        var owner: TextPage? = null
+        for (p in chapter.pages) {
+            for (line in p.lines) {
+                if (line.paragraphNum == paraNum) {
+                    if (owner == null) {
+                        owner = p
+                    } else if (owner !== p) {
+                        return false // 段落行跨到了不同页 → 被切分
+                    }
+                }
+            }
+        }
+        return owner != null
     }
 
     @SuppressLint("WakelockTimeout")

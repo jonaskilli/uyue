@@ -590,7 +590,8 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
                     // 服务端合成前会检查缓存（hasSpeakFile），已缓存的段落不会重复请求网络。
                     ReadAloud.play(
                         context, true, pageIndex, startPos,
-                        continueFromParagraph = true
+                        continueFromParagraph = true,
+                        startParagraph = paragraphNum
                     )
                     context.toastOnUi("从该段开始连续朗读")
                     return true
@@ -618,8 +619,13 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
                     playCacheFile(cacheFile)
                     context.toastOnUi("播放该段音频")
                 } else {
-                    // 无缓存：启动单段朗读模式，只合成并播放当前段落
-                    ReadAloud.play(context, true, pageIndex, startPos, singleParagraph = true)
+                    // 无缓存：启动单段朗读模式，只合成并播放当前段落。
+                    // 传目标段落号，让服务按 paragraphNum 定位，避免用损坏的 chapterPosition 算错到章首。
+                    ReadAloud.play(
+                        context, true, pageIndex, startPos,
+                        singleParagraph = true,
+                        startParagraph = paragraphNum
+                    )
                     context.toastOnUi("生成并播放该段音频")
                 }
                 return true

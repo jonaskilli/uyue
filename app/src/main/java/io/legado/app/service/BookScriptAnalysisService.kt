@@ -61,6 +61,7 @@ class BookScriptAnalysisService : BaseService() {
         private const val DOWNLOAD_ROOT = "/storage/emulated/0/Download/"
         private val CHAPTER_TITLE_REGEX =
             Regex("^\\s*第\\s*[0-9一二三四五六七八九十百千零〇两]+\\s*章")
+
         @Volatile
         var isRun = false
 
@@ -213,6 +214,7 @@ class BookScriptAnalysisService : BaseService() {
 
     /** 角色记录内存快照：分析开始时读一次磁盘，之后所有读取与修改只基于它 */
     private var recordsSnapshot: String = "[]"
+
     private val analysisJsExtensions = object : JsExtensions {
         override fun getSource(): BaseSource? = null
         override fun getTag(): String = "BookAnalysis"
@@ -401,6 +403,7 @@ class BookScriptAnalysisService : BaseService() {
         recordsSnapshot = readFileOrEmpty(
             resolveRecordsTarget(initAnalysisJson, JSONObject(initAnalysisJson))
         ).ifBlank { "[]" }
+
         for (idx in startIndex until total) {
             currentCoroutineContext().ensureActive()
             val ch = appDb.bookChapterDao.getChapter(book.bookUrl, idx) ?: continue
@@ -411,7 +414,10 @@ class BookScriptAnalysisService : BaseService() {
 
             // 轻量跳章：缓存文件自带 totalDialogs 且连续序号已覆盖，就直接跳过，
             // 不再读正文、不再拼三章窗口、不再拆段。
-            val cacheInfo = readChapterCacheInfo(book.name, AiCacheFileUtil.chapterCacheTitle(book, ch))
+            val cacheInfo = readChapterCacheInfo(
+                book.name,
+                AiCacheFileUtil.chapterCacheTitle(book, ch)
+            )
             if (cacheInfo?.complete == true) {
                 progressIndex = idx + 1
                 upNotification(progressText(idx, total, "已有完整缓存，跳过"))
@@ -449,8 +455,10 @@ class BookScriptAnalysisService : BaseService() {
 
             val tasks = buildTasks(book, ch, idx, clean, window)
             val analysisJson = buildAnalysisJson(book, ch, engineDir)
-            val initialCachedSeq =
-                readChapterCacheMaxSeq(book.name, AiCacheFileUtil.chapterCacheTitle(book, ch)) ?: 0
+            val initialCachedSeq = readChapterCacheMaxSeq(
+                book.name,
+                AiCacheFileUtil.chapterCacheTitle(book, ch)
+            ) ?: 0
             if (tasks.isNotEmpty()) {
                 analyzeChapterPipeline(analysisJson, tasks, idx, total, initialCachedSeq)
             } else {
@@ -498,7 +506,7 @@ class BookScriptAnalysisService : BaseService() {
             .put("keyPath", engineDir + "miyue.txt")
             .put(
                 "chapterCachePath",
-                AiCacheFileUtil.getChapterCacheFile(book, ch).absolutePath
+                AiCacheFileUtil.getChapterCacheFileByName(book.name, cacheTitle).absolutePath
             )
             .toString()
     }
@@ -548,7 +556,8 @@ class BookScriptAnalysisService : BaseService() {
                         start = start,
                         end = end,
                         dialogueCount = countDialogues(bodyText),
-                        cachePath = AiCacheFileUtil.getChapterCacheFile(book, ch).absolutePath
+                        cachePath = AiCacheFileUtil
+                            .getChapterCacheFile(book, ch).absolutePath
                     )
                 )
             }
@@ -624,6 +633,7 @@ class BookScriptAnalysisService : BaseService() {
         }
         return out.toString()
     }
+
     private fun buildTasks(
         book: Book,
         ch: BookChapter,
@@ -678,7 +688,7 @@ class BookScriptAnalysisService : BaseService() {
             tasks.add(
                 AnalysisTask(
                     chapterIndex = chapterIndex,
-                    chapterTitle = ch.title,
+                    chapterTitle = AiCacheFileUtil.chapterCacheTitle(book, ch),
                     paragraphIndex = pIdx,
                     paragraphTotal = paragraphs.size,
                     paragraph = para,
@@ -761,6 +771,26 @@ class BookScriptAnalysisService : BaseService() {
             val localSeq = pair.optString("localSeq")
             val isCurrent = pair.optBoolean("isCurrent", i < task.dialogs.size)
             val info = items.optJSONObject(localSeq) ?: continue
+            val resultItem = JSONObject()
+                .put("name", info.optString("name"))
+                .put("gender", info.optString("gender"))
+                .put("age", info.optString("age"))
+                .put("dialogText", pair.optString("text"))
+
+            // 脚本判定为章节标题的引号：写进对应章节 JSON 的序号 0，不占正文对话序号。
+            if (pair.optBoolean("isChapterTitle", false)) {
+                val sourceOffset = pair.optInt("sourceOffset", 0)
+                val absPos = task.belowStart + sourceOffset
+                val titleSpan = findSpanByAbsPos(task.chapterSpans, absPos)
+                    ?: task.chapterSpans.firstOrNull { it.chapterIndex == task.chapterIndex }
+                    ?: continue
+                val titlePatch = grouped.getOrPut(titleSpan.cachePath) {
+                    ChapterPatch(titleSpan.cachePath, titleSpan.title, titleSpan.dialogueCount, JSONObject())
+                }
+                titlePatch.results.put("0", resultItem)
+                continue
+            }
+
             val span: ChapterSpan
             val realSeq: Int
             if (isCurrent) {
@@ -773,7 +803,7 @@ class BookScriptAnalysisService : BaseService() {
                 val sourceOffset = pair.optInt("sourceOffset", 0)
                 val absPos = task.belowStart + sourceOffset
                 span = findSpanByAbsPos(task.chapterSpans, absPos) ?: continue
-                // 章节标题行不参与对话编号；只按正文 bodyText 计算目标章内序号。
+                // 正文对话只按 bodyText 计算目标章内序号，标题行已由上面的分支写成 0。
                 if (absPos < span.bodyStart) continue
                 val offsetInBody = (absPos - span.bodyStart).coerceIn(0, span.bodyText.length)
                 realSeq = countDialogues(span.bodyText.substring(0, offsetInBody)) + 1
@@ -782,14 +812,7 @@ class BookScriptAnalysisService : BaseService() {
             val patch = grouped.getOrPut(span.cachePath) {
                 ChapterPatch(span.cachePath, span.title, span.dialogueCount, JSONObject())
             }
-            patch.results.put(
-                realSeq.toString(),
-                JSONObject()
-                    .put("name", info.optString("name"))
-                    .put("gender", info.optString("gender"))
-                    .put("age", info.optString("age"))
-                    .put("dialogText", pair.optString("text"))
-            )
+            patch.results.put(realSeq.toString(), resultItem)
         }
         return grouped.values.toList()
     }
@@ -870,6 +893,7 @@ class BookScriptAnalysisService : BaseService() {
             .put("keyIndex", keyIndex.getAndIncrement())
             .toString()
         val recordsJson = recordsSnapshot
+
         val values = mutableMapOf<String, Any?>(
             "analysisJson" to analysisJson,
             "taskJson" to aliasTaskJson,
@@ -890,7 +914,8 @@ class BookScriptAnalysisService : BaseService() {
         )
         if (!merged.isNullOrBlank()) {
             recordsSnapshot = merged
-            writeRecords(merged, analysisObj, analysisJson)        }
+            writeRecords(merged, analysisObj, analysisJson)
+        }
         val newFiles = writeChapterPatches(outcome.chapterPatches)
         // ===== 12-03：不再按「写盘文件数」推进进度 =====
         //
@@ -963,7 +988,8 @@ class BookScriptAnalysisService : BaseService() {
     private suspend fun writeRecords(merged: String, analysisObj: JSONObject, analysisJson: String) {
         val target = resolveRecordsTarget(analysisJson, analysisObj)
         if (!target.startsWith(analysisObj.optString("engineDir"))) return
-        writeAtomic(File(target), merged)    }
+        writeAtomic(File(target), merged)
+    }
 
     private fun writeChapterPatches(patches: List<ChapterPatch>): Int {
         var created = 0

@@ -174,7 +174,8 @@ object BgmAIService {
         maxTokens: Int? = null,
         callTimeoutSeconds: Long = DEFAULT_CALL_TIMEOUT_SECONDS,
         /** 可选：登记本次 Call，供弹幕可见性闸门在硬停止时取消在途请求 */
-        onCallCreated: ((Call) -> Unit)? = null    ): String = withContext(Dispatchers.IO) {
+        onCallCreated: ((Call) -> Unit)? = null
+    ): String = withContext(Dispatchers.IO) {
         val url = if (provider.url.endsWith("/")) {
             "${provider.url}chat/completions"
         } else {

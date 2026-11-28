@@ -66,6 +66,7 @@ class ReadView(context: Context, attrs: AttributeSet) :
     val curPage by lazy { PageView(context) }
     val nextPage by lazy { PageView(context) }
     val defaultAnimationSpeed = 300
+
     private var pressDown = false
     private var isMove = false
 
@@ -291,8 +292,10 @@ class ReadView(context: Context, attrs: AttributeSet) :
                         }
                         if (readAloudPanelSwipeUp || readAloudPanelSwipeDown) return true
                     }
-                    //非滚动翻页模式下，从屏幕下半部分（竖直中线以下）任意位置向上滑动进入朗读界面
+                    //非滚动、非仿真翻页模式下，从屏幕下半部分（竖直中线以下）任意位置向上滑动进入朗读界面
+                    //仿真模式灵敏度高，上滑阈值前已画出页角预览，再弹朗读面板观感割裂，故在该模式下禁用
                     if (!isScroll
+                        && ReadBook.pageAnim() != PageAnim.simulationPageAnim
                         && !isTextSelected
                         && !bottomSwipeUp
                         && startY > height * 0.333f

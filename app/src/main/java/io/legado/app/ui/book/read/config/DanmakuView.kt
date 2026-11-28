@@ -291,6 +291,7 @@ class DanmakuView @JvmOverloads constructor(
     fun resume() {
         if (active.isNotEmpty()) startFrameLoop()
     }
+
     private fun measureWidth(text: String, scale: Float): Float {
         basePaint.textSize = danmakuTextSize * scale
         return max(basePaint.measureText(text), 1f)

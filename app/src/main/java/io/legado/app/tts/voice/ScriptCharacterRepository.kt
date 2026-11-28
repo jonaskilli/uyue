@@ -410,7 +410,9 @@ object ScriptCharacterRepository {
 
     private fun fileNameCandidates(title: String): List<String> {
         val out = LinkedHashSet<String>()
-        listOf(title, sanitize(title), strip(title)).forEach {
+        // 开启双引号修复时缓存文件名会去掉标题里的中文双引号，原始标题调用方也要能命中。
+        val noQuote = title.replace(Regex("[“”]"), "")
+        listOf(title, sanitize(title), strip(title), noQuote, sanitize(noQuote), strip(noQuote)).forEach {
             if (it.isNotBlank() && it != "." && it != "..") out.add(it)
         }
         return out.toList()

@@ -19,18 +19,15 @@
     <string name="menu_import_github">Import github data</string>
     <string name="menu_replace_rule">Replacement</string>
     <string name="menu_send">Send</string>
-
     <string name="dialog_title">Prompt</string>
     <string name="dialog_cancel">Cancel</string>
     <string name="dialog_confirm">Confirm</string>
     <string name="dialog_setting">Go to Settings</string>
     <string name="tip_cannot_jump_setting_page">Cannot jump to Settings.</string>
-
     <string name="manual_input">Manual Input</string>
     <string name="enter_directory_path">Enter directory path</string>
     <string name="invalid_directory">Invalid directory path</string>
     <string name="empty_directory_input">Directory path cannot be empty</string>
-
     <string name="dynamic_click_retry">Retry</string>
     <string name="dynamic_loading">Loading</string>
     <string name="draw">Warning</string>
@@ -479,7 +476,6 @@
     <string name="rule_replace_regex">Replace regex(replaceRegex)</string>
     <string name="rule_image_style">Image style(imageStyle)</string>
     <string name="rule_pay_action">Pay action(payAction)</string>
-
     <string name="source_icon">Source icon(sourceIcon)</string>
     <string name="r_articles">Rule articles(ruleArticles)</string>
     <string name="r_next">Rule next articles(ruleNextArticles)</string>
@@ -582,14 +578,12 @@
     <string name="on_change_source">Changing source, wait please</string>
     <string name="chapter_list_empty">Chapters is empty</string>
     <string name="text_letter_spacing">Word spacing</string>
-
     <string name="source_tab_base">Basic</string>
     <string name="source_tab_search">Search</string>
     <string name="source_tab_find">Discovery</string>
     <string name="source_tab_info">Information</string>
     <string name="source_tab_toc">Chapters</string>
     <string name="source_tab_content">Content</string>
-
     <string name="e_ink_mode">E-Ink mode</string>
     <string name="e_ink_mode_detail">Remove animations and optimize the experience of using E-paper books</string>
     <string name="web_menu">Web service</string>
@@ -879,7 +873,8 @@
     <string name="theme_name">Theme name</string>
     <string name="auto_clear_expired">"Clear expired search histories automatically "</string>
     <string name="auto_clear_expired_summary">Search histories more than one day</string>
-    <string name="re_segment">Split long paragraphs</string>    <string name="fix_quote">Fix quotes</string>
+    <string name="re_segment">Split long paragraphs</string>
+    <string name="fix_quote">Fix quotes</string>
     <string name="style_name">Style name:</string>
     <string name="empty_msg_import_book">Click the folder icon in the upper right corner and select the folder</string>
     <string name="scan_folder">Intelligent scanning</string>
@@ -1223,7 +1218,6 @@
     <string name="read_aloud_image_in_read_page_summary">本开关控制是否允许用手势开关阅读界面顶部的AI图片（而非直接显示/隐藏图片）。开启后：阅读页顶部向下滑 = 显示图片，图片上从下向上滑 = 隐藏图片；关闭后图片始终隐藏，且上滑、下滑手势对图片都无效（下滑仅在非滚动翻页模式生效）。图片真正显示与否由手势决定，不在本开关上。</string>
     <string name="read_aloud_image_in_read_page_width">阅读界面AI图片宽度</string>
     <string name="read_aloud_image_in_read_page_width_summary">阅读界面顶部AI图片的宽度（dp），默认240，范围80-600，高度按340/240比例；长按图片也可直接设置</string>
-
     <string name="read_aloud_cover_marquee">封面跑马灯边框</string>
     <string name="read_aloud_cover_marquee_summary">在封面周围显示旋转渐变边框</string>
     <string name="read_aloud_cover_marquee_speed">跑马灯速度</string>
@@ -1547,7 +1541,8 @@
     <string name="ai_set_api">设置 AI 接口</string>
     <string name="ai_set_api_hint">接口@@模型@@密钥（3 段一组，可多组追加轮换）</string>
     <string name="ai_verify_source">AI 校验并修正</string>
-    <string name="disable_source_verification">禁止弹出验证/内置浏览器</string>    <string name="exclude_video_source">不搜索视频源</string>
+    <string name="disable_source_verification">禁止弹出验证/内置浏览器</string>
+    <string name="exclude_video_source">不搜索视频源</string>
     <string name="replace_domain">替换域名</string>
     <string name="replace_domain_old">原域名（如 https://old.com）</string>
     <string name="replace_domain_new">新域名（如 https://new.com）</string>

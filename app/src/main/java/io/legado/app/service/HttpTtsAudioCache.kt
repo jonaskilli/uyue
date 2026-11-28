@@ -359,6 +359,8 @@ object HttpTtsAudioCache {
      * 该段落整段音频即被删除。同名角色在同一段落出现多次时仅删除一次（按段落去重）。
      *
      * 复用 attachAnnotations 同源的 seq 计数规则（遇到中文左双引号 "“" 即 globalSeq++），
+     * 跳过朗读标题段；缓存里的序号 0 是脚本给章节标题引号留的占位，正文对话从 1 开始，
+     * 因此 0 不参与目标段落匹配，避免标题引号把正文序号带偏。
      * 结合 DialogRoleManager.loadChapterCache 的 seq→角色 映射，定位目标名字覆盖的段落集合。
      *
      * @param roleName 目标角色姓名（按此名全文匹配本章 JSON 中的角色）
@@ -369,19 +371,25 @@ object HttpTtsAudioCache {
         val segments = getChapterSegments(book, chapter)
         if (segments.isEmpty()) return 0
 
-        // 取出本章所有名字 == roleName 的 seq 集合
+        // 取出本章所有名字 == roleName 的正文 seq 集合。
+        // 脚本判定为章节标题的引号会以 realSeq=0 写进章节 JSON，0 只是标题占位，
+        // 不对应任何正文段落，必须从目标里排除，否则不该删的段落会被牵连。
         val cache = DialogRoleManager.loadChapterCache(
             book.name,
             AiCacheFileUtil.chapterCacheTitle(book, chapter)
         )
         if (cache.isEmpty()) return 0
-        val targetSeqs = cache.filterValues { it.name == roleName }.keys
+        val targetSeqs = cache.filter { (seq, info) -> seq > 0 && info.name == roleName }.keys
 
         // 用同源 seq 计数规则，把目标 seq 映射到段落 index 集合（Set 自动去重）
         val targetParagraphs = mutableSetOf<Int>()
         var globalSeq = 0
+        val hasTitleSegment = AppConfig.readAloudTitle
         segments.forEachIndexed { paraIndex, text ->
-            text.forEach { ch ->
+            // 标题段不参与角色序号：getChapterSegments 在 readAloudTitle 时把标题放在 0，
+            // 这里只跳过计数，保留 paraIndex 原值，文件名里的段落序号不能跟着前移。
+            if (hasTitleSegment && paraIndex == 0) return@forEachIndexed
+            for (ch in text) {
                 if (ch == '“') {
                     globalSeq++
                     if (globalSeq in targetSeqs) {

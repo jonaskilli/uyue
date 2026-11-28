@@ -396,6 +396,7 @@ class BgmConfigDialog : BaseDialogFragment(R.layout.dialog_bgm_config) {
             BgmManager.setVolume(v)
             tvVolumeValue.text = "$v%"
         }
+
         binding.rootView.findViewById<View>(R.id.btn_ai_image)?.setOnClickListener {
             AiImageSettingsDialog().show(parentFragmentManager, "aiImageSettingsDialog")
         }

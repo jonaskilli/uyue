@@ -168,6 +168,10 @@ class TextChapterLayout(
 
     private fun onPageCompleted() {
         val textPage = pendingTextPage
+        // 空页不入列：否则下一页首行取 chapterPosition 基准时会落到空页，
+        // 触发 ?: 0 使后续各页 chapterPosition 全部退化为 0，朗读/高亮跳回章首。
+        // 保留第一页入列，避免空章节时 pages 为空。
+        if (textPage.lines.isEmpty() && textPages.isNotEmpty()) return
         textPage.index = textPages.size
         textPage.chapterIndex = bookChapter.index
         textPage.chapterSize = chaptersSize

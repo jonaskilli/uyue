@@ -366,6 +366,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 而那时用户正在听当前段，感知不到）。
      */
     private val forwardSynthQuietMs = 500L    /** 主合成协程 */
+/** 主合成协程 */
     private var synthesisTask: Job? = null
     /** 跨章预加载协程 */
     private var preloadJob: Job? = null
@@ -933,7 +934,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             return getSpeakFileAsMd5(fileName)
         }
         val utteranceId = "${AppConst.APP_TAG}$index"
-        val chapterTitle = textChapter?.title ?: textChapter?.chapter?.title ?: ""
+        // 音频缓存哈希统一按原始章节名，替换/修复后的显示标题不参与。
+        val chapterTitle = textChapter?.chapter?.title ?: ""
         // 11-18 六调：整段预算从**进入本段**就起算（快重试也计入），这样「设 60 秒」
         // 就是真的 60 秒见分晓，而不是「快重试 3 次 + 慢重试再 60 秒」。
         val segmentDeadline = SystemClock.elapsedRealtime() + slowRetryBudgetMs
@@ -1082,7 +1084,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         playErrorNo = 0
         itemRetryPending = false
 
-        val chapterTitle = textChapter?.title ?: textChapter?.chapter?.title ?: ""
+        // 音频缓存哈希统一按原始章节名，替换/修复后的显示标题不参与。
+        val chapterTitle = textChapter?.chapter?.title ?: ""
         val endIndex = if (singleParagraphMode) (nowSpeak + 1).coerceAtMost(contentList.size) else contentList.size
         // 11-16 用户令：「开头我不想要预热，我想在朗读一段时间后才有」。
         // 原此处「点朗读就把开头 4 段打包预热」已删除——真机实证它会与首段播放请求
@@ -1112,6 +1115,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 ensureActive()
 
                 val rawText = getRawText(i)
+                val speakText = applyTtsScripts(rawText, paragraphIndex = i)
                 val isEndMarker = i == contentList.lastIndex
                 // 11-14 晚（修「连点下一段顿一下才出声」，原因经日志量化）：
                 // **缓存命中时直接排队播放，不再跑规则脚本、不再走静音判定**。
@@ -1756,7 +1760,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             // bookUrl 对不上时为空串=UTTS 不显示黄条）；chapterTitle 就是
                             // 本服务段表所属那一章的标题，不再让读方另读 ReadBook.curTextChapter。
                             readAloudBookName,
-                            textChapter?.title ?: textChapter?.chapter?.title ?: "",
+                            textChapter?.chapter?.title ?: textChapter?.title ?: "",
                         )
                         lastNowSpeak = nowSpeak
                         lastProgressHeartbeatMs = System.currentTimeMillis()

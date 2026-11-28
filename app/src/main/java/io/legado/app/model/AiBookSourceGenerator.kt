@@ -1014,7 +1014,8 @@ object AiBookSourceGenerator {
         videoMode: Boolean = false,
         manualBookInfo: String? = null,
         manualTocUrl: String? = null,
-        manualContentUrl: String? = null,        onProgress: (String) -> Unit
+        manualContentUrl: String? = null,
+        onProgress: (String) -> Unit
     ): Result<GenResult> = withContext(Dispatchers.IO) {
         runCatching {
             // 深拷贝：不直接改动 Room 里正在使用的对象，撤回时也能整份还原
@@ -1062,6 +1063,7 @@ object AiBookSourceGenerator {
                     manualContent?.let { append("\n  章节正文页：").append(it) }
                 }
             }
+
             onProgress("开始逐项实测校验…")
             var report = verifySource(
                 current, kw, pages, onProgress,
@@ -1150,13 +1152,15 @@ object AiBookSourceGenerator {
                 }
             }
             onProgress("校验完成：${report.count { it.ok }}/${report.size} 项通过")
-            GenResult(current, report, rounds, patchedSteps)        }
+            GenResult(current, report, rounds, patchedSteps)
+        }
     }
 
     /**
      * 采集页面源码：用户在界面上手动指定的页面优先，其余按书源自己的 URL 规则抓。
      * 内置规则竞速和 AI 修正提示词都要用真实 HTML；尽力而为——某个页面取不到就跳过，
-     * verifySource 仍会用 WebBook 引擎做真实校验。     */
+     * verifySource 仍会用 WebBook 引擎做真实校验。
+     */
     private suspend fun collectPagesForVerify(
         source: BookSource,
         keyword: String,
@@ -1165,7 +1169,8 @@ object AiBookSourceGenerator {
         manualInfo: String? = null,
         manualToc: String? = null,
         manualTocText: String? = null,
-        manualContent: String? = null,        onProgress: (String) -> Unit
+        manualContent: String? = null,
+        onProgress: (String) -> Unit
     ): List<Page> {
         val pages = ArrayList<Page>(6)
         val seed = source.bookSourceUrl
@@ -1204,7 +1209,8 @@ object AiBookSourceGenerator {
             if (detailUrl.isNullOrBlank() && homeHtml.isNotBlank()) {
                 // 搜索规则全坏时，首页推荐位通常也有书籍链接，用它兜底
                 detailUrl = runCatching { firstBookLink(homeHtml, seed) }.getOrNull()
-            }        }
+            }
+        }
         val detailHtml = detailUrl?.let { fetch(it) }.orEmpty()
         if (detailUrl != null && detailHtml.isNotBlank()) {
             pages.add(Page("书籍详情页", detailUrl, detailHtml))
@@ -1247,7 +1253,8 @@ object AiBookSourceGenerator {
                         .firstOrNull { chapterName.containsMatchIn(it.text()) }
                         ?.attr("abs:href")
                 }.getOrNull()?.takeIf { it.startsWith("http") }
-            }        }
+            }
+        }
         val contentHtml = chapterUrl?.let { fetch(it) }.orEmpty()
         if (chapterUrl != null && contentHtml.isNotBlank()) {
             pages.add(Page(if (videoMode) "播放页" else "正文页", chapterUrl, contentHtml))
