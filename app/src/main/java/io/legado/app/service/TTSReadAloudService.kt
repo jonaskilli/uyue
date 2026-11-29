@@ -266,17 +266,33 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * 合成，等待上限天然该随段数放大（事故：播放期限 1 路后 8 段批要 34s，
          * 单段超时 30s 档误判超时 ⇒ 假失败重提 ⇒ 92 笔白烧）。
          *
-         * ===== 11-30 00:5x：封顶从 10 分钟压到 45s（与轮次看门狗对齐）=====
-         * 真机 23:09–23:15 场实锤：`runPreloadLaneLoop` 每轮套 `withTimeout(60s)`
-         * 自愈看门狗，而本预算若长于它，结果是**看门狗先把整轮掐掉**
-         * ——整轮的进度上报、摘牌、记账全部作废，白丢预热产能。
-         * 该场 11 次「轮次 60s 超时自愈重启」全落在这个冲突上。
+         * ===== 11-30 03:0x：45s → 120s（45s 是假失败的直接来源）=====
+         * ## 45s 为什么错（11-30 01:39–01:43 场实测）
+         *   · 该场 18 条「批量预加载超时」里 10 条正好卡在 45s；
+         *   · 与此同时 UTTS 侧 `preload done: ok=141/150（94%）`——活全干完了，
+         *     是 U阅 先到期把成品丢了（假失败）；
+         *   · 真正的耗时：U阅 提交 → UTTS 起跑**排队 P50=55.6s**，
+         *     提交 → 完成 **P50=60.7s、max 102.4s，13/15 批 > 45s**。
+         *   也就是说 45s 连「UTTS 还没开始跑」都算不上等完。
          *
-         * 取 45s 的理由：① 留在 60s 看门狗之内，让「等不到」由外层正常处理
-         * （进度/退避/重试链），而不是被看门狗从中间斩断；② 实测合法批量耗时约
-         * 30~40s（5 段 × 串行 6s），45s 足以让正常批量跑完，不再假超时。
+         * ## 为什么是 120s
+         * ① 覆盖实测最坏批量（max 102.4s）+ 余量；
+         * ② 仍是「单段超时×段数」在小批时的自然上限（5 段×120s=600s 被压到 120s），
+         *    不会让预算随段数无限膨胀；
+         * ③ 与看门狗 180s 保持 60s 的差量——**看门狗必须大于本预算**，否则回到
+         *    00:5x 要修的那个病：看门狗从中间斩断整轮，进度/摘牌/记账全部作废。
+         *   （原先 45s < 60s 看门狗的关系被保留，现在 120s < 180s 同样成立。）
          */
-        private const val BATCH_PRELOAD_MAX_WAIT_MS = 45_000L
+        private const val BATCH_PRELOAD_MAX_WAIT_MS = 120_000L
+
+        /**
+         * 11-30 03:0x：播放笔等「在飞预热」的上限（毫秒），见 [inFlightPreloads]。
+         *
+         * 与 [BATCH_PRELOAD_MAX_WAIT_MS] 是两回事：那个是**批**的等待上限，
+         * 这个是**播放**愿意为一笔后台备货让出的耐心。取 20s 的依据是该场预热笔
+         * 提交→收编完成实测 16s；等不到就自己合，最坏只多等这 20s。
+         */
+        private const val PRELOAD_REUSE_WAIT_MS = 20_000L
 
         /**
          * 11-28：单段**空壳**累计多少次才放弃（键=章节标题|段号）。
@@ -758,6 +774,39 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 预加载走自己的 utteranceId 也会撞上同一段，按「缓存文件」而非 utteranceId 做键才能一起盖住。
      */
     private val inFlightSyntheses = ConcurrentHashMap<String, CompletableDeferred<File?>>()
+
+    /**
+     * ===== 11-30 03:0x：**预热笔在飞表**（key = 正式缓存绝对路径）=====
+     *
+     * ## 为什么必须单独一张表，不能直接塞进 [inFlightSyntheses]
+     * 两张表的**等待语义完全不同**：
+     *   · [inFlightSyntheses] = 「同一段已有调用方在合成，后来者无条件等它」——
+     *     播放等播放是对的（两边都在为用户这一刻的出声服务）。
+     *   · 本表 = 「后台正在备货」。播放遇到它只能**有界等待**：备货是纯优化，
+     *     它卡住时绝不能让用户的播放跟着卡 120 秒（预热笔的超时就是 120s）。
+     * 混成一张表就等于让播放无条件继承预热笔的长超时，风险不能接受。
+     *
+     * ## 治的是什么（11-30 01:39–01:43 场实锤）
+     * 去重只做了**一半**：预热笔查 [inFlightSyntheses]（`containsKey` 后跳过），
+     * 但它自己**从不登记**。于是「预热在飞 → 播放到达」这条反向永远漏：
+     *
+     * ```
+     * 01:41:53.730 预热笔 cacheKey[preWrite] key=7fd18de1   ← 开始
+     * 01:41:57.699 播放笔 提交（同一段、同一键 7fd18de1）
+     * 01:41:58.001 播放笔 cacheKey[playRead] 7fd18de1 → miss（预热还没写完）
+     * 01:42:09.703 预热笔完成 73.2 KB（墙钟 16s，自报 1.5s）
+     * 01:42:17.094 播放笔完成 73.2 KB（墙钟 19.4s，自报 5.2s）  ← 同一份下了两遍
+     * ```
+     *
+     * 两份同样的 73KB 并行下载，各分到 4–4.6 KB/s（该场单流 P50 是 59.6 KB/s）——
+     * 用户听到的「合成很慢」就是这么来的：35 段里 **13 段**被预热+播放各合一遍。
+     *
+     * ## 播放侧怎么用
+     * 见 [synthesizeText] 里的「①-a」：查出在飞预热后**最多等
+     * [PRELOAD_REUSE_WAIT_MS]**，等到成品直接复用（省掉整趟下载）；
+     * 等不到就照旧自己合成，退化成现状、不会更糟（现状本来也要等 19s）。
+     */
+    private val inFlightPreloads = ConcurrentHashMap<String, CompletableDeferred<File?>>()
 
     /**
      * 11-22 14:4x：`countBufferedAhead` 的短时缓存（治它自己的 IO 放大）。
@@ -1569,6 +1618,33 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         }
         val cacheKey = cacheFile.absolutePath
 
+        // ===== ①-a 11-30 03:0x：**在飞的预热笔**（有界等待，见 [inFlightPreloads]）=====
+        //
+        // 这一段治的就是「同一份下了两遍」：预热在飞时播放查不到它（预热只读
+        // inFlightSyntheses、从不登记），于是自己也下一遍，两份抢同一条带宽，
+        // 各分到 4~4.6 KB/s（单流 P50 是 59.6 KB/s）——用户听到的「很慢」就是它。
+        //
+        // 只对**播放笔**做（`!preloadOnly`）：预热笔之间已有 inFlightSyntheses 那侧的
+        // 「查到了就跳过」语义，不需要在这里再等一轮；它由下一轮扫到再来兜住。
+        // 有界等待（[PRELOAD_REUSE_WAIT_MS]=20s）而不是无条件等：
+        //   · 等到 → 直接复用成品，省掉整趟下载（这才是收益）；
+        //   · 等不到 → 自己合成，退化成改动前的行为（本来就等 19s），绝不卡死。
+        if (!preloadOnly) {
+            inFlightPreloads[cacheKey]?.let { pending ->
+                val waitStart = SystemClock.elapsedRealtime()
+                val got = withTimeoutOrNull(PRELOAD_REUSE_WAIT_MS) { pending.await() }
+                val spent = SystemClock.elapsedRealtime() - waitStart
+                if (got != null && got.exists() && got.length() > MIN_VALID_AUDIO_BYTES) {
+                    AppLog.putDebug("播放复用在飞预热：等了 ${spent}ms，直接拿成品 ${got.name}")
+                    return got
+                }
+                AppLog.putDebug(
+                    "在飞预热未等到（${spent}ms，got=${if (got == null) "null" else "${runCatching { got.length() }.getOrDefault(0)}B"}），" +
+                        "本笔自己合成: ${cacheFile.name}"
+                )
+            }
+        }
+
         // ① 已有在途登记：本次不提交第二笔，只等那一笔的结果。
         // 用 NonCancellable 包住**等待**（只包等待，不包合成）：翻页时老任务被 cancel
         // 不该把「这一笔的结果」丢掉；而真正的合成仍归提交它的那个调用方管，可被 cancel。
@@ -2252,6 +2328,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             )
             return true
         }
+        // ===== 11-30 03:0x：登记本笔为「在飞预热」 =====
+        // 上面那句只做了「预热查播放」；反向（播放查预热）缺登记，于是同一个键
+        // 两边各下一遍。登记后播放笔能在 [synthesizeText] 的 ①-a 等到成品。
+        // 判据同上：同一段只允许一笔预热在飞，第二笔直接跳过（返回 true = 视同已备，
+        // 与「某段正被播放合成」的既有语义一致，外层不会计失败）。
+        val preloadDone = CompletableDeferred<File?>()
+        if (inFlightPreloads.putIfAbsent(finalCacheForDedup.absolutePath, preloadDone) != null) {
+            AppLog.putDebug(
+                "预热跳过：该段已有预热在飞（避免同段两份下载）index=$index text=${rawText.take(12)}"
+            )
+            return true
+        }
         val params = Bundle().apply {
             putBoolean("preload_only", true)
             putInt("para_index", index)
@@ -2486,6 +2574,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 11-21 20:5x：收编成功时 tmp 已改名走人（delete 无害）；失败/超时/被打断
             // 时照旧清理半截文件，不留垃圾。
             runCatching { tmp.delete() }
+            // ===== 11-30 03:0x：完结在飞预热登记（必须放 finally，否则异常/取消会漏摘）=====
+            // 交付判据用**磁盘事实**（正式缓存存在且够大），与上面收编复查同一口径：
+            // 成功 ⇒ 交给等它的播放笔一个真实可播文件；失败/让路/超时 ⇒ null，
+            // 播放笔等到 null 就自己合成，语义安全。
+            val doneFile = runCatching {
+                if (finalCache.exists() && finalCache.length() > MIN_VALID_AUDIO_BYTES) finalCache else null
+            }.getOrNull()
+            preloadDone.complete(doneFile)
+            inFlightPreloads.remove(finalCacheForDedup.absolutePath)
             // 每次只有 1 段，等它落定再返回 —— 这就是「串行」的物理保证
         }
     }
@@ -3723,14 +3820,21 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 协程冻在 preloadOneSegment 的 completer.await() 里，解冻后
                 // 时钟坏掉 → withTimeoutOrNull(15s) 永不触发 → 协程变僵尸
                 //（isActive=true 但永不干活），幂等守卫挡住一切后续调度——
-                // 播放态也不动。自愈：每轮套 60s 总超时，卡死的挂起点被掐，
-                // while 继续下一轮，轮函数内层已重试/让路的语义不受影响
-                //（60s > 单段 15s×3 重试 + 段表构建的合理上限）。
-                withTimeout(60_000L) {
+                // 播放态也不动。自愈：每轮套总超时，卡死的挂起点被掐，
+                // while 继续下一轮，轮函数内层已重试/让路的语义不受影响。
+                //
+                // ===== 11-30 03:0x：60s → 180s（必须 > BATCH_PRELOAD_MAX_WAIT_MS=120s）=====
+                // 这两个数是一对，**看门狗必须大于批预算**，否则回到 00:5x 的病:
+                // 看门狗从中间把整轮斩断,进度上报/摘牌/记账全部作废(该场 11 次
+                // 「轮次 60s 超时自愈重启」全是这个冲突)。00:5x 的解法是把批预算
+                // 压到 45s 去迁就 60s 看门狗——方向反了,代价是 13/15 批被误判失败。
+                // 现在反过来:预算按实测给足(120s),看门狗抬到 180s(留 60s 差量)。
+                // 代价:僵尸协程自愈从 60s 变 180s 才动手(罕见故障,可接受)。
+                withTimeout(180_000L) {
                     runChapterPreloadRound(lane)
                 }
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                AppLog.putDebug("跨章预加载诊断[路$lane]: 轮次 60s 超时自愈重启")
+                AppLog.putDebug("跨章预加载诊断[路$lane]: 轮次 180s 超时自愈重启")
                 false
             } catch (e: CancellationException) {
                 throw e
