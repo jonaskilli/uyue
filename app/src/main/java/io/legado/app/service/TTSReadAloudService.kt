@@ -374,6 +374,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          */
         private const val PRELOAD_YIELD_PLAYBACK_STUCK_MS = 6_000L
         /**
+         * 【已被 11-29 15:2x 退役，仅作历史与回退说明】——当时是为了让路时
+         * 「先等一小会儿」再抢，而不是当场放弃整轮。撤掉的原因见调用点注释。
+         *
          * 11-22 13:2x（用户拍板「照你推荐来吧」）：让路时**先等一小会儿**再抢，
          * 而不是当场放弃整轮。
          *
@@ -409,6 +412,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          *   · 上界 1.2s 比调度器自身 1.5s 的轮询间隔还短，等于把「下次再试」
          *     提前到「本轮的尾巴」，不增加任何额外负载。
          */
+        // ⚠️ 11-29 15:2x 起本常量**不再被让路判据使用**（那段 1.2 秒有界等待已撤，
+        // 原因见 runChapterPreloadRound 里「让路判据①」的注释）。保留它是为了回退，
+        // 以及防止有人只看这里就误以为「现在还在等 1.2 秒」。
         private const val PRELOAD_YIELD_WAIT_MS = 1_200L
         /** 让路等待的小步轮询间隔：够细以抓住播放落定的瞬间，又不至于忙等 */
         private const val PRELOAD_YIELD_POLL_MS = 60L
@@ -3806,45 +3812,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 preloadInterruptCount.remove(k)
             }
         }
-        // 让路判据①：播放请求在飞 ⇒ 先短等它落定，等不到才放弃。
+        // 让路判据①（11-29 15:2x 撤掉 1.2 秒有界等待）：**播放请求在飞不再让路。**
         //
-        // 11-21 15:5x（用户终裁「播放即掐」）：判据从「已飞 6 秒才算卡」收紧为
-        // **只要在飞就让**——播放提交后到 UTTS 开始合成之间有空档，此刻塞备货
-        // 进串行队列就会排在播放前面，播放开头等 2~3s。
+        // ## 为什么撤（UTTS 入口解堵后，让路从「必要」变成「纯损耗」）
+        // 11-29 真机（14:41–14:44）查明：播放笔要等 23~35 秒，根因是 UTTS 的
+        // `onSynthesizeText` 对预热笔也 `join` 到底，而系统 TextToSpeechService 的
+        // SynthHandler 是单线程串行派发 ⇒ 批不返回，播放笔连函数都进不来。
+        // UTTS 侧已改成**预热笔登记完立即返回**（invokeOnCompletion 摘牌 +
+        // return@runBlocking），于是「备货塞进队列会排在播放前面」这条前提消失：
+        // 预热笔占门只剩毫秒级，且播放笔一进函数就把在飞预热批全掐掉（播放优先）。
+        // 本判据在这套时序里只剩副作用：同一场次 `让路放弃（播放请求在飞，等待超时）`
+        // 出现 **47 次**，每次白等 1.2 秒、整轮备货作废，预加载永远起不了提前量。
         //
-        // ===== 11-22 13:2x（用户拍板「照你推荐来吧」）：直接放弃 → 有界等待 =====
-        // 旧写法命中就 `return false`，交给调度器 1.5s 后再来；可播放每 1~3 秒就
-        // 提交一笔，等它回来时下一笔往往又已提交 ⇒ 判据再次成立 ⇒ 真机上
-        // **354 次让路全部是这一个理由**，而预加载与播放逐段几乎同时提交（无提前量）。
-        // 现改为：小步轮询等播放落定（[PRELOAD_YIELD_WAIT_MS] 为界），
-        // 等到了就立刻跑这一轮、抢在下一笔播放之前备 1 段；等不到照旧放弃，
-        // 「播放即掐」的原意完全保留（绝不把备货塞进播放队列）。
-        // 等待期不持锁、不发请求，只是观察，代价可忽略。
-        if (playbackSubmitAt > playbackSettledAt) {
-            val yieldWaitStart = SystemClock.elapsedRealtime()
-            var settledInTime = false
-            while (SystemClock.elapsedRealtime() - yieldWaitStart < PRELOAD_YIELD_WAIT_MS) {
-                // ⚠️ 这里不能用裸 `isActive`：runChapterPreloadRound 不是 CoroutineScope
-                // 的扩展函数，isActive 的两个候选（CoroutineContext / CoroutineScope 扩展）
-                // 都没有接收者 ⇒ 编译报「Unresolved reference 'not' for operator '!'」。
-                // 11-22 CI 从 602324a 起连红 5 次就是这个原因（本地没编译所以没发现）。
-                if (!currentCoroutineContext().isActive) return false  // 服务/协程被停：立即收口
-                if (playbackSubmitAt <= playbackSettledAt) {
-                    settledInTime = true             // 播放落定，让出机会了
-                    break
-                }
-                delay(PRELOAD_YIELD_POLL_MS)
-            }
-            if (!settledInTime) {
-                AppLog.putDebug("跨章预加载诊断: 让路放弃（播放请求在飞，等待超时）")
-                return false
-            }
-            AppLog.putDebug(
-                "跨章预加载诊断: 让路转为等待——播放已落定，" +
-                    "抢跑（等了 ${SystemClock.elapsedRealtime() - yieldWaitStart}ms）"
-            )
-        }
-        // 旧判据（已飞 6 秒才算卡）随「播放即掐」口径废止，保留作历史参考：
+        // ## 保留的两道护栏（别一起删）
+        //   · 下方「播放已飞 ≥6 秒」那条：播放真卡住（上游慢）才放弃，防止越堆越多；
+        //   · 临门让路 300ms（[PRELOAD_FINAL_GUARD_MS]）：提交前一瞬的竞态保护。
+        // 回退办法：从 git 历史还原 11-22 那段小步轮询（常量 PRELOAD_YIELD_WAIT_MS 保留）。
         if (playbackSubmitAt > playbackSettledAt &&
             SystemClock.elapsedRealtime() - playbackSubmitAt >= PRELOAD_YIELD_PLAYBACK_STUCK_MS
         ) {
