@@ -2102,7 +2102,19 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 整批挂死（U阅 侧还有单段 3 次失败跳过兜底）。
             val batchWaitMs = (preloadSegmentTimeoutMs * entries.size)
                 .coerceAtMost(BATCH_PRELOAD_MAX_WAIT_MS)
+            // ===== 11-30 02:5x：区分「真到点超时」与「引擎提前回空」=====
+            //
+            // 真机 11-30 01:39–01:43 场实锤：18 条「批量预加载超时」里只有 10 条
+            // 耗时正好 45s（真到点），另外 8 条是 0/3/4/7/12/40s —— 那是 UTTS 先回
+            // onError（本场全是最新 -3 = ERROR_SYNTHESIS）把 completer 置 null，
+            // `withTimeoutOrNull` **提前返回**，却走了同一个日志分支。
+            // 两种语义完全不同的失败被写成同一句话，下次排查必然把 8 条假超时当真的数。
+            //
+            // 判据用**实测墙钟**而不是「有没有回调」：到点与否是时间事实，
+            // 不需要再去挂钩子改回调层（那是跨类改动，收益不抵风险）。
+            val waitStartedAt = SystemClock.elapsedRealtime()
             val delivered = withTimeoutOrNull(batchWaitMs) { completer.await() }
+            val waitSpentMs = SystemClock.elapsedRealtime() - waitStartedAt
             if (uid in preloadYieldIds) {
                 preloadYieldIds.remove(uid)
                 AppLog.putDebug("批量预加载让路（合成器忙）：${entries.size} 段本轮未合成，不计失败")
@@ -2126,7 +2138,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 代价是极少数情况下会多记 1 段，最坏结果是播放时现场合成一次——
             // 与「少记导致重复提交、永久漏备」相比，这个方向的错误代价更小。
             if (delivered == null) {
-                AppLog.putDebug("批量预加载超时：${entries.size} 段，本轮跳过（外层按失败重试）")
+                // 到点判据留 100ms 容差：withTimeoutOrNull 唤醒与 elapsedRealtime 取值
+                // 之间有排队抖动，卡死在 `< batchWaitMs` 会把真超时误报成提前回空。
+                val timedOut = waitSpentMs >= batchWaitMs - 100
+                if (timedOut) {
+                    AppLog.putDebug(
+                        "批量预加载超时：${entries.size} 段，到点未回（等了 ${waitSpentMs}ms，" +
+                            "上限 ${batchWaitMs}ms；外层按失败重试）"
+                    )
+                } else {
+                    AppLog.putDebug(
+                        "批量预加载未完成：${entries.size} 段，引擎提前回空（等了 ${waitSpentMs}ms，" +
+                            "非超时，通常是 UTTS 回 -3/-8；外层按失败重试）"
+                    )
+                }
                 return 0
             }
             AppLog.putDebug(
