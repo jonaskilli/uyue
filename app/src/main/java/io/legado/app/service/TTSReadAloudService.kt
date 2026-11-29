@@ -459,20 +459,23 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         /**
          * 11-29：预加载**并行轮次数**（用户令「只能靠并发解决」）。
          *
-         * 为什么是 2：与 [preloadSlots] 的 2 个槽位对齐，也与 UTTS 侧
-         * `preloadLane = Semaphore(2)` 同口径。三处必须是同一个数，否则会出现
-         * 「U阅 发了 3 笔、UTTS 只放 2 笔」的排队假象（日志上看着快、实际没变快）。
+         * 11-29 晚（无尽备货模型，见《技术文档/无尽备货模型-20261129.md》）：
+         * 2→**3**，与 [preloadSlots] 的 3 个槽位对齐，也与 UTTS 侧
+         * `preloadSegments` 的 `concurrency = 3` 同口径。三处必须是同一个数，
+         * 否则会出现「U阅 发了 N 笔、UTTS 只放 M 笔」的排队假象（日志上看着快、
+         * 实际没变快）。
          *
-         * 为什么不再高：单段 2.8 秒、播放消耗约 4~5 秒/段（含段间停顿），
-         * 2 路即可把产能从 21.4 段/分 提到约 40 段/分，远超消耗；
-         * 再高只增加插件瞬时压力与服务端限流风险（`allowParallel` 白名单里的
-         * 引擎实例池上限也是 8，但池大小跟随 prefetchConcurrency，默认没开那么大）。
+         * 依据：UTTS 空闲期并发已提至 3（allowParallel 白名单主力可真并行，
+         * 不可并行插件由 pluginGates 自动串行兜底）；播放期 UTTS 另有
+         * playbackPeriodGate 限 1 路跟随供给——本路数只决定投递窗口深度，
+         * 播放期多出的笔会在 UTTS 门口排队（登记即 return，系统层毫秒级，无害；
+         * 单段在 UTTS 最坏排队 ≈2×2.8s，仍 < 15s 超时线）。
          *
          * ⚠️ 这个数**不是**「同时备几章」：每一路内部仍严格按正文顺序
          * 「找第一个没备的段」，两路靠 [inFlightPreloadSegs] 原子领取，
          * 永远不会有同一段被提交两次。
          */
-        private const val PRELOAD_LANE_COUNT = 2
+        private const val PRELOAD_LANE_COUNT = 3
 
         /**
          * ===== 11-29 06:0x：一次批量请求带几段（回到第一正式版口径）=====
@@ -909,12 +912,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 单段 2.8 秒、产能 21.4 段/分、消耗 20.1 段/分，余量仅 6.5%；插件一慢就必然要等。
      *
      * ## 与旧 Mutex 的关键差别
-     * Semaphore(2) 而非 Mutex：允许 **2 笔**预热同时在飞。播放笔不经过这里
-     *（播放走 synthesizeText 自己的路径），所以播放仍是单线、优先级不变。
+     * Semaphore(3) 而非 Mutex：允许 **3 笔**预热同时在飞（11-29 晚无尽备货模型，
+     * 与 PRELOAD_LANE_COUNT=3、UTTS preloadSegments concurrency=3 三处对齐）。
+     * 播放笔不经过这里（播放走 synthesizeText 自己的路径），所以播放仍是单线、
+     * 优先级不变。
      *
      * ⚠️ 必须是公平的调用方式：`withPermit` 按 FIFO 发放，避免某一章饿死。
      */
-    private val preloadSlots = Semaphore(2)
+    private val preloadSlots = Semaphore(3)
 
     /**
      * 11-29：**在飞的预加载段**（key = "章号|段号"），用于并发下的原子领取。
