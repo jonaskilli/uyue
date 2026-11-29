@@ -507,7 +507,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * 单段在 UTTS 最坏排队 ≈2×2.8s，仍 < 15s 超时线）。
          *
          * ⚠️ 这个数**不是**「同时备几章」：每一路内部仍严格按正文顺序
-         * 「找第一个没备的段」，两路靠 [inFlightPreloadSegs] 原子领取，
+         * 「找第一个没备的段」，各路靠 [inFlightPreloadSegs] 原子领取，
          * 永远不会有同一段被提交两次。
          */
         private const val PRELOAD_LANE_COUNT = 3
@@ -3796,17 +3796,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 于是并发是唯一能提产能的手段：单段 2.8s、产能 21.4 段/分 vs 消耗
             // 20.1 段/分，余量仅 6.5%——插件一慢就必然要等。
             //
-            // ## 为什么是「两路轮次」而不是「一轮领多段」
+            // ## 为什么是「多路轮次」而不是「一轮领多段」
             // 正文顺序补货是用户 11-21 拍板的语义（乱序会让播放磕绊），不能改成
-            // 多路乱扫。这里让**两个轮次协程**各自按顺序领段：
-            //   · 领取靠 [inFlightPreloadSegs] 原子占位，两路绝不会领到同一段；
+            // 多路乱扫。这里让**多个轮次协程**各自按顺序领段：
+            //   · 领取靠 [inFlightPreloadSegs] 原子占位，各路绝不会领到同一段；
             //   · 每一路内部仍严格「找到第一个没备的段」⇒ 顺序语义保持；
-            //   · 两路合起来的并发度 = 2，与 [preloadSlots] 的 2 个槽位对齐。
+            //   · 11-30 03:0x 车道 2→3：并发度 = [PRELOAD_LANE_COUNT] = 3，
+            //     与 [preloadSlots] 的 3 个槽位对齐（UTTS 侧 preloadLane/池下限同步改 3）。
             //
             // 播放优先不再靠「让路」：UTTS 侧已按段掐批（在跑的段放完、没开跑的取消），
-            // 播放最多等一个在跑段（≤3s）。两路照常滚动备货。
+            // 播放最多等一个在跑段（≤3s）。各路照常滚动备货。
             //
-            // 两路轮次；supervisorScope 保证一路异常不拖死另一路。
+            // 多路轮次；supervisorScope 保证一路异常不拖死其他路。
             kotlinx.coroutines.supervisorScope {
                 repeat(PRELOAD_LANE_COUNT) { lane ->
                     launch {
