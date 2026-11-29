@@ -371,6 +371,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * U阅 这边 5 段预热逐段等满 15 秒判负：链空转 76 秒、5 段全废，
          * 请求还一直堆在队列里。判据只看「播放请求在飞且已慢」，
          * 正常 1~3 秒的合成完全不受影响。
+         *
+         * ===== 11-29 16:5x：本常量已退役（两处判据全部撤除，见
+         * runChapterPreloadRound / launchPreloadBatch 注释）。保留仅作历史说明。=====
          */
         private const val PRELOAD_YIELD_PLAYBACK_STUCK_MS = 6_000L
         /**
@@ -444,8 +447,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * 300ms 能覆盖绝大多数切章竞态；同时代价可控——每段最多晚 300ms 提交，
          * 备货本来就领先播放十几段，整章尺度可忽略。
          * 设 0 = 关闭本保护（回退到旧行为）。
+         *
+         * ===== 11-29 16:5x：**已置 0 退役** =====
+         * 真机 15:31–15:41 实测：临门让路 241 次（97% 的预热轮次没到 UTTS），
+         * 播放期缓冲恒 0~6 段、73 次段间衔接 0 次吃缓存。它防的「预热抢队首堵播放
+         * 十几秒」前提已消失——UTTS 预热笔不阻塞入口、播放来了按段掐批，
+         * 预热最多占插件门一段（≤3s）。保留常量仅作历史与回退说明。
          */
-        private const val PRELOAD_FINAL_GUARD_MS = 300L
+        private const val PRELOAD_FINAL_GUARD_MS = 0L
 
         /**
          * 11-29：预加载**并行轮次数**（用户令「只能靠并发解决」）。
@@ -926,8 +935,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     /**
      * 11-18：播放请求最近一次**提交**引擎、最近一次**收尾**（成功/失败/取消都算）的时刻。
-     * 只服务「预热让路」一个判断，不参与播放逻辑：
-     * 提交后超过 [PRELOAD_YIELD_PLAYBACK_STUCK_MS] 仍未收尾 ⇒ 上游慢，预热本轮放弃。
+     * 11-29 16:5x 起「预热让路」两处判据已全部退役（真机数据见
+     * runChapterPreloadRound 注释），这两个时刻暂时只被首段优先窗口
+     * （awaitFirstPlaybackWindow）与临门让路观察窗（已置 0 不再观察）引用。
      */
     @Volatile private var playbackSubmitAt = 0L
     @Volatile private var playbackSettledAt = 0L
@@ -1938,18 +1948,19 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 for (i in start until limit) {
                     if (!isActive) break
                     ensureActive()
-                    // 11-18：播放请求在飞且已慢 → 上游卡住，系统 TTS 队列多半被它占着，
-                    // 这时发预热只会「排队 15 秒 × 每段」空转（实测 5 段 76 秒全废）。
-                    // 本轮直接放弃，等下一轮滚动补货再试。
-                    val playbackPending = playbackSubmitAt > playbackSettledAt
-                    val playbackStuckMs = SystemClock.elapsedRealtime() - playbackSubmitAt
-                    if (playbackPending && playbackStuckMs >= PRELOAD_YIELD_PLAYBACK_STUCK_MS) {
-                        AppLog.putDebug(
-                            "预热让路：播放请求已等 ${playbackStuckMs / 1000} 秒未返回，" +
-                                "本轮预热放弃（起点 $start，已备 $okCount 段）"
-                        )
-                        break
-                    }
+                    // ===== 11-29 16:5x（真机 15:31–15:41 实测后退役）：播放在飞不再放弃整轮 =====
+                    //
+                    // 旧判据（PRELOAD_YIELD_PLAYBACK_STUCK_MS=6s）：播放请求在飞且已慢 ⇒
+                    // 本轮预热链 break。它的前提是「预热笔会堵播放笔」——那个前提已随
+                    // UTTS 入口解堵（预热笔不阻塞 onSynthesizeText）失效。
+                    // 真机实测：全场播放笔 74 段「提交→出声」P50=3.0s 达标，但预热链
+                    // 「让路放弃（播放请求已飞 Ns）」55 次 + 临门让路 241 次，
+                    // 306 次提交只有 32 笔到达 UTTS ⇒ 播放期缓冲恒 0~6 段，
+                    // 73 次段间衔接 0 次吃缓存，每段都现场等合成（P50 衔接 3.7s）。
+                    // 现在播放优先由 UTTS 侧「按段掐」保证（在跑的段放完、没开跑的取消），
+                    // 本链照常滚动备货即可，不再自己杀自己。
+                    // （历史教训保留：14:26 那轮「上游卡 68 秒还逐段干等」的根因是
+                    //  预热笔 join 堵门 + 逐段等 15s，入口解堵 + 预热不重试后已不存在。）
                     val raw = getRawText(i)
                     if (raw.isBlank()) continue
                     // 已有 U阅 自己的缓存，不必再花一次请求
@@ -3619,8 +3630,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             //   · 每一路内部仍严格「找到第一个没备的段」⇒ 顺序语义保持；
             //   · 两路合起来的并发度 = 2，与 [preloadSlots] 的 2 个槽位对齐。
             //
-            // 播放优先完全不变：每路提交前都过「临门让路」观察窗，
-            // 播放一来两路同时让路（各自 return false，下一轮再来）。
+            // 播放优先不再靠「让路」：UTTS 侧已按段掐批（在跑的段放完、没开跑的取消），
+            // 播放最多等一个在跑段（≤3s）。两路照常滚动备货。
             //
             // 两路轮次；supervisorScope 保证一路异常不拖死另一路。
             kotlinx.coroutines.supervisorScope {
@@ -3812,6 +3823,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 preloadInterruptCount.remove(k)
             }
         }
+        // ===== 11-29 16:5x（真机 15:31–15:41 实测后退役）：「播放已飞 ≥6s」判据撤除 =====
+        //
+        // 数据：全场 74 个播放段「提交→出声」P50=3.0s（达标），这条判据在整个窗口里
+        // 白白放弃了 55 轮预热——而那 55 轮放弃时播放都好好的（只有 1 笔 30s 插件超时）。
+        // 播放优先已由 UTTS「按段掐」保证；本判据只剩把缓冲杀光的副作用。
+        //
+        // 同场退役的还有两道（都是同一前提失效）：
+        //   · launchPreloadBatch 里的同款判据（已删）；
+        //   · 临门让路 300ms 观察窗（[PRELOAD_FINAL_GUARD_MS] 置 0，下方立即生效）。
+        // 回退办法：从 git 历史还原本段 + 临门让路块（常量都保留作历史说明）。
+        //
+        // ===== 旧注释（历史依据，保留备查）=====
         // 让路判据①（11-29 15:2x 撤掉 1.2 秒有界等待）：**播放请求在飞不再让路。**
         //
         // ## 为什么撤（UTTS 入口解堵后，让路从「必要」变成「纯损耗」）
@@ -3821,21 +3844,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // UTTS 侧已改成**预热笔登记完立即返回**（invokeOnCompletion 摘牌 +
         // return@runBlocking），于是「备货塞进队列会排在播放前面」这条前提消失：
         // 预热笔占门只剩毫秒级，且播放笔一进函数就把在飞预热批全掐掉（播放优先）。
-        // 本判据在这套时序里只剩副作用：同一场次 `让路放弃（播放请求在飞，等待超时）`
-        // 出现 **47 次**，每次白等 1.2 秒、整轮备货作废，预加载永远起不了提前量。
         //
-        // ## 保留的两道护栏（别一起删）
-        //   · 下方「播放已飞 ≥6 秒」那条：播放真卡住（上游慢）才放弃，防止越堆越多；
-        //   · 临门让路 300ms（[PRELOAD_FINAL_GUARD_MS]）：提交前一瞬的竞态保护。
-        // 回退办法：从 git 历史还原 11-22 那段小步轮询（常量 PRELOAD_YIELD_WAIT_MS 保留）。
-        if (playbackSubmitAt > playbackSettledAt &&
-            SystemClock.elapsedRealtime() - playbackSubmitAt >= PRELOAD_YIELD_PLAYBACK_STUCK_MS
-        ) {
-            AppLog.put(
-                "跨章预加载诊断: 让路放弃（播放请求已飞 ${ (SystemClock.elapsedRealtime() - playbackSubmitAt) / 1000 }s）"
-            )
-            return false
-        }
         // 让路判据②（11-21 真机实锤 04:58 卡死）：滚动补货链正在跑 ⇒ 它的段正
         // 占着 UTTS onSynthesizeText 串行队列（每笔 2.7s×N）。跨章那笔此时走
         // synthesizeToFile 是【无超时的 binder 同步提交】，会排在队尾堵死——
