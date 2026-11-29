@@ -260,6 +260,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private const val PRELOAD_SEGMENT_MAX_FAILS = 3
 
         /**
+         * 11-29 晚：批量预加载等待上限的封顶（毫秒）。
+         *
+         * 批量预算 = 单段超时（用户设置，默认 120s）× 段数——批量在 UTTS 侧是串行
+         * 合成，等待上限天然该随段数放大（事故：播放期限 1 路后 8 段批要 34s，
+         * 单段超时 30s 档误判超时 ⇒ 假失败重提 ⇒ 92 笔白烧）。
+         * 封顶 10 分钟防止单段超时设得很大时整批挂死；真卡死由外层「单段 3 次
+         * 失败跳过」兜底。
+         */
+        private const val BATCH_PRELOAD_MAX_WAIT_MS = 600_000L
+
+        /**
          * 11-28：单段**空壳**累计多少次才放弃（键=章节标题|段号）。
          *
          * ## 为什么门槛远高于 [PRELOAD_SEGMENT_MAX_FAILS]（3）
@@ -2066,7 +2077,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 AppLog.putDebug("批量预加载提交失败：${entries.size} 段，跳过本轮")
                 return 0
             }
-            val delivered = withTimeoutOrNull(preloadSegmentTimeoutMs) { completer.await() }
+            // ===== 11-29 晚（真机 23:09–23:17 实测）：批量等待预算必须按段数放大 =====
+            //
+            // ## 事故
+            // 无尽备货第一批（播放期 playbackPeriodGate 限 1 路）装机后，批量 5~8 段
+            // 在 UTTS 侧变成**串行**（每段 2.8s + 播放笔插队），整批 34s 才 onStart，
+            // 超过用户设的合成超时（30s 档）⇒ U阅 判「批量预加载超时」⇒ 外层按失败
+            // 重提 ⇒ 同一段被提交 2~3 次（真机 185 笔请求只有 93 个唯一段，92 笔白烧）。
+            //
+            // ## 关键事实：UTTS 侧其实成功了
+            // `preload done: ok=8/8` 与 U阅 的「超时」在同一时刻（23:10:29.291 vs .297），
+            // 是 U阅 先到期把 completer 丢掉，UTTS 的成品没人接——**假失败**。
+            //
+            // ## 修法：预算 = 单段超时 × 段数（并封顶 10 分钟）
+            // 批量是串行合成，等待上限天然该乘段数；封顶防用户把单段超时设得很大时
+            // 整批挂死（U阅 侧还有单段 3 次失败跳过兜底）。
+            val batchWaitMs = (preloadSegmentTimeoutMs * entries.size)
+                .coerceAtMost(BATCH_PRELOAD_MAX_WAIT_MS)
+            val delivered = withTimeoutOrNull(batchWaitMs) { completer.await() }
             if (uid in preloadYieldIds) {
                 preloadYieldIds.remove(uid)
                 AppLog.putDebug("批量预加载让路（合成器忙）：${entries.size} 段本轮未合成，不计失败")
