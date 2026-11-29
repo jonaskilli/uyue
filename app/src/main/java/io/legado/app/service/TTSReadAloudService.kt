@@ -2328,18 +2328,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             )
             return true
         }
-        // ===== 11-30 03:0x：登记本笔为「在飞预热」 =====
-        // 上面那句只做了「预热查播放」；反向（播放查预热）缺登记，于是同一个键
-        // 两边各下一遍。登记后播放笔能在 [synthesizeText] 的 ①-a 等到成品。
-        // 判据同上：同一段只允许一笔预热在飞，第二笔直接跳过（返回 true = 视同已备，
-        // 与「某段正被播放合成」的既有语义一致，外层不会计失败）。
+        // ===== 11-30 03:0x：在飞预热的登记对象（真正 putIfAbsent 放到 try 之前，
+        // 那里离 finally 只有一步，异常泄漏窗口≈0——见下方 11-30 03:1x 注释）。
         val preloadDone = CompletableDeferred<File?>()
-        if (inFlightPreloads.putIfAbsent(finalCacheForDedup.absolutePath, preloadDone) != null) {
-            AppLog.putDebug(
-                "预热跳过：该段已有预热在飞（避免同段两份下载）index=$index text=${rawText.take(12)}"
-            )
-            return true
-        }
         val params = Bundle().apply {
             putBoolean("preload_only", true)
             putInt("para_index", index)
@@ -2389,6 +2380,25 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 11-22 13:0x：沿用上面在途去重算出的同一个 File（同一函数同一参数，结果必然相同），
         // 不再重复算一次哈希。
         val finalCache = finalCacheForDedup
+        // ===== 11-30 03:1x：登记「本笔预热在飞」 =====
+        //
+        // 治的是**反向漏判**：预热笔一直只查 [inFlightSyntheses]（查播放），
+        // 但从不登记自己 ⇒「预热在飞 → 播放到达」永远查不到，同一 cacheKey 被下两遍。
+        // 登记后播放笔能在 [synthesizeText] 的 ①-a 等到成品。
+        //
+        // ## 为什么 putIfAbsent 放在这里（而不是更早）
+        // 登记与 finally 里的摘牌必须成对。放在这一段（距离 `return try` 只剩一条
+        // 赋值语句）后，中间没有任何会抛异常的调用，泄漏窗口≈0。
+        // 若放早了，`Bundle().apply{}` / `File()` 之类万一抛异常，登记就永远留着 ⇒
+        // 该段此后每次播放都白等 20s。宁可把「同段只允许一笔」的判定挪到这里。
+        //
+        // 返回值语义与既有的一致：查到别人在飞 = 视同已备（外层不计失败，下一轮再来）。
+        if (inFlightPreloads.putIfAbsent(finalCacheForDedup.absolutePath, preloadDone) != null) {
+            AppLog.putDebug(
+                "预热跳过：该段已有预热在飞（避免同段两份下载）index=$index text=${rawText.take(12)}"
+            )
+            return true
+        }
         return try {
             val ret = tts.synthesizeToFile(rawText, params, tmp, uid)
             if (ret != TextToSpeech.SUCCESS) {
