@@ -395,13 +395,9 @@
             android:maxLines="1"
             app:iconSpaceReserved="false" />
 
-        <io.legado.app.lib.prefs.SwitchPreference
-            android:defaultValue="true"
-            android:title="@string/role_annotation_realignment"
-            android:summary="@string/role_annotation_realignment_summary"
-            android:key="roleAnnotationRealignment"
-            android:dependency="showRoleAnnotation"
-            app:iconSpaceReserved="false" />
+        <!-- 11-30 19:2x（用户令）：去掉「标注缓存自动重排」这个设置项。
+             功能保留、默认开（AppConfig.roleAnnotationRealignment 的默认值仍是 true），
+             只是不再给用户一个开关；要关只能改代码默认值。 -->
 
         <io.legado.app.lib.prefs.SwitchPreference
             android:defaultValue="false"

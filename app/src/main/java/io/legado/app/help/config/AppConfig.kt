@@ -1744,9 +1744,14 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
 
     // 16.1 角色缓存自动重排（11-21）：替换规则改正文导致引号序号平移时，
     // 把旧分析结果本地对齐到新序号（不花 AI）。默认开；发现不对可关，关=完全回到旧行为。
+    /**
+     * 11-30 19:2x（用户令）：设置页不再提供本开关，功能**恒定开启**。
+     * 原实现读 pref（默认 true），但用户以前若手动关过，pref 里残留 false 会让功能悄悄失效；
+     * 现在直接返回 true，不读旧 pref（setter 保留只为兼容旧代码）。
+     */
     var roleAnnotationRealignment: Boolean
-        get() = appCtx.getPrefBoolean(PreferKey.roleAnnotationRealignment, true)
-        set(value) = appCtx.putPrefBoolean(PreferKey.roleAnnotationRealignment, value)
+        get() = true
+        set(@Suppress("UNUSED_PARAMETER") value) = Unit
 
     // 17. 角色标注上下偏移量（dp），默认0。正数向上偏移，负数向下偏移
     // 注意：必须用 String 存储，因为 EditTextPreference 底层调用 getString()

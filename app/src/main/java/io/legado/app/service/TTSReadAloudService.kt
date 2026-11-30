@@ -2018,6 +2018,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 11-20：后台预加载标记（UTTS 侧据此不落日志页、不破窗、不占播放槽位，
                 // 但仍走正常单段合成出真实音频）。
                 if (preloadOnly) putBoolean("preload_only", true)
+                // ===== 11-30 19:2x（UTTS 预合成索引快速路径开关）=====
+                // 未开「实时更新音频」时，允许 UTTS 在「本段已被预热过」的情况下
+                // 直接用预热时分析好的音色 + 缓存音频，跳过规则/AI（治「已备好却卡十几秒」，
+                // 同时让换旁白后已备段继续用旧声）。开着时不传——用户要新声，不能拿旧缓存。
+                if (!preloadOnly && !AppConfig.gengxinRealtimeUpdate) {
+                    putBoolean("prefer_prepared_audio", true)
+                }
             }
 
             val result = tts.runCatching {
