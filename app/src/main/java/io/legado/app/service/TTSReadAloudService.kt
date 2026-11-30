@@ -730,7 +730,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * （11-30 场 ok=345/346 = 99.7%）。代价是极端情况下多记 1 段 ⇒ 播放时
      * 现场合成一次；与「少记导致重复提交、永久假 0」相比，这个方向的错误更便宜。
      */
-    private val preloadCompletedIds = java.util.Collections.synchronizedSet(HashSet<String>)()
+    private val preloadCompletedIds = java.util.Collections.synchronizedSet(HashSet<String>())
 
     /**
      * 11-30 17:5x：被 clearTTS() 主动了结的在途请求（键 = utteranceId）。
