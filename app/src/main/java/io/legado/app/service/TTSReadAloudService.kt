@@ -590,6 +590,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          *     正好落在批等待上限内，口径统一、不再有成批陪葬。
          * 故 3 = 「批大小 = 批内并发」时整批最坏 = 单段超时×1，是与超时线自洽的最大批。
          *
+         * ⚠️ 11-30 15:0x 复核订正（**上面这条只在「空闲期」成立**）：
+         * 播放期 UTTS 侧 `playbackPeriodGate` 只放 1 路（见 AbstractMixSynthesizer
+         * 「无尽备货」段），批内 3 段实际被**串行化** ⇒ 最坏仍可能是 3×单段超时。
+         * 所以「3 段一定落在 120s 内」这个结论**不能当保证**，只能说「比 5 段好得多」。
+         * 真要根治仍需改协议（UTTS 每段回一次进度）或抬看门狗，已记入挂起清单。
+         *
          * ## 历史（原 5 的依据，保留备查，勿删）
          */
         private const val PRELOAD_BATCH_SEGMENTS = 3
@@ -4446,7 +4452,19 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         break
                     }
                     if (s >= total) {
-                        chapterAllDone = true
+                        // ===== 11-30 15:0x（独立复核揪出，真 bug）=====
+                        // 「游标到章末 + 待补为空」**不等于整章备完**——还得看本章有没有在飞段。
+                        // 3 路并发下完全可能出现：A 路领了 [3..5]、B 路领了 [6..8]，
+                        // B 先跑完，此时 cursor 已到章末、pending 为空 ⇒ 这里判「整章完成」
+                        // 并写 progress=total。后果两条：
+                        //   ① 单调章闸立刻放行下一章 ⇒ 违反用户硬要求「前一章没备完不备下一章」；
+                        //   ② 若此刻服务 destroy/播放打断把 A 路的整块掐掉（取消路径在
+                        //      `preloadJob?.isActive != true` 时直接 throw e，走不到 reconcile），
+                        //      这些段既不在待补、游标又已到章末 ⇒ 之后每轮都是 chapterAllDone
+                        //      `continue` ⇒ **永久空洞、整章永远差那几段**。
+                        // 判据：本章只要还有任何 `idx|*` 在飞，本轮就不算完（等它们收口再说）。
+                        val stillInFlight = inFlightPreloadSegs.any { it.startsWith("$idx|") }
+                        if (stillInFlight) blockedByInFlight = true else chapterAllDone = true
                     } else if (!blockedByInFlight) {
                         var p = s
                         while (p < total && batchClaimedIdx.size < PRELOAD_BATCH_SEGMENTS) {
@@ -4462,7 +4480,19 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
             }
             if (chapterAllDone) {
-                // 本章真的全备完（游标已扫到章末且逐段确认已备）⇒ 写进度进下一章
+                // ===== 11-30 15:0x（复核揪出）：判完再对一次账，双保险 =====
+                // 上面对账用的是「缓存/记账/在飞」的即时状态；这里再跑一次 reconcile：
+                // 若 [进度前沿, 游标) 之间竟还有未备且不在飞的段（例如某笔失败的收口
+                // 没走到 reconcile），它会被补进待补集合 ⇒ 本分支就不能宣告完成，
+                // 让下一轮走「先补待补」路径把它补上，避免永久空洞。
+                reconcilePreloadPending(idx, preloaded, pendingSet)
+                if (pendingSet.isNotEmpty()) {
+                    AppLog.putDebug(
+                        "跨章预加载诊断: 第${idx + 1}章对账发现待补 ${pendingSet.size} 段，暂不宣告完成"
+                    )
+                    return false
+                }
+                // 本章真的全备完（游标已扫到章末、逐段确认已备、且无在飞、无待补）⇒ 写进度进下一章
                 preloadChapterProgress[idx] = total
                 preloadDesyncRounds.remove(idx)
                 continue
