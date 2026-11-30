@@ -434,6 +434,26 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private const val PRELOAD_INTERRUPT_BACKOFF_MAX_MS = 3_000L
 
         /**
+         * ===== 11-30 23:2x（21:34 场实锤：同一段「让路」空转 18 轮、19 次完整合成）=====
+         *
+         * 现场：21:40:58–21:41:36 内层 `preloadOneSegment` 连续 18 次返回 false（让路），
+         * 而让路分支原先是 `preloadInterruptCount.remove(..)` —— **既不计数也不退避**，
+         * 于是每轮（约 2s）立刻重提同一段，UTTS 每轮都真跑一遍完整合成
+         * （同段同音色 19 条 `start request`，单轮 30s 超时），并刷出 273 条
+         * 「等待在飞段」空转。白白烧掉 3 路车道近 45 秒，还让该段播放被排在队尾。
+         *
+         * 处置：**不改变「让路不是失败」的语义**（绝不进 preloadSegmentFailCount、
+         * 绝不跳过该段），只加「同一段连续让路」的退避：
+         *   第 1 次照旧立刻重试（保留原有快速补位能力）；
+         *   第 2 次起 `基数 × 次数`，封顶 [PRELOAD_YIELD_BACKOFF_MAX_MS]。
+         * 与其他计数一样，在该段最终备上时清零（见成功分支）。
+         */
+        private const val PRELOAD_YIELD_BACKOFF_BASE_MS = 400L
+
+        /** 让路退避封顶（毫秒）——上限比打断更低：让路说明上游忙，等太久等于放弃补位 */
+        private const val PRELOAD_YIELD_BACKOFF_MAX_MS = 2_000L
+
+        /**
          * 11-18：预热让路判据——播放请求提交后超过这么久还没收尾，就判定上游慢/卡，
          * 本轮预热链直接放弃，不再逐段各干等 15 秒。
          *
@@ -505,7 +525,21 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * 情况，又短到备货几乎无感——而 `awaitFirstPlaybackWindow` 一旦检测到
          * 播放笔已提交就**立即返回**，不硬等满窗口。
          */
-        private const val PRELOAD_FIRST_WINDOW_MS = 600L
+        // ===== 11-30 23:4x（21:34 场实锤：起步 34.3s）=====
+        //
+        // 现场时间线：21:34:48.305 点击朗读 → 21:34:49.121 窗口「期间无播放提交」判结束
+        // → 21:34:51.99/53.38/54.52 **三批预热各 3 路同时起跑**、占满合成器；
+        // 而首段真正 `TTS提交引擎 index=0` 是 **21:34:52.940**——比窗口结束晚 3.8s。
+        // 首段于是排在 9 段预热后面，21:35:22.654 才出声（首声 34.3s）。
+        //
+        // 根因不是「等得不够」，是**判据看错了对象**：窗口只等「有没有播放提交」，
+        // 但冷启动时首段要先过规则/引擎重建，提交天然要几秒；窗口一关就没人拦预热了。
+        // 现在窗口改为「等到首段真的开始出声（或播放已提交）为止」，上限放宽到 3s：
+        //   · 首段一出声 / 一提交 ⇒ 立刻退出等待，备货照常（不影响稳态）；
+        //   · 3s 还没来 ⇒ 也照样放行（绝不把备货卡死）。
+        // 代价：打开书时备货最多晚 3s 起跑；备货领先播放十几段，章内尺度可忽略，
+        // 换来的是首段不再和 9 段预热抢引擎。
+        private const val PRELOAD_FIRST_WINDOW_MS = 3_000L
         /**
          * 11-28（用户实报「第16章朗读感觉花了一分钟，明明都缓存好了」）：
          * **临门让路**观察窗——预加载真正提交进 UTTS 合成队列之前的最后一次确认。
@@ -1129,6 +1163,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     @Volatile private var playbackSubmitAt = 0L
     @Volatile private var playbackSettledAt = 0L
 
+    /**
+     * ===== 11-30 23:4x：真正「开始出声」的累计次数（预热笔不计）=====
+     *
+     * 与 [playbackSubmitAt]（提交时刻）区分：冷启动时提交要等规则/引擎重建好几秒，
+     * 而首段优先窗口原先只认提交 ⇒ 窗口早早关闭、9 段预热抢满引擎、首段排在后面
+     * （21:34 场首声 34.3s，其中首段合成 29.7s）。
+     *
+     * 用**累计计数**而不是「第一次的时刻」：换书/重开朗读时要能重新判定，
+     * 时刻戳在第二次会话里恒不大于基线，判据会失效。计数递增则每次都成立。
+     */
+    @Volatile private var playbackStartCount = 0L
+
     // ====== 字幕同步 ======
     private var subtitleSyncJob: Job? = null
     /** 音效规则计算任务。与字幕同步循环解耦，避免长段落计算阻塞字幕显示 */
@@ -1291,6 +1337,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             LogUtils.d(TAG, "onStart synthesis utteranceId:$s")
             // 11-16：首回调看门狗用（见 startedCallbacks 注释）
             s?.let { startedCallbacks.add(it) }
+            // 11-30 23:4x：累计「真的开始出声」的次数（预热笔 PRELOAD_* 不算）。
+            // 首段优先窗口用它做早退信号——听得到声音就该立刻放备货。
+            if (!(s ?: "").startsWith("PRELOAD_") && !s.isNullOrEmpty()) {
+                playbackStartCount++
+            }
         }
 
         override fun onDone(s: String?) {
@@ -4106,23 +4157,32 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 把起跑机会让给播放笔：
      *   · 播放笔一旦提交，playbackSubmitAt 被置位 ⇒ 本轮让路判据立刻生效，正常让路；
      *   · 若这段时间里没有播放（比如预热是章末触发的、播放正在跑），
-     *     就按原逻辑继续——只是晚 600ms 开工，备货总量不变。
+     *     就按原逻辑继续——只是晚一点开工，备货总量不变。
      * 只作用于**首次**（每个 preloadJob 生命周期一次），后续轮次照旧不等待，
-     * 否则每次让路后再跑都要多等 600ms，反而拖慢整体备货。
+     * 否则每次让路后再跑都要多等一个窗口，反而拖慢整体备货。
      *
-     * 代价：起播瞬间的备货晚 600ms 起跑。备货本来就领先播放十几段，
-     * 600ms 在整章尺度上可忽略；换来的是**首段早 3 秒出声**——用户直接感知的收益。
+     * 代价：起播瞬间的备货晚 [PRELOAD_FIRST_WINDOW_MS] 起跑。备货本来就领先播放十几段，
+     * 窗口在整章尺度上可忽略；换来的是**首段不再和整批预热抢引擎**——用户直接感知的收益。
+     * ⚠️ v1.7 早期此值为 600ms，实测太短（首段提交比窗口结束晚 3.8s），
+     * 11-30 23:4x 改为 3000ms 并新增「首段已出声」早退信号。
      */
     private suspend fun awaitFirstPlaybackWindow() {
         // 记住进入窗口前的提交时刻：只有**窗口期间新提交的**才算「播放来了」，
         // 否则上一次播放留下的旧值（playbackSubmitAt>0）会让窗口一进来就误判退出，
         // 等于没等——那正是要修的竞态本身。
         val baselineSubmitAt = playbackSubmitAt
+        val baselineStartCount = playbackStartCount
         val deadline = SystemClock.elapsedRealtime() + PRELOAD_FIRST_WINDOW_MS
         // 逐 50ms 探一次：一旦播放笔提交就立刻退出等待，不必死等满窗口。
+        // 11-30 23:4x：再补一条**更早的真信号**——首段已经出声。
+        // 只要听到声音，预热就该立刻开跑（那才是稳态该有的分工）。
         while (SystemClock.elapsedRealtime() < deadline) {
             if (playbackSubmitAt > baselineSubmitAt) {
                 AppLog.putDebug("跨章预加载诊断: 首段优先窗口——播放已提交，让路")
+                return
+            }
+            if (playbackStartCount > baselineStartCount) {
+                AppLog.putDebug("跨章预加载诊断: 首段优先窗口——首段已出声，开始备货")
                 return
             }
             delay(50L)
@@ -4309,7 +4369,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             preloadSegmentFailCount.keys.filter { k -> k.startsWith("$it|") }.forEach { k ->
                 preloadSegmentFailCount.remove(k)
             }
-            preloadInterruptCount.keys.filter { k -> k.startsWith("$it|") }.forEach { k ->
+            preloadInterruptCount.keys.filter { k -> k.startsWith("$it|") || k.startsWith("yield|$it|") }.forEach { k ->
                 preloadInterruptCount.remove(k)
             }
         }
@@ -4881,6 +4941,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 重算（见本分支末 recomputePreloadProgress）。
                     preloadSegmentFailCount.remove("$idx|$from")
                     preloadInterruptCount.remove("$idx|$from")
+                    preloadInterruptCount.remove("yield|$idx|$from")   // 11-30：让路退避计数同处清零
                     // ===== 11-28 复核补修：空壳计数必须在这里清零 =====
                     //
                     // 语义是「**连续**空壳多少次」，不是「累计空壳多少次」。
@@ -4993,10 +5054,25 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         if (cur > from) preloadChapterProgress[idx] = from
                     }
                     preloadInterruptCount.remove("$idx|$from")
-                    AppLog.putDebug(
-                        "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 让路（合成器忙），" +
-                            "不计失败、下轮重试"
-                    )
+                    // 11-30 23:2x：连续让路要退避（现场同一段空转 18 轮、19 次完整合成）。
+                    // 让路本身仍**不计失败、不跳过**，只是别每 2 秒去撞一次忙着的合成器。
+                    val yieldKey = "$idx|$from"
+                    val yields = (preloadInterruptCount["yield|$yieldKey"] ?: 0) + 1
+                    preloadInterruptCount["yield|$yieldKey"] = yields
+                    if (yields >= 2) {
+                        val backoff = (PRELOAD_YIELD_BACKOFF_BASE_MS * yields)
+                            .coerceAtMost(PRELOAD_YIELD_BACKOFF_MAX_MS)
+                        preloadChapterRetryAt[idx] = SystemClock.elapsedRealtime() + backoff
+                        AppLog.putDebug(
+                            "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 让路（合成器忙）" +
+                                "第 $yields 次，退避 ${backoff}ms、不计失败"
+                        )
+                    } else {
+                        AppLog.putDebug(
+                            "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 让路（合成器忙），" +
+                                "不计失败、下轮重试"
+                        )
+                    }
                 }
                 // ===== 11-28：空壳故障，独立通道（不碰真失败的 3 次上限）=====
                 //
