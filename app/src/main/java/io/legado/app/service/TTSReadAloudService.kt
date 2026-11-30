@@ -4039,8 +4039,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     /**
      * 11-30（任务1）：某章「播放位置下限」。只对**正在朗读的那一章**生效——
      * 播放位置之前的段不会再被听到，不必（也不该）备货；其余章下限为 0。
-     * 与旧 `currentChapterFloor`（offset==0 && nowSpeakHere）同口径，抽出来是为了让
-     * [isPreloadSegDone]/[recomputePreloadProgress]/[reconcilePreloadPending] 也能用它。
+     *
+     * ⚠️ 11-30 15:2x 复核订正：**与轮函数里的 `currentChapterFloor` 不是严格同口径**，
+     * 两者在**切章窗口**会短暂不一致：
+     *   · 本函数判 `idx == ReadBook.durChapterIndex && nowSpeakChapterIndex == idx`（当前播放章）；
+     *   · 轮函数判 `offset == 0 && nowSpeakChapterIndex == idx`（当前扫描到的章）。
+     * 切章那一瞬 `durChapterIndex` 已变、而轮次还在扫旧 `currentIdx` ⇒ 两者给出的 floor 不同，
+     * 后果是 reconcile 可能把「播放位置之前」的段短暂捡进待补集合；窗口过后
+     * [isPreloadSegDone] 的 floor 生效，下一轮自动清掉，**自愈、无害**。
+     * 这里写明差异而不是假装一致——统一成一个判据要动播放侧状态，风险大于收益。
+     * 抽成函数是为了让 [isPreloadSegDone]/[recomputePreloadProgress]/[reconcilePreloadPending] 共用。
      */
     private fun preloadFloorFor(idx: Int): Int =
         if (idx == ReadBook.durChapterIndex && nowSpeakChapterIndex == idx) {
@@ -4485,6 +4493,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 若 [进度前沿, 游标) 之间竟还有未备且不在飞的段（例如某笔失败的收口
                 // 没走到 reconcile），它会被补进待补集合 ⇒ 本分支就不能宣告完成，
                 // 让下一轮走「先补待补」路径把它补上，避免永久空洞。
+                //
+                // ⚠️ 15:2x 复核提示：本段在**锁外**跑，与另一路「锁内 `pendingSet.isEmpty()`」
+                // 有极窄竞窗（另一路刚领块、尚未记账时这里可能读到空待补）。后果无害：
+                // 最坏是本章晚一轮才宣告完成，下轮 reconcile 必然补上。**刻意不挪进锁内**——
+                // reconcile 要扫段并 stat 缓存文件，放进锁内会把毫秒级临界区拉长成
+                // 几十毫秒，3 路排队领块的成本远大于这点竞窗。
                 reconcilePreloadPending(idx, preloaded, pendingSet)
                 if (pendingSet.isNotEmpty()) {
                     AppLog.putDebug(
