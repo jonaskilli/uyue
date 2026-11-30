@@ -1841,7 +1841,10 @@ class CharacterManagerDialog : DialogFragment() {
                     displayName += "👑"
                 }
                 // usageCount==50 时名字加【】（与JS保持一致）
-                if (usageCount == 50) {
+                // 11-30 用户令：群众/网友族按名字已锁死性别年龄（规则 v1.7.71 分类锁死），
+                // 「手动锁定」这个标记对它们没有信息量，不再画方括号；普通卡照旧。
+                val isCrowdOrNetizen = name.startsWith("群众") || name.startsWith("网友")
+                if (usageCount == 50 && !isCrowdOrNetizen) {
                     displayName = "【$displayName】"
                 }
                 tvName.text = displayName

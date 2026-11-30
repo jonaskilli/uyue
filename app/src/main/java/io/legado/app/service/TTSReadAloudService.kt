@@ -123,6 +123,43 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
         /**
+         * ===== 11-30（任务1，游标 + 缺口簿）：章索引 → **领取游标**（下一个可领段号）=====
+         *
+         * 语义：`[0, cursor)` 的段都已被「发出去」过——要么已备、要么在飞、要么在待补集合里；
+         * cursor 之后才是尚未有人领过的段。三路各自在锁内 CAS 取 `[cursor, cursor+BATCH)`
+         * 连续块、领成功才推 cursor，从而拿到互不重叠的**连续块**（[103-107][108-112]…），
+         * 用户在意的「103 请求中而 104/105 已成功」不可能再出现（103/104/105 必同块）。
+         *
+         * 与 [preloadProgressStore] 的区别：progress 报「最小连续已备段号」（用于缓冲数/单调闸），
+         * cursor 是「已发出去的边界」（可能领先真实已备，因为块还在合成/失败在待补）。
+         * 两者**不能混用**，混用会让缓冲数虚高（这正是 lead 强调的坑）。
+         *
+         * 挂伴生对象：跨服务重建保留（切章/重定位后不重头领）。
+         */
+        private val preloadCursorStore =
+            java.util.concurrent.ConcurrentHashMap<Int, Int>()
+
+        /**
+         * ===== 11-30（任务1）：章索引 → **待补集合**（领过但没备上的段号）=====
+         *
+         * 缺口簿：游标推进过、但该段最终没落盘（打断/让路/超时/失败/服务停止），就记到这里。
+         * 下一轮**先按段号从小到大补待补**，补完才推游标 —— 保证「游标过了、段永远补不上」
+         * 的空洞不会出现。每章一个并发集合。
+         */
+        private val preloadPendingStore =
+            java.util.concurrent.ConcurrentHashMap<Int, MutableSet<Int>>()
+
+        /**
+         * ===== 11-30（任务1）：章索引 → **放弃集合**（连续失败到上限、判定合不出而跳过的段）=====
+         *
+         * 与待补集合相反：这些段**不再重试**，但在「最小连续已备段号」的重算里要当作
+         * 「已处理」跳过，否则进度会永远卡在它身上（导致整章判不完、单调闸挡死后续章）。
+         * 播放到它时仍会现场合成（不影响连听），只是不再进后台备货循环。
+         */
+        private val preloadAbandonedStore =
+            java.util.concurrent.ConcurrentHashMap<Int, MutableSet<Int>>()
+
+        /**
          * 「该章哪些段**确实落进了正式缓存**」——11-23 新增。
          *
          * 为什么需要这本账：跨章缓冲计数一直是「按当前设置重算缓存文件名再 stat」，
@@ -521,6 +558,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * 但 11-29 把批量通道恢复后「每批几段」重新变成有意义的数，
          * 这里就按原版的建议值写回 5，不自己另拍一个数。
          *
+         * ⚠️ 下面「5 / 批内并行 2」等描述是 11-30 之前的历史口径，现已改为 3（见下方 11-30 段），
+         *   保留原文只为交代沿革，**不要照它写新代码**。
+         *
          * ⚠️ 5 本身**不是**原版的生产上限，只是默认值：原版由用户 0~15 自己调。
          * 现在没有旋钮，等于把「建议 5」固化。若真机上发现跳段损失偏大
          *（取消粒度＝整批，见 11-15 结论），要做的不是改这个常量，
@@ -537,8 +577,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * 代价是「跳段时作废的量更多」——这正是原版留给用户自己调的原因。
          *
          * 设为 1 即退回「一次一段」的单段老路（回归基线，行为与改动前逐字一致）。
+         *
+         * ===== 11-30（任务3）：5 → **3**，与 UTTS 批内并发 3 对齐 =====
+         *
+         * ## 算式（为什么 3 而不是 5）
+         * 一次批量请求**只有一个回包**，整批共用同一个等待上限 [BATCH_PRELOAD_MAX_WAIT_MS]
+         * （=120s），超时一到**整批作废**（5 段里只要没全跑完，已跑完的也跟着陪葬）。
+         * 批内实际耗时 ≈ `ceil(段数 / 批内并发) × 单段超时`：
+         *   · 5 段、批内并发 3 ⇒ ceil(5/3)=2 轮 ⇒ 最坏 ≈ 2×120s = **240s > 120s 上限**
+         *     ⇒ 整批必超时、全军覆没（正是 11-30 00:5x 那批「整批陪葬」的来源）；
+         *   · 3 段、批内并发 3 ⇒ ceil(3/3)=1 轮 ⇒ 最坏 ≈ 1×单段超时 = **≈120s**，
+         *     正好落在批等待上限内，口径统一、不再有成批陪葬。
+         * 故 3 = 「批大小 = 批内并发」时整批最坏 = 单段超时×1，是与超时线自洽的最大批。
+         *
+         * ## 历史（原 5 的依据，保留备查，勿删）
          */
-        private const val PRELOAD_BATCH_SEGMENTS = 5
+        private const val PRELOAD_BATCH_SEGMENTS = 3
         /**
          * 11-17：慢重试总预算——「永不跳句」模式下给失败段原地重来的总时长。
          *
@@ -912,6 +966,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     /** 章索引 → 正文未就绪时的下次重试时刻（毫秒），避免每轮重复解析/刷日志 */
     private val preloadChapterRetryAt get() = Companion.preloadRetryStore
+
+    /** 11-30（任务1）：章索引 → 领取游标（下一个可领段号，见 [Companion.preloadCursorStore]） */
+    private val preloadClaimCursor get() = Companion.preloadCursorStore
+
+    /**
+     * 11-30（任务1）：领取临界区的锁。只在「选块 + 原子占位 + 推游标」这一步持有，
+     * 锁内不做合成、不读音频内容（只 exists/metadata 判定），毫秒级；3 路只是排队
+     * 领块、领完各合成各的，**并发度仍是 3、不退化成 1**。
+     */
+    private val preloadClaimLock = Any()
 
     /**
      * 11-20：单段失败计数（key = "章索引|段号"）。
@@ -1362,6 +1426,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // ## 修法：删掉提前 return，本章已读完时让本章循环自然空转（start..lastIndex
             // 为空区间，Kotlin 不迭代），n 保持 0，后续『跨章累加』照常执行
             // —— 这才是章末应有的读数（缓冲全在后续章里）。
+            // ⚠️⚠️ 11-30 提示：以下「11-22 遇空洞继续扫」口径**已被推翻**，
+            //    现行「连续口径」见下方 `var localN = 0` 之前的 11-30 注释；本节仅留作历史。
             // ===== 11-22 13:0x（用户实报「缓冲范围不对，基本没显示过」+ 截图「6/105 缓冲 0 段」）=====
             //
             // ## 现场
@@ -1415,91 +1481,106 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 整章全 miss —— 真机 22:51 第23章卡片已备到 37 段，本章却报 1，就是这一路。
             // 记账按「章内段号」存，与 contentList 下标同口径（段表末尾占位段是空串，
             // 与播放侧 speakTotalSegs 的减一规则一致，正文段下标不受影响）。
+            // ===== 11-30（任务4）：缓冲段数**重新定稿为「连续口径」** =====
+            //
+            // ## 用户最新定义（原话）
+            // 缓冲段数 = 「从**当前段之后**、**连续不断档**能连听多少段」（跨章接着数），
+            // **不是**「已备总数含空洞」。举例：
+            //   例1 正在第1章 1/15，已备到本章 2..15 + 第2章 1..3 ⇒ 14 + 3 = 17；
+            //   例2 正在第1章 1/15，只备到本章 5/15 ⇒ 2..5 连续 4 段 = **4**。
+            //
+            // ## 这**推翻**了 11-22 的「遇空洞继续扫」计数口径（历史见上方旧注释，勿删）
+            // 11-22 当时因为备货断续、连续口径恒 0，才改成「遇到已备就 +1、遇到空洞继续扫，
+            // 把后面已备的也算进来」。但那让「本章有空洞、后面章已备」时数字虚高，
+            // 与「还能连着听多少」的字面含义不符。11-30 用户重新定稿回**连续口径**：
+            //   · 从 fromSeg+1 起逐段判定，**遇到第一个未备段立即停止**（不再往后数）；
+            //   · 本章数到章末都不断档，才继续下一章、从第 0 段起接着连续数；
+            //   · 下一章一旦遇断档立即停（不再往更后面章累计）；
+            //   · 总数 = 连续段数，天然 ≤ 章节剩余段数。
+            // ⚠️ **空洞导致数字骤降属预期行为**，不要为它再加任何补偿逻辑。
+            // ⚠️ 纯符号段 / 空段（isBlank 或 matches(notReadAloudRegex)）**不算缺口**：
+            //    播放侧本来就不念它们，跳过、继续往后数（用户 11-30 补充）。
+            // ⚠️ 跳段后从**新的当前段+1** 重新起算（start=fromSeg+1 天然满足）：
+            //    跳段前那些没备的段与新起点无关，不该因此把数字停住或归零。
+            // ⚠️ 判据必须是「记账 ∪ 文件」的**并集**（同章同段号）：记账不含音色，
+            //    兜底发音人/换声只改文件名不改记账 ⇒ 单看文件会在兜底/换声时误判缺口。
             val chapterIdxForCount =
                 if (contentListChapterIndex >= 0) contentListChapterIndex
                 else ReadBook.durChapterIndex
             val recordedLocal = Companion.preloadPreparedStore[chapterIdxForCount]
+            // 某段算不算「已备」：空段/纯符号直接跳过（既不断档也不计数，返回 null）；
+            // true=已备（记账 ∪ 文件，按段号并集）；false=未备（断档）。
+            fun segDoneOrSkip(raw: String, i: Int, title: String, recorded: MutableSet<Int>?): Boolean? {
+                if (raw.isBlank()) return null
+                if (raw.matches(AppPattern.notReadAloudRegex)) return null
+                if (recorded?.contains(i) == true) return true
+                val f = runCatching { getCacheFileForText(raw, i, title) }.getOrNull() ?: return false
+                return f.exists() && f.length() > 0
+            }
             var localN = 0
             var localFileN = 0
+            var localGap = false
+            // 断档段号（0-based → 日志里 +1 显示）：用**真实下标**记，
+            // 不能用 start+localN 推——中间跳过空段/纯符号段时，localN 与下标不等，
+            // 推出来的段号会偏小（排查时会对着日志找错段）。
+            var localGapIdx = -1
             for (i in start..contentList.lastIndex) {
-                if (recordedLocal?.contains(i) == true) {
-                    localN++
-                    continue
-                }
-                val raw = runCatching { getRawText(i) }.getOrNull() ?: continue
-                if (raw.isBlank()) continue
-                val f = runCatching {
-                    getCacheFileForText(raw, i, chapterTitle)
-                }.getOrNull() ?: continue
-                if (f.exists() && f.length() > 0) {
-                    localN++
-                    localFileN++
-                }
+                val raw = runCatching { getRawText(i) }.getOrNull()
+                if (raw == null) { localGap = true; localGapIdx = i; break }
+                val done = segDoneOrSkip(raw, i, chapterTitle, recordedLocal)
+                if (done == null) continue              // 空段/纯符号：跳过，不算断档
+                if (!done) { localGap = true; localGapIdx = i; break }   // 第一个未备 ⇒ 立即停
+                localN++
+                if (recordedLocal?.contains(i) != true) localFileN++
             }
-            // ===== 跨章累加：本章之后，一直到「已备到的最远章」 =====
-            // 只统计**已建过段表**的章（见上，不新建）；遇到第一个没建表的章就停——
-            // 预加载是「近到远」顺序备的，后面章没建表说明还没轮到它，
-            // 继续往后扫不会数到任何已备段，纯浪费 stat。
-            //
-            // ⚠️ 11-22 21:4x：把原来的 `break` 改成「记下中断原因再跳出」，方便诊断
-            // 分清「这段扫了但 0 段」和「根本没扫」（表不在 / 章号对不上）。
+            // 本章就断档了 ⇒ 不再往下一章累计（连续口径的硬约束）
             var crossN = 0
             var crossDetail = ""
-            var crossStop = "未进入"
-            runCatching {
+            var crossStop = if (localGap) "本章第${localGapIdx + 1}段断档" else "未进入"
+            if (!localGap) runCatching {
                 val book = ReadBook.book
-                val curIdx = ReadBook.durChapterIndex
+                // 11-30：跨章章号统一用**本章段表章号**（chapterIdxForCount），
+                // 不再用 ReadBook.durChapterIndex——切章窗口两者可能不等，混用会数错。
+                val curIdx = chapterIdxForCount
                 val limit = AppConfig.audioPreDownloadNum.coerceAtLeast(0)
-                if (book == null) {
-                    crossStop = "book=null"
-                    return@runCatching
-                }
-                if (limit <= 0) {
-                    crossStop = "limit<=0"
-                    return@runCatching
-                }
+                if (book == null) { crossStop = "book=null"; return@runCatching }
+                if (limit <= 0) { crossStop = "limit<=0"; return@runCatching }
                 for (offset in 1..limit) {
                     val idx = curIdx + offset
                     val pre = preloadChapterCache[idx]
-                    if (pre == null) {          // 没建表 ⇒ 还没备到
+                    if (pre == null) {          // 没建表 ⇒ 还没备到，必为断档
                         crossStop = "第${idx + 1}章无段表"
                         return@runCatching
                     }
                     val segs = pre.segments
-                    if (segs.isEmpty()) {
-                        crossStop = "第${idx + 1}章段表为空"
+                    if (segs.isEmpty()) {       // 空段表 ⇒ 视作立即断档（连续口径下自然停）
+                        crossStop = "第${idx + 1}章段表为空(断档)"
                         return@runCatching
                     }
-                    // ===== 11-23 23:5x：跨章也改成「记账 ∪ 文件」按段号去重 =====
-                    // 原来直接 maxOf(文件数, 记账数)——两者都只覆盖一部分时（记账只记本轮
-                    // 备过的、文件只命中名字对得上的）取大会低估。按段号求并集才是
-                    // 「这一章能直接播多少段」的真值。
                     val recordedSet = Companion.preloadPreparedStore[idx]
-                    val hitSegs = HashSet<Int>(recordedSet?.size ?: 16)
-                    recordedSet?.let { hitSegs.addAll(it) }
+                    var chapterConsecutive = 0
                     var fileHit = 0
+                    var gapHere = false
+                    var gapIdx = -1
                     for (si in segs.indices) {
                         val raw = segs[si]
-                        if (raw.isBlank()) continue
-                        val f = runCatching {
-                            getCacheFileForText(raw, si, pre.title)
-                        }.getOrNull() ?: continue
-                        if (f.exists() && f.length() > 0) {
-                            fileHit++
-                            hitSegs.add(si)
-                        }
+                        val done = segDoneOrSkip(raw, si, pre.title, recordedSet)
+                        if (done == null) continue              // 空段/纯符号：跳过，不算断档
+                        if (!done) { gapHere = true; gapIdx = si; break }    // 第一个未备 ⇒ 停
+                        chapterConsecutive++
+                        if (recordedSet?.contains(si) != true) fileHit++
                     }
-                    val hit = hitSegs.size
-                    crossN += hit
+                    crossN += chapterConsecutive
                     crossDetail += (if (crossDetail.isEmpty()) "" else ", ") +
-                        "第${idx + 1}章=$hit(文件$fileHit/记录${recordedSet?.size ?: 0})"
-                    // 整章 0 段已备 ⇒ 备货前沿还没进这一章，再往后也不会有，停。
-                    if (hit == 0) {
-                        crossStop = "第${idx + 1}章整章 0 段"
+                        "第${idx + 1}章=$chapterConsecutive(文件$fileHit/记录${recordedSet?.size ?: 0})"
+                    if (gapHere) {
+                        // 下一章一旦遇缺口立即停（不再往更后面章累计）
+                        crossStop = "第${idx + 1}章第${gapIdx + 1}段断档"
                         return@runCatching
                     }
+                    // 本章整章连续无断档 ⇒ 继续下一章，从第 0 段接着数
                 }
-                crossStop = "扫完 $limit 章"
+                crossStop = "扫完 $limit 章（全程无断档）"
             }
             val totalN = localN + crossN
             // 一行把「本章/跨章/合计 + 章号 + 已建表章 + 中断原因」打全：
@@ -1614,6 +1695,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 cacheFile.delete()
             } else {
                 return cacheFile
+            }
+        }
+        // ===== 11-30（任务2）：当前音色未命中 → 查「旧音色缓存」的**去重登记** =====
+        //
+        // 注意这里的 `inFlightSyntheses` 只登记「播放→播放」与「播放→预热」两个方向，
+        // 真正的跨音色复用决策在下面 [findCacheForAnyVoice]（§任务2）。
+        // 本块保持原语义（等另一笔在飞播放笔的成品），故只在 !preloadOnly 时生效。
+        if (!preloadOnly && !AppConfig.gengxinRealtimeUpdate) {
+            findCacheForAnyVoice(rawText, index, chapterTitle)?.let { oldFile ->
+                return oldFile
             }
         }
         val cacheKey = cacheFile.absolutePath
@@ -2826,15 +2917,28 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     getSpeakFileAsMd5(fileName)
                 } else {
                     val cachedFile = getCacheFileForText(rawText, i, chapterTitle)
-                    val cacheHit = cachedFile.exists() &&
+                    val currentVoiceHit = cachedFile.exists() &&
                         cachedFile.length() > 0 && isValidAudioFile(cachedFile)
-                    if (cacheHit) {
+                    // ===== 11-30（任务2）：换旁白音色后 → 回退旧音色缓存 =====
+                    // 当前音色未命中且「实时更新音频」关闭时，找同章同段号、任意音色的
+                    // 已备音频直接播（用户口径「换了旁白依然要播完旧缓存」）。
+                    // 成本：只在此分支（miss + 开关关）按引擎音色表逐个点查文件名，
+                    // 不做目录全盘扫描；命中一个即止（见 findCacheForAnyVoice）。
+                    val oldVoiceHit = if (!currentVoiceHit && !AppConfig.gengxinRealtimeUpdate) {
+                        findCacheForAnyVoice(rawText, i, chapterTitle)
+                    } else null
+                    if (currentVoiceHit || oldVoiceHit != null) {
                         // 11-18 全量核对实锤：命中行不带段号，导致「段序缺号」无法对冲——
                         // 29 章有 47/53~55/70~85/89 等 86 段在日志里既无提交行也无命中行，
                         // 只能靠文件名 hash 反推，等于查不了。补 index 后才能直接对账：
                         // 缺号数 == 命中数即可判定「不是缺失，是秒回」。
-                        AppLog.putDebug("TTS缓存命中: index=$i ${cachedFile.name}")
-                        cachedFile
+                        if (currentVoiceHit) {
+                            AppLog.putDebug("TTS缓存命中: index=$i ${cachedFile.name}")
+                            cachedFile
+                        } else {
+                            AppLog.putDebug("TTS缓存命中(旧音色回退): index=$i ${oldVoiceHit!!.name}")
+                            oldVoiceHit!!
+                        }
                     } else {
                         // ===== 11-15：往后备货前等一次静默期（只等一次）=====
                         // 位置刻意放在「确认未命中缓存」之后——命中的段不花钱，
@@ -3927,6 +4031,95 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     }
 
     /**
+     * 11-30（任务1）：某章「播放位置下限」。只对**正在朗读的那一章**生效——
+     * 播放位置之前的段不会再被听到，不必（也不该）备货；其余章下限为 0。
+     * 与旧 `currentChapterFloor`（offset==0 && nowSpeakHere）同口径，抽出来是为了让
+     * [isPreloadSegDone]/[recomputePreloadProgress]/[reconcilePreloadPending] 也能用它。
+     */
+    private fun preloadFloorFor(idx: Int): Int =
+        if (idx == ReadBook.durChapterIndex && nowSpeakChapterIndex == idx) {
+            nowSpeak.coerceAtLeast(0)
+        } else 0
+
+    /**
+     * 11-30（任务1）：某段是否「已处理」，供游标领取 / 进度重算 / 缺口对账共用。
+     *   · 播放位置之前（s < 下限）⇒ true（不备、视作无需处理）；
+     *   · 空白段 / 纯符号段 ⇒ true（播放侧本就不念，不需要音频）；
+     *   · 在放弃集合里 ⇒ true（判定合不出、跳过，不再重试也不挡进度）；
+     *   · 记账命中 或 缓存文件存在 ⇒ true；
+     *   · 否则 false（真没备）。
+     */
+    private fun isPreloadSegDone(idx: Int, s: Int, pl: PreloadedChapter): Boolean {
+        val raw = pl.segments.getOrNull(s) ?: return true
+        if (s < preloadFloorFor(idx)) return true
+        if (raw.isBlank()) return true
+        if (raw.matches(AppPattern.notReadAloudRegex)) return true
+        if (Companion.preloadAbandonedStore[idx]?.contains(s) == true) return true
+        if (Companion.preloadPreparedStore[idx]?.contains(s) == true) return true
+        val f = runCatching { getCacheFileForText(raw, s, pl.title) }.getOrNull() ?: return false
+        return f.exists() && f.length() > 0
+    }
+
+    /**
+     * 11-30（任务1）：把 preloadChapterProgress 重算成「**最小连续已备段号**」。
+     * 只前进不后退地扫（从当前值/下限起，遇到第一个未备即停），均摊 O(章段数)。
+     * 这正是 lead 要求的「别只报游标」——游标会领先真实已备，用游标报会让缓冲数虚高。
+     */
+    private fun recomputePreloadProgress(idx: Int, pl: PreloadedChapter) {
+        val total = pl.segments.size
+        val floor = preloadFloorFor(idx)
+        var p = (preloadChapterProgress[idx] ?: 0).coerceAtMost(total)
+        if (p < floor) p = floor
+        while (p < total && isPreloadSegDone(idx, p, pl)) p++
+        preloadChapterProgress[idx] = p
+    }
+
+    /**
+     * 11-30（任务1）：**缺口对账**——本轮收口时调用。
+     * 把 `[最小连续已备, 游标)` 里「未备、且不在飞」的段全部并入待补集合，
+     * 已备的清出待补，然后重算进度。这样无论上面走的是成功/打断/让路/空壳/失败哪条
+     * 出口，都不会出现「游标过了、段却没人补」的永久空洞（lead 第 4、6 条）。
+     * 复杂度：只扫「进度前沿 → 游标」这一小段（进度前沿之前的都已备），均摊很小。
+     */
+    private fun reconcilePreloadPending(idx: Int, pl: PreloadedChapter, pending: MutableSet<Int>) {
+        val cursor = preloadClaimCursor[idx] ?: 0
+        val floor = preloadFloorFor(idx)
+        var p0 = (preloadChapterProgress[idx] ?: 0).coerceAtLeast(floor)
+        if (p0 > cursor) {
+            recomputePreloadProgress(idx, pl)
+            return
+        }
+        for (s in p0 until cursor) {
+            if (inFlightPreloadSegs.contains("$idx|$s")) continue   // 别的路正在跑，别动
+            if (isPreloadSegDone(idx, s, pl)) pending.remove(s) else pending.add(s)
+        }
+        recomputePreloadProgress(idx, pl)
+    }
+
+    /** 11-30（任务1）：把整块领取「回收到待补」——早退（无引擎/临门让路/服务停）用。 */
+    private fun releaseClaimedBlockToPending(
+        idx: Int,
+        pl: PreloadedChapter,
+        claimed: List<Int>,
+        pending: MutableSet<Int>,
+    ) {
+        for (ci in claimed) {
+            inFlightPreloadSegs.remove("$idx|$ci")
+            if (!isPreloadSegDone(idx, ci, pl)) pending.add(ci)
+        }
+        recomputePreloadProgress(idx, pl)
+    }
+
+    /** 11-30（任务1）：放弃某段（连续失败到上限）——记入放弃集合、移出待补、重算进度。 */
+    private fun preloadMarkAbandoned(idx: Int, s: Int, pl: PreloadedChapter) {
+        Companion.preloadAbandonedStore
+            .getOrPut(idx) { java.util.concurrent.ConcurrentHashMap.newKeySet() }
+            .add(s)
+        Companion.preloadPendingStore[idx]?.remove(s)
+        recomputePreloadProgress(idx, pl)
+    }
+
+    /**
      * 跑一轮：按「近到远」找第一个还没备完的章，往后备 **1 段**，返回是否做了工作。
      *
      * 为什么每轮只备 1 段：播放请求一来，最多只损失一段的在途时间（让路粒度）；
@@ -3953,6 +4146,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             preloadChapterCache.clear()
             preloadChapterRetryAt.clear()
             Companion.preloadPreparedStore.clear()
+            // 11-30（任务1）：游标 / 待补 / 放弃 三本新账一起清（换书后章号全变，留着必串书）
+            preloadClaimCursor.clear()
+            Companion.preloadPendingStore.clear()
+            Companion.preloadAbandonedStore.clear()
             preloadSegmentFailCount.clear()
             preloadDesyncRounds.clear()
             preloadInterruptCount.clear()
@@ -3995,6 +4192,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             preloadChapterRetryAt.remove(it)
             Companion.preloadPreparedStore.remove(it)
             preloadDesyncRounds.remove(it)
+            // 11-30（任务1）：范围外章的 游标 / 待补 / 放弃 账一起丢，免得留下死数据
+            preloadClaimCursor.remove(it)
+            Companion.preloadPendingStore.remove(it)
+            Companion.preloadAbandonedStore.remove(it)
             // 11-27 顺手修既有笔误：原来 `remove(it)` 传的是**章号**而不是 key `k`，
             // 于是这些失败计数从来没被真正删掉（只会越积越多）。
             preloadSegmentFailCount.keys.filter { k -> k.startsWith("$it|") }.forEach { k ->
@@ -4168,59 +4369,29 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 缓存状态（真机 12:14「进度 81、实际已备 81」看似一致，但 82~98 是
             // 从没进过进度表也没备过的空洞）。逐段探测是唯一能发现空洞的办法，
             // 也是旧注释里「逐段探测缓存兜住」原本就想做、但被 nowSpeak 短路掉的事。
-            var from = preloadChapterProgress[idx] ?: 0
-            // 11-28：记下「本轮是不是从越界归零进来的」——这是**真失配的唯一入口**。
-            // 见下方兜底闸重写说明：正常串行补货的 from 一定 < total，
-            // 只有「账本推到章末、可探测又找不到文件」才会走到归零这一支。
-            val fromWasReset = from >= total
-            if (from >= total) from = 0   // 进度表越界（旧值遗留）：从头探测，别放弃整章
-            // ===== 11-22 17:0x（用户实报「从章节中间开始朗读，却先缓存这章的标题」）=====
+            // ===== 11-30（任务1）：领批不跳段 —— **游标 + 缺口簿** 领取方案 =====
             //
-            // ## 现场（真机 15:43~16:04 四章实锤，只看 TTS 日志即可复现）
-            //   第4章 入公门      首笔预加载=第1段「第4章 入公门」，播放起点=57/71
-            //   第8章 东珠        首笔预加载=第1段「第8章 东珠」，   播放起点=63/92
-            //   第261章 离开曼德拉  首笔预加载=第1段「第261章 离开曼德拉」，播放起点=13/133
-            //   0077 前两个男主    首笔预加载=第1段「0077…」，      播放起点=15/36
-            // 而从头读的章（第5/6/0079/0080…）播放起点=1，那时先备标题段是对的。
+            // ## 用户现象与硬要求（11-30 10:44–11:16 实报）
+            // 日志出现「第5章第103段 请求中」而「第104/105段 已成功」——因为旧领取在
+            // 探测阶段把「已在飞（inFlightPreloadSegs）」的段**跳过**去领后面的段：
+            // 103 被单独领走、104/105 又被别路领成另一块，后一块先跑完。用户要求
+            // **严格按正文顺序**：不许越过更早的未完成段去领后面的段。
             //
-            // ## 根因：14:2x 修「章末不再加载」时，把「当前章从播放位置起备」一起删了
-            // 旧代码有一段 `if (offset == 0 && from <= playPos) from = playPos + 1`，
-            // 它确实有 bug（跳段后会把没备过的段永久跳过，真机 82~98 段漏备），
-            // 于是整段被换成「从进度表/0 起逐段探测」。修好了漏备，却把
-            // **「标题段及播放位置之前的段永远读不到，不必备」** 这个正确约束丢了：
-            // 你从第57段开读，段1~56 到本章结束都不会被播放，备它们纯属白烧。
-            //
-            // ## 修法：只给「当前章」加下限，不动逐段探测
-            //   · offset == 0（当前章）且已开始播放（nowSpeak>0）⇒ 探测起点钳到 nowSpeak，
-            //     标题段/播放前段不再备；
-            //   · nowSpeak==0（还没播/正从头读）⇒ 仍从 0 起，标题段照旧先备（正常行为）；
-            //   · offset>0（后续章）⇒ 从头备，没有下限。
-            // **不恢复旧的 `from = playPos + 1`**：那会把 from 直接推过空洞（漏备根因）。
-            // 这里只改探测的**起点**，探测本身仍是「跳过已备、停在第一个真没备的段」，
-            // 所以跳段后章末继续加载（B7 已验）不受影响——跳段后 nowSpeak 变大，
-            // 起点也跟着变大，恰恰是想要的行为。
-            //
-            // ===== 11-23 修（用户实报「预加载先备下一章章头、回头又把本章从第1段重备」）=====
-            //
-            // ## 现场（真机 20:47:01 那场，689KB 日志）
-            //   20:47:01.109  第3章读完，自动跳第4章
-            //   20:47:01.221  预加载轮开始，此刻 nowSpeak 仍停在第3章末尾的 **997**
-            //   20:47:01.239  直接开始构建**第5章**段表（第4章被判「已备完」跳过）
-            //   20:47:01.318  下一轮 from=108≥total 命中归零 → 第4章**从第1段重来**
-            //
-            // ## 根因：下限用了不属于本章的 nowSpeak
-            // `nowSpeak` 是单个 Int，切章瞬间还是上一章的值。旧写法无条件拿它当下限：
-            // 上一章比新章**长**（997 > 108）⇒ 起点越界 ⇒ 逐段探测一行都不跑 ⇒
-            // `scan >= total` 成立 ⇒ 判「本章全备完」、把进度写成 total 就去下一章。
-            // 那个「已备完」是纯伪结论。旧章比新章**短**时更阴：floor 落在章中间，
-            // 前面整截永不探测 ⇒ 静默漏备（不报错、日志上表现为"第一段起就没备"）。
-            // 旧注释警告的「跳过已备、停在第一个真没备的段」在这个窗口里根本没机会执行。
-            //
-            // ## 修法：下限先验章号
-            // `nowSpeakChapterIndex`（BaseReadAloudService 新增）记录 nowSpeak 属于哪一章，
-            // 只有它 == 本章时才采用 nowSpeak 当下限；否则下限按 0 起。
-            // 从 0 起不会误判：逐段探测本来就会跳过已备段，代价只是几次 list/stat。
-            // 章号为 -1（服务刚起、还没落过点）时同样按 0 起——宁可多探、不可错判。
+            // ## 方案（lead 11-30 定：游标 + 缺口簿，**不是**「单路串行」）
+            //   · 每章一个**共享原子游标** cursor[idx]：各路领取前在锁内取连续块
+            //     [cursor, cursor+PRELOAD_BATCH_SEGMENTS)，领成功才推进游标。3 路自然
+            //     拿到 [103-107][108-112][113-117]，**同一块的段永远连续** ⇒ 103/104/105
+            //     必同块、不再可能「103请求中而104/105已成功」，且并发仍保持 3 路、不退化。
+            //   · 领取只能从「本章最小未备且未领」的段开始**连续**取；遇到在飞段不再越过它
+            //     （在飞段一定属于某已领块、游标已过它，天然不会重复领、不会制造空洞）。
+            //   · 块里失败的段（打断/让路/超时/取消/异常）放回**待补集合** pending[idx]；
+            //     下一轮先按段号从小到大补 pending，补完才推游标（缺口簿不失联 ⇒ 不会
+            //     「游标过了、段永远补不上」）。
+            //   · 11-28 单调章闸**原样不动**：前一章没备完（含待补）绝不碰后一章。
+            //   · 进度 preloadChapterProgress 只报「**最小连续已备段号**」（不是游标），
+            //     否则缓冲数会虚高（游标领先真实已备）。
+            preloadActiveChapter = idx
+            // 当前章下限（只当前章、且 nowSpeak 确属本章才钳）：标题段/播放前段不必备
             val nowSpeakHere = nowSpeakChapterIndex == idx
             val currentChapterFloor =
                 if (offset == 0 && nowSpeakHere) nowSpeak.coerceAtLeast(0) else 0
@@ -4231,150 +4402,93 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         "当前第${idx + 1}章（段表章=$contentListChapterIndex）"
                 )
             }
-            if (from < currentChapterFloor) from = currentChapterFloor
-            // 逐段推进：跳过已备好的段，停在第一个真没备的段上
-            var scan = from
-            // 11-27：本轮探测命中数（见 PRELOAD_DESYNC_MAX_ROUNDS）
-            var probeHit = 0
-            // ===== 11-29 修：在飞段必须在**探测阶段**就跳过 =====
-            //
-            // 我上一版把「在飞判断」放在探测之后，结果是个死循环：
-            //   路A 领走第 10 段（在飞）→ 路B 探测第 10 段：缓存文件还没落盘
-            //   → 判「这是空洞」→ break 出循环 → 走领取 → add 失败
-            //   → 打「跳过在飞段」→ **return true（有活）**
-            //   → 调度器立刻再来一轮 → 又探测到同一个第 10 段 → 无限循环。
-            // 两路会疯狂空转刷日志，而真正该备的第 11 段永远轮不到。
-            //
-            // 正确做法：探测的判据要从「文件存在」扩成「文件存在 **或** 已被领走」，
-            // 两个条件任一成立都算「这段不需要我备」，继续往后扫下一个。
-            // 这样路B 会自然地越过第 10 段，去领第 11 段——这才是并发的意义。
-            while (scan < total) {
-                val probeRaw = preloaded.segments[scan]
-                if (probeRaw.isBlank()) { scan++; continue }
-                // 已在飞（另一路正在合成）：不是空洞，往后找
-                if (inFlightPreloadSegs.contains("$idx|$scan")) {
-                    scan++
-                    continue
+            val pendingSet = Companion.preloadPendingStore
+                .getOrPut(idx) { java.util.concurrent.ConcurrentHashMap.newKeySet() }
+            val batchClaimedIdx = ArrayList<Int>(PRELOAD_BATCH_SEGMENTS)
+            var blockedByInFlight = false
+            var chapterAllDone = false
+            // 「选块 + 原子占位 + 推游标」全在锁内完成：锁内只做 exists/metadata 级判定，
+            // 不读音频内容、不合成（合成在锁外），临界区是毫秒级；3 路只是排队领块、
+            // 领完各合成各的，并发度仍是 3。
+            synchronized(preloadClaimLock) {
+                // ① 先补待补（段号从小到大；**最小那段仍在飞 ⇒ 本轮等它、不越过去**）
+                if (pendingSet.isNotEmpty()) {
+                    var picked = -1
+                    for (p in pendingSet.toSortedSet()) {
+                        if (p >= total) { pendingSet.remove(p); continue }
+                        if (isPreloadSegDone(idx, p, preloaded)) { pendingSet.remove(p); continue }
+                        if (inFlightPreloadSegs.contains("$idx|$p")) { picked = -2; break }
+                        picked = p; break
+                    }
+                    if (picked >= 0) {
+                        var p = picked
+                        while (p < total && batchClaimedIdx.size < PRELOAD_BATCH_SEGMENTS) {
+                            if (!pendingSet.contains(p)) break          // 连续待补到这里断
+                            if (isPreloadSegDone(idx, p, preloaded)) { pendingSet.remove(p); p++; continue }
+                            if (inFlightPreloadSegs.contains("$idx|$p")) break
+                            if (!inFlightPreloadSegs.add("$idx|$p")) break
+                            batchClaimedIdx.add(p)
+                            pendingSet.remove(p)
+                            p++
+                        }
+                    } else if (picked == -2) {
+                        blockedByInFlight = true
+                    }
                 }
-                val probe = runCatching {
-                    getCacheFileForText(probeRaw, scan, preloaded.title)
-                }.getOrNull()
-                if (probe != null && probe.exists() && probe.length() > 0) {
-                    scan++          // 已备：跳过，继续找下一个空洞
-                    probeHit++
-                    continue
+                // ② 待补清空后，从游标领新块（连续取；遇到在飞/章末即止）
+                if (batchClaimedIdx.isEmpty() && !blockedByInFlight && pendingSet.isEmpty()) {
+                    var s = preloadClaimCursor[idx] ?: currentChapterFloor
+                    if (s < currentChapterFloor) s = currentChapterFloor
+                    // 跳过已备/空白/纯符号（同时推进游标，O(1) 续跑，不重复付）
+                    while (s < total) {
+                        if (inFlightPreloadSegs.contains("$idx|$s")) { blockedByInFlight = true; break }
+                        if (isPreloadSegDone(idx, s, preloaded)) { s++; continue }
+                        break
+                    }
+                    if (s >= total) {
+                        chapterAllDone = true
+                    } else if (!blockedByInFlight) {
+                        var p = s
+                        while (p < total && batchClaimedIdx.size < PRELOAD_BATCH_SEGMENTS) {
+                            if (inFlightPreloadSegs.contains("$idx|$p")) break   // 在飞：不越过
+                            if (isPreloadSegDone(idx, p, preloaded)) { p++; continue }
+                            if (!inFlightPreloadSegs.add("$idx|$p")) break
+                            batchClaimedIdx.add(p)
+                            p++
+                        }
+                        // 游标推进到本块尾之后（**领成功才推**，故不会「游标过了没人补」）
+                        preloadClaimCursor[idx] = p.coerceAtLeast(s)
+                    }
                 }
-                break               // 找到第一个没备的段 = 本轮目标
             }
-            if (scan >= total) {
-                // 本章真的全备完了（逐段探测确认过），才允许进下一章
+            if (chapterAllDone) {
+                // 本章真的全备完（游标已扫到章末且逐段确认已备）⇒ 写进度进下一章
                 preloadChapterProgress[idx] = total
                 preloadDesyncRounds.remove(idx)
                 continue
             }
-            // ===== 11-28：防「无限重扫」兜底闸——**判据已重写** =====
-            //
-            // ## 旧判据为什么必须废掉（真机 11-28 02:37–02:45 实锤）
-            // 旧判据：`probeHit == 0 && from > currentChapterFloor` 计一轮，
-            // 连续 3 轮即「判失配」→ **整章退避 5 分钟**。
-            //
-            // 但**串行补货的正常形态恰恰就是 probeHit == 0**：
-            // 备完第 N 段 ⇒ 进度表写成 N+1 ⇒ 下一轮从 N+1 起探测 ⇒
-            // 第一个就是「还没备」的段 ⇒ 立刻 break ⇒ 本轮命中数必然是 0。
-            // 也就是说这个闸在**一切正常时恒成立**，只要备过 1~2 段，
-            // 之后连续 3 轮必然触发 —— 4 章 4 次触发，命中率 100%。
-            //
-            // 而它想抓的真病例（11-27 那次「记账推到 total ⇒ from 归零 ⇒
-            // 第一段就 miss」）恰恰因为 `from == 0` 不满足 `from > 下限`，
-            // **永远抓不到**。判据写反了，方向是错的。
-            //
-            // ## 后果（用户看到的三个现象是一个根）
-            // 误判失配 ⇒ 整章拉黑 300 秒 ⇒ `for` 循环 continue 到下一章 ⇒
-            // 第18章只备 3 段就跳去 19、20 章 ⇒ 播放永远落在缺口上现场合成。
-            //
-            // ## 新判据：只在「本章判定已备完、却仍有空洞」时才计
-            // 真失配的定义是「账本说整章齐了，可探测还是找不到文件」——
-            // 只有 `from >= total`（进度越界归零）这一种入口能表达它。
-            // 正常串行补货（进度在章中、探测停在第一个空洞）**不计**。
-            //
-            // 另外把「连续 3 轮」的计次口径收紧：只在上述归零入口计数，
-            // 且**任何一次真实备货成功都会清零**（见下方 ok 分支），
-            // 所以不会再把正常补货累积成失配。
-            val isProgressOverflow = fromWasReset
-            if (isProgressOverflow) {
-                val rounds = (preloadDesyncRounds[idx] ?: 0) + 1
-                preloadDesyncRounds[idx] = rounds
-                if (rounds >= PRELOAD_DESYNC_MAX_ROUNDS) {
-                    preloadDesyncRounds[idx] = 0
-                    preloadChapterRetryAt[idx] =
-                        SystemClock.elapsedRealtime() + PRELOAD_DESYNC_RETRY_MS
-                    // 用 put（WARN 级）而不是 putDebug：这是「判据失配」的告警，
-                    // 出问题时用户导出日志就能直接看到，不必先开调试开关。
-                    AppLog.put(
-                        "跨章预加载探测失配：第${idx + 1}章 进度表已到章末($from/$total)" +
-                            "但探测仍无文件，连续 $rounds 轮 —— 已退避 " +
-                            "${PRELOAD_DESYNC_RETRY_MS / 1000} 秒"
+            if (batchClaimedIdx.isEmpty()) {
+                // 没领到活：被在飞段挡住（不许越过）⇒ 本轮到此为止，该路空转等待，
+                // 等它完成后再从它后面开始（下一轮游标/待补都自然从它之后继续）。
+                if (blockedByInFlight) {
+                    AppLog.putDebug(
+                        "跨章预加载等待在飞段: 第${idx + 1}章（严格顺序不越过，本轮空转）"
                     )
-                    return false
                 }
-            } else if (probeHit > 0) {
-                preloadDesyncRounds.remove(idx)
+                return false
             }
-            // ===== 11-29：并发领取（原子占位）=====
-            //
-            // 为什么不改「顺序扫描」本身：正文顺序补货这条语义（用户 11-21 终裁
-            // 「单链线性补货」）是播放不磕绊的根，绝不能为了并发变成乱序抢段。
-            //
-            // 并发在这里的含义是：**同一时刻允许多笔在飞**，而不是「多路乱扫」。
-            // 调度器仍是单协程按顺序找段，找到一段就交给空闲槽位去合成；
-            // 槽位满了就在门口等（等待期不持任何锁）。
-            //
-            // 但一旦允许多笔在飞，就必须防「两笔领到同一段」——扫描用的是
-            // preloadChapterProgress 记账，而它在段**合成完成**后才推进；
-            // 合成要 2~3 秒，这期间下一次扫描会看到同一个空洞 ⇒ 重复提交。
-            // 所以用 inFlightPreloadSegs 做**原子占位**：领走就登记，
-            // 扫描时跳过在飞的段；合成结束无论成败都摘牌（见 finally）。
-            //
-            // 判据用 "章号|段号"：跨章时同一段号可能在不同章重复出现。
-            val claimKey = "$idx|$scan"
-            if (!inFlightPreloadSegs.add(claimKey)) {
-                // ===== 11-29：这里**绝不能 return**，必须继续往后找 =====
-                //
-                // 正常不会走到（探测阶段已跳过在飞段），但探测与领取之间仍有极窄的
-                // 竞态窗口：路B 探测完第 10 段时它还没被领走，等 B 走到这里，
-                // 路A 已经领了。此时若 `return true`，调度器会立即再来一轮、
-                // 又卡在同一段上——就是上面注释里那个空转死循环的另一个入口。
-                //
-                // 改为推进 scan 继续往后找。对本章来说这是正确行为：
-                // 「第 10 段有人在备」不等于「本轮没事可做」，第 11 段还等着。
-                // 用一个局部循环变量承接，避免与探测循环的语义纠缠。
-                AppLog.putDebug(
-                    "跨章预加载跳过在飞段: 第${idx + 1}章第${scan + 1}段（转备下一段）"
-                )
-                // ⚠️ 必须写**进度表**而不是只改局部 `from`：`from` 每轮 for 都从
-                // preloadChapterProgress 重新取（见循环开头），只改局部变量会白改。
-                // 推进到 scan+1 是安全的——它是「扫描起点」不是「已备完成」，
-                // 下一轮从那里继续往后探测，不会漏段（逐段探测本身会跳过已备）。
-                preloadChapterProgress[idx] = scan + 1
-                continue
-            }
-            // 进度表对齐到探测位置：下次从这里继续，O(1) 续跑
-            preloadChapterProgress[idx] = scan
-            from = scan
-            preloadActiveChapter = idx
+            val from = batchClaimedIdx.first()
             val rawText = preloaded.segments[from]
-            if (rawText.isBlank()) {
-                inFlightPreloadSegs.remove(claimKey)
-                preloadChapterProgress[idx] = from + 1
-                return true
-            }
-            // 兜底复查：上面的逐段探测已保证 from 是「第一个没备的段」，
-            // 正常不会命中这里。保留是防御——探测与本行之间若被播放路径
-            // 抢先写好了同一段（并发），这里直接放行、不重复提交。
+            val claimKey = "$idx|$from"
+            // 兜底复查（极窄竞态：领取后、合成前播放把本段写好了）：把本段算完成，
+            // 其余未完成的块段放回待补集合，本轮收口（不制造「游标过了的空洞」）。
             val cacheFile = getCacheFileForText(rawText, from, preloaded.title)
             if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
-                inFlightPreloadSegs.remove(claimKey)
-                preloadChapterProgress[idx] = from + 1
+                for (ci in batchClaimedIdx) {
+                    inFlightPreloadSegs.remove("$idx|$ci")
+                    if (ci != from && !isPreloadSegDone(idx, ci, preloaded)) pendingSet.add(ci)
+                }
+                recomputePreloadProgress(idx, preloaded)
                 return true
             }
             // 11-21 12:1x（用户拍板「逐段卡要改」）：合成动作改走**单段 preload_only**
@@ -4385,7 +4499,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 不被 onStop 掐——暂停/播放都不影响备货。传【原始文本】：UTTS 自己跑
             // 规则，不双跑脚本（bcea7a8 原判）。
             val tts = textToSpeech ?: run {
-                inFlightPreloadSegs.remove(claimKey)   // 11-29 修：早退必须摘牌
+                // 11-29 修：早退必须摘牌；11-30 改为「整块回收到待补 + 重算进度」
+                releaseClaimedBlockToPending(idx, preloaded, batchClaimedIdx, pendingSet)
                 return false
             }
             // 11-21 11:5x（用户报「顶部合成进度不显示下一章」）：跨章备货此前绕开
@@ -4452,7 +4567,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 var playbackCame = (playbackSubmitAt > playbackSettledAt)
                 while (!playbackCame && SystemClock.elapsedRealtime() < guardEnd) {
                     if (!currentCoroutineContext().isActive) {
-                        inFlightPreloadSegs.remove(claimKey)   // 11-29 修：早退必须摘牌（见下）
+                        // 11-29 修：早退必须摘牌；11-30 整块回收到待补
+                        releaseClaimedBlockToPending(idx, preloaded, batchClaimedIdx, pendingSet)
                         return false
                     }
                     delay(PRELOAD_YIELD_POLL_MS)
@@ -4475,7 +4591,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 真机实证（03:45:25 第39章章标题「第39章」）：提交后 122ms 临门让路，
                     // 此后整章 2..38 段全备完、唯独第1段永不出现；03:46:12 播放到该段才现场
                     // 合成（1.0s）。同一窗口 13 次临门让路 ↔ 13 个永久空洞，一一对应。
-                    inFlightPreloadSegs.remove(claimKey)
+                    // 11-30：整块回收到待补集合，下一轮优先补，绝不留下「游标过了没人补」。
+                    releaseClaimedBlockToPending(idx, preloaded, batchClaimedIdx, pendingSet)
                     return false
                 }
             }
@@ -4487,7 +4604,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 永远等不到第二个竞争者 ⇒ 实测产能 = 1/单段耗时，比播放慢 21%。
             //
             // 这里在领到第 1 段之后，顺手把「后面还没备、也不在飞」的连续段一起领走，
-            // 凑成最多 [PRELOAD_BATCH_SEGMENTS] 段一批交上去（默认 5，见常量注释）。
+            // 凑成最多 [PRELOAD_BATCH_SEGMENTS] 段一批交上去（11-30 改 3，见常量注释）。
             //
             // ⚠️ 只领**同一章内**连续的缺口：跨章段的段表/音色归属可能不同，
             // 跨章边界（进度表、章切换）都在外层，这里不碰。
@@ -4496,30 +4613,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             //    ok 分支**逐段**摘牌/记账。11-29 05:5x 第一版只记一个 `secondIdx`，
             //    批大小一旦 >2，多出来的段就永久留在 inFlightPreloadSegs 里
             //    ⇒ 之后每轮探测都判「有人在备」而跳过 ⇒ 永久漏备（正是 04:4x
-            //    修过的那类 bug，改批大小 = 5 会重踩）。
-            val batchEntries = ArrayList<Pair<Int, String>>(PRELOAD_BATCH_SEGMENTS)
-            val batchClaimedIdx = ArrayList<Int>(PRELOAD_BATCH_SEGMENTS)
-            batchEntries.add(from to rawText)
-            batchClaimedIdx.add(from)   // 第 1 段（from）由外层 claimKey 登记，见 finally
-            if (PRELOAD_BATCH_SEGMENTS > 1) {
-                var probe = from + 1
-                while (probe < total && batchEntries.size < PRELOAD_BATCH_SEGMENTS) {
-                    val t = preloaded.segments.getOrNull(probe)
-                    if (t.isNullOrBlank()) { probe++; continue }
-                    // 纯符号段不进批（11-22 的事故：引擎对「......」「——」返回 61B
-                    // 错误体，白烧 2~4 秒 + 两次重试）。单段路径有这道闸，
-                    // 批量路径也必须补——判据用同一个 AppPattern.notReadAloudRegex，
-                    // 保证两条路径对「这段该不该念」的判断永远一致。
-                    if (t.matches(AppPattern.notReadAloudRegex)) { probe++; continue }
-                    if (inFlightPreloadSegs.contains("$idx|$probe")) break
-                    val f = runCatching { getCacheFileForText(t, probe, preloaded.title) }.getOrNull()
-                    if (f != null && f.exists() && f.length() > 0) { probe++; continue }
-                    // 原子领取：抢不到说明另一路刚领走，本批就到这为止
-                    if (!inFlightPreloadSegs.add("$idx|$probe")) break
-                    batchEntries.add(probe to t)
-                    batchClaimedIdx.add(probe)
-                    probe++
-                }
+            //    修过的那类 bug，改批大小会重踩）。
+            //
+            // ===== 11-30（任务1）：批段**已在领取阶段原子占位**（见上「游标 + 缺口簿」）=====
+            // 这里不再「从 from+1 往后现扫现领」——那正是旧 bug 的温床（探测时越过在飞段）。
+            // 现在 batchClaimedIdx 就是锁内一次性领走的连续块，batchEntries 直接由它构造；
+            // 空白/纯符号/已备段在 isPreloadSegDone 里已被跳过，不会进批（
+            // 纯符号送引擎会返 61B 错误体，白烧 2~4 秒 + 两次重试——这道闸仍在）。
+            val batchEntries = ArrayList<Pair<Int, String>>(batchClaimedIdx.size)
+            for (ci in batchClaimedIdx) {
+                preloaded.segments.getOrNull(ci)?.let { batchEntries.add(ci to it) }
             }
 
             try {
@@ -4592,6 +4695,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 空壳标记同理（11-28 新增，与让路同一泄漏风险）。
                 yieldedSegmentKeys.remove("${preloaded.title}|$from")
                 shellSegmentKeys.remove("${preloaded.title}|$from")
+                // 11-30（任务1）：服务停止前把本块未完成段收回待补，不留「游标过了没人补」。
+                reconcilePreloadPending(idx, preloaded, pendingSet)
                 return false
             }
             // 11-28 复核补修：**标记必须在这里一次性取干净**，不能放在 when 条件里。
@@ -4624,7 +4729,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 修法：推到本批领取过的**最大段号 + 1**。跳过的段（已备/空白/纯符号）
                     // 本就不在 batchClaimedIdx 里，但它们的段号 < 最大值，一并越过——
                     // 它们要么早已备好、要么无需合成，越过它们不会漏。
-                    preloadChapterProgress[idx] = (batchClaimedIdx.maxOrNull() ?: from) + 1
+                    // ===== 11-30（任务1）：改用 recomputePreloadProgress =====
+                    // 不再直接把进度写成「本批最大段号+1」——那是「游标式」的乐观值，
+                    // 若同章更早处还有待补空洞，写成 max+1 会让进度虚高、缓冲数虚高。
+                    // 现改为：本批各段记入 preparedStore 后，在末尾按「最小连续已备段号」
+                    // 重算（见本分支末 recomputePreloadProgress）。
                     preloadSegmentFailCount.remove("$idx|$from")
                     preloadInterruptCount.remove("$idx|$from")
                     // ===== 11-28 复核补修：空壳计数必须在这里清零 =====
@@ -4663,6 +4772,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             .getOrPut(idx) { java.util.Collections.synchronizedSet(mutableSetOf()) }
                         for (i in 1 until batchClaimedIdx.size) store.add(batchClaimedIdx[i])
                     }
+                    // 11-30（任务1）：本批各段已确认备上 ⇒ 从待补集合摘掉 + 重算进度
+                    for (ci in batchClaimedIdx) pendingSet.remove(ci)
+                    recomputePreloadProgress(idx, preloaded)
                     AppLog.putDebug(
                         "跨章预加载已备: 第${idx + 1}章 第${from + 1}/$total 段" +
                             (if (batchClaimedIdx.size > 1)
@@ -4781,14 +4893,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 「空壳 5 次跳过」，把一次真失败归错因。
                     if (wasShell && shellHits >= PRELOAD_SHELL_MAX_FAILS) {
                         shellFailCount.remove(segKey)   // 到上限：清计数，放行该段
-                        preloadChapterProgress[idx] = from + 1
+                        // 11-30：放弃该段（记为 abandoned，视作「已处理」以免整章永久卡住），
+                        // 重算进度；同块其余未完成段由本轮末尾 reconcile 收回待补。
+                        preloadMarkAbandoned(idx, from, preloaded)
                         AppLog.put(
                             "跨章预加载第 ${from + 1} 段空壳 ${shellHits} 次，跳过以免整章卡住" +
                                 "（${preloaded.title.take(12)}；上游写音频故障，非本段文字问题）"
                         )
                     } else if (fails >= PRELOAD_SEGMENT_MAX_FAILS) {
                         preloadSegmentFailCount.remove(failKey)
-                        preloadChapterProgress[idx] = from + 1
+                        // 11-30：同上，放弃该段、记 abandoned、重算进度
+                        preloadMarkAbandoned(idx, from, preloaded)
                         AppLog.putDebug(
                             "跨章预加载第 ${from + 1} 段连续失败 ${fails} 次，跳过（${preloaded.title.take(12)}）"
                         )
@@ -4807,6 +4922,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     }
                 }
             }
+            // 11-30（任务1）：本轮收口统一对账——游标之前、未备且不在飞的段一律进待补，
+            // 再按「最小连续已备」重算进度。这样无论走上面哪个 when 分支（成功/打断/
+            // 让路/空壳/真失败），都不会留下「游标过了却没人补」的空洞。
+            reconcilePreloadPending(idx, preloaded, pendingSet)
             postPreloadState(summarizePreloadState(currentIdx, limitChapter))
             return true
         }
@@ -5257,6 +5376,62 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             index = index,
         )
         return File(ttsFolderPath, "$name.wav")
+    }
+
+    /**
+     * ===== 11-30（任务2）：换旁白音色后的「旧音色缓存」回退查找 =====
+     *
+     * ## 用户口径（原话）
+     * 「换了旁白依然要播完旧缓存，在启用新声音的时候再用新声音播。」
+     * 即：换音色后，**已经备好的旧音色音频要继续用来播**，不能因为缓存键里带了
+     * 新音色就整本 miss、当场按新声重合成（用户没开「实时更新音频」时尤其不该）。
+     *
+     * ## 缓存键为什么换了音色就 miss
+     * 缓存文件名 = `MD5(章名)_MD5(引擎|音色|语速|段号|正文)`（见 [TtsCacheFileName.sysTts]）。
+     * 「旁白音色」体现在文件名里的 `音色` 字段（= 引擎当前 `voice.name`，UTTS 侧形如
+     * `显示名_id`）。换音色 ⇒ 同一段同一正文算出的文件名变了 ⇒ 当前键 miss。
+     *
+     * ## 做法（同书同章同段号、任意音色）
+     * 拿引擎的**音色表**（`textToSpeech.voices`，UTTS 会把所有音色都注册成 Voice，
+     * 旧音色只要没卸载就仍在表里）+ 设置项 + "default"，逐个用 `TtsCacheFileName.sysTts`
+     * 重算文件名并 `exists()`。命中即返回旧音色的文件，直接播。
+     *
+     * ## 成本（性能敏感，写清）
+     * 仅在**当前键 miss 且「实时更新音频」= false** 时调用。逐个音色只做
+     * `exists()+length`（几十个音色的量级，通常个位数；都是 metadata，不读音频内容）；
+     * 只有**真命中的那一个文件**才跑一次 [isValidAudioFile]（MediaMetadataRetriever）。
+     * **不做目录全盘扫描**——只按文件名算法点查，与既有缓存键结构完全一致。
+     *
+     * ## 边界
+     * · 旧音色文件不存在/已坏 ⇒ 返回 null，调用方照常现场合成新声（行为等同改造前）；
+     * · 「实时更新音频」= true ⇒ 调用方根本不进这里（保持现状：清缓存/重备）。
+     */
+    private fun findCacheForAnyVoice(text: String, index: Int = -1, chapterTitle: String = ""): File? {
+        // 候选音色集合：引擎音色表 ∪ 设置项 ∪ default，去掉当前音色（它已经 miss 过）
+        val candidates = LinkedHashSet<String>()
+        runCatching {
+            textToSpeech?.voices?.forEach { v -> v?.name?.let { candidates.add(it) } }
+        }
+        AppConfig.sysTtsVoiceName?.let { candidates.add(it) }
+        candidates.add("default")
+        runCatching { textToSpeech?.voice?.name }.getOrNull()?.let { candidates.remove(it) }
+        // 命中一个就返回；只对真正存在的文件做媒体校验（避免逐个都跑 Retriever）
+        for (voice in candidates) {
+            val name = runCatching {
+                TtsCacheFileName.sysTts(
+                    title = chapterTitle,
+                    content = text,
+                    index = index,
+                    voice = voice,
+                )
+            }.getOrNull() ?: continue
+            val f = File(ttsFolderPath, "$name.wav")
+            if (f.exists() && f.length() > 0 && isValidAudioFile(f)) {
+                AppLog.putDebug("旧音色缓存命中: index=$index voice=$voice ${f.name}")
+                return f
+            }
+        }
+        return null
     }
 
     private fun hasSpeakFile(name: String): Boolean {
