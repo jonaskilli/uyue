@@ -5422,6 +5422,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     title = chapterTitle,
                     content = text,
                     index = index,
+                    // ⚠️ 11-30 修（自查发现）：engine 也必须显式给，否则默认取
+                    // `ReadAloud.ttsEngine`——而文件名的 md5 输入是 `engine|voice|rate|index|text`，
+                    // 换引擎后这里算出的名字与旧文件对不上，回退必然全 miss。
+                    engine = ReadAloud.ttsEngine,
                     voice = voice,
                 )
             }.getOrNull() ?: continue
