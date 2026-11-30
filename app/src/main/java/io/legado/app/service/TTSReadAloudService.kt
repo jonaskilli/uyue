@@ -600,6 +600,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          */
         private const val PRELOAD_BATCH_SEGMENTS = 3
         /**
+         * ===== 11-30 17:5x（16:34 场实核：109 批真合成只记账 15 批）=====
+         * UTTS 专用错误码：「批量预热**已全部合成完成**，只是收尾时回调被关」。
+         *
+         * 与 `TextToSpeech.ERROR_INVALID_REQUEST`(-8，真让路：什么都没生成) 严格分开：
+         * 收到本码 ⇒ [preloadSegmentsBatch] 直接按「已备」记账并返回 entries.size，
+         * 外层不再重提；吸顶缓冲也因此能看到批量预热的成果（不再假 0）。
+         *
+         * ⚠️ 跨仓常量：UTTS `SystemTtsService.TTS_ERROR_PRELOAD_COMPLETED` 必须
+         * 与本值逐字相同（改一处必须同时改另一处）。
+         */
+        private const val TTS_ERROR_PRELOAD_COMPLETED = -100
+        /**
          * 11-17：慢重试总预算——「永不跳句」模式下给失败段原地重来的总时长。
          *
          * 为什么要有上限：用户原话「只能满足一定的条件它才跳，不然一直等着一个不会合成的
@@ -697,6 +709,38 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * prepare 阶段拿不到「为什么失败」，只能在这里登记、等 completer 那侧读。
      */
     private val preloadYieldIds = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * ===== 11-30 17:5x（16:34 场实核：109 批真合成只记账 15 批）=====
+     * 「批量预热**已经全部合成完成**、音频已写进 UTTS synth-cache，只是收尾时
+     * 回调被关」的 utteranceId 标记集。
+     *
+     * ## 为什么必须与 [preloadYieldIds] 分开
+     * 两种语义此前都回 -8：
+     *   · 起跑前/途中被播放掐掉 ⇒ 什么都没生成（真让路，不记账、下轮重试）；
+     *   · 整批合成完成、只是回调被关 ⇒ **货真的备好了**，只是 U阅 拿不到静音回包。
+     * 一律按让路处理 ⇒ 后者结果被丢弃并重提：真机 16:34 场 100 批让路 +
+     * 101 次重提，只 15 批记账 ⇒ 吸顶缓冲 16:42 起假 0，而播放 87% 命中缓存。
+     *
+     * UTTS 侧对后者回 [TTS_ERROR_PRELOAD_COMPLETED]（-100，跨仓常量必须逐字相同），
+     * 本集合据此让 [preloadSegmentsBatch] 直接按「已备」记账（返回 entries.size）。
+     *
+     * ## 诚实口径
+     * UTTS 只回一个总数、不回逐段结果，批内极少数失败段也会被一起记账
+     * （11-30 场 ok=345/346 = 99.7%）。代价是极端情况下多记 1 段 ⇒ 播放时
+     * 现场合成一次；与「少记导致重复提交、永久假 0」相比，这个方向的错误更便宜。
+     */
+    private val preloadCompletedIds = java.util.Collections.synchronizedSet(HashSet<String>)()
+
+    /**
+     * 11-30 17:5x：被 clearTTS() 主动了结的在途请求（键 = utteranceId）。
+     *
+     * 用途只有一个：让「批量预加载未完成」那行日志写清真实成因。16:34 场 13 条
+     * 全部发生在 `clearTTS()`（引擎重建 / 首回调看门狗 / 服务销毁）时刻，
+     * 而旧文案写成「通常是 UTTS 回 -3/-8」——把「结果未知」误报成「引擎回包」。
+     * 纯诊断用途：只增不清，超上限整体清空；丢标记不影响任何行为。
+     */
+    private val clearedPendingIds = java.util.Collections.synchronizedSet(HashSet<String>())
 
     /**
      * 11-28：「本轮这段是让路，不是失败」的标记集（键 = 章节标题|段号）。
@@ -1194,10 +1238,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 由重建后的引擎重新合成，不再白等看门狗。
         // 安全性：clearTTS 的每个调用点都意味着「这个引擎实例不要了」，在途请求本就收不到
         // 回调，主动了结只是让失败路径提前，不会误杀仍然有效的请求。
-        val pending = synthesisCompleters.values.toList()
+        val pending = synthesisCompleters.entries.toList()
         synthesisCompleters.clear()
         synthesisTargetFiles.clear()
-        pending.forEach { d -> runCatching { d.complete(null) } }
+        // ===== 11-30 17:5x（16:34 场 13 条「未完成」的真因）=====
+        // 这里把在途 preload 批一起了结，但**没有**让路标记 ⇒ 批量等待侧只能按
+        // 「引擎提前回空」泛报。记下 uid，让日志写清真实成因（引擎重建/服务销毁），
+        // 排查时不用再反推「为什么 UTTS 那边一行都没有」。
+        pending.forEach { (uid, d) ->
+            clearedPendingIds.add(uid)
+            runCatching { d.complete(null) }
+        }
+        if (pending.isNotEmpty() && clearedPendingIds.size > 128) {
+            clearedPendingIds.clear() // 兜底：极端情况下不让标记集无限增长
+        }
     }
 
     override fun onInit(status: Int) {
@@ -1276,6 +1330,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 不是失败。登记下来，preloadOneSegmentLocked 据此不计失败次数。
                 if (errorCode == TextToSpeech.ERROR_INVALID_REQUEST) {
                     preloadYieldIds.add(utteranceId)
+                } else if (errorCode == TTS_ERROR_PRELOAD_COMPLETED) {
+                    // 11-30 17:5x：UTTS 报「批量预热已全部合成完成，只是回调被关」。
+                    // 货真的在 synth-cache 里 ⇒ 让批量等待侧按「已备」记账，绝不当让路丢弃。
+                    preloadCompletedIds.add(utteranceId)
                 }
             }
             synthesisTargetFiles.remove(utteranceId)
@@ -2288,6 +2346,19 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             val waitStartedAt = SystemClock.elapsedRealtime()
             val delivered = withTimeoutOrNull(batchWaitMs) { completer.await() }
             val waitSpentMs = SystemClock.elapsedRealtime() - waitStartedAt
+            // ===== 11-30 17:5x：先判「已完成」再判「让路」=====
+            // UTTS 对「整批合成完成、只是回调被关」回 TTS_ERROR_PRELOAD_COMPLETED，
+            // 与 -8（起跑前/途中被掐，什么都没生成）严格分开。
+            // 这里直接当成功返回：外层 ok 分支会把本批各段记进 preparedStore，
+            // 吸顶缓冲与进度表因此能看到批量预热的成果（16:34 场 16:42 后假 0 的根因）。
+            if (uid in preloadCompletedIds) {
+                preloadCompletedIds.remove(uid)
+                AppLog.putDebug(
+                    "批量预加载已完成（合成成功、回调被关）：${entries.size} 段，" +
+                        "结果已在 UTTS 缓存，按已备记账（不重提）"
+                )
+                return entries.size
+            }
             if (uid in preloadYieldIds) {
                 preloadYieldIds.remove(uid)
                 AppLog.putDebug("批量预加载让路（合成器忙）：${entries.size} 段本轮未合成，不计失败")
@@ -2320,9 +2391,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             "上限 ${batchWaitMs}ms；外层按失败重试）"
                     )
                 } else {
+                    // ===== 11-30 17:5x（16:34 场 13 条的真因）=====
+                    // 这 13 条全部发生在 clearTTS()（引擎重建 / 首回调看门狗 /
+                    // 服务销毁）时刻：completer 被本地了结，不是 UTTS 回了错码。
+                    // 旧文案写成「通常是 UTTS 回 -3/-8」= 把「结果未知」误报成
+                    // 「引擎回包」，排查方向会跑偏。这里按标记集分开写。
+                    val clearedLocally = clearedPendingIds.remove(uid)
                     AppLog.putDebug(
-                        "批量预加载未完成：${entries.size} 段，引擎提前回空（等了 ${waitSpentMs}ms，" +
-                            "非超时，通常是 UTTS 回 -3/-8；外层按失败重试）"
+                        "批量预加载未完成：${entries.size} 段，" +
+                            (if (clearedLocally)
+                                "引擎实例被重建/销毁时本地了结（等了 ${waitSpentMs}ms，" +
+                                    "结果未知；外层按失败重试）"
+                            else
+                                "回包提前为空且无让路标记（等了 ${waitSpentMs}ms，非超时；" +
+                                    "结果未知；外层按失败重试）")
                     )
                 }
                 return 0
@@ -2341,6 +2423,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         } finally {
             synthesisCompleters.remove(uid)
             synthesisTargetFiles.remove(uid)
+            // 11-30 17:5x：标记集必须无条件摘，否则超时/取消后残留会让下一笔同名
+            // uid（时间戳毫秒撞车）误判成「已完成」。
+            preloadCompletedIds.remove(uid)
+            preloadYieldIds.remove(uid)
+            clearedPendingIds.remove(uid)
             runCatching { tmp.delete() }
         }
     }
