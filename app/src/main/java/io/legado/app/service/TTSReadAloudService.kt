@@ -2420,6 +2420,32 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             if (uid in preloadYieldIds) {
                 preloadYieldIds.remove(uid)
                 AppLog.putDebug("批量预加载让路（合成器忙）：${entries.size} 段本轮未合成，不计失败")
+                // ===== 12-01 04:3x（配合 UTTS 修①）：整块让路也要给外层打让路标记 =====
+                //
+                // ## 为什么必须补（12-01 03:05–03:14 场对账结论）
+                // 本函数 return 0 后外层 `ok=false`；让路标记 `yieldedSegmentKeys` 只有
+                // **单段路径**（preloadOneSegmentLocked 内层）会打，批量路径从不打
+                // ⇒ 外层 `wasYielded=false` 落进 else 真失败分支 ⇒ `preloadSegmentFailCount+1`
+                // ——让路被误记成失败，3 轮就跳段（与单段路径 11-28 修「让路率 92%」
+                // 前的同款病）。旧场景里批量极少让路所以没暴露；UTTS 修①（未整批产出
+                // 回 -8）上线后**每批部分缺失都会走这里**，这条必须补上。
+                //
+                // ## 标记粒度
+                // yieldedSegmentKeys 的键是「章名|段号」（单段粒度）。整块让路 ⇒ 本块
+                // **每一段都打**——外层按 `from`（块首）取标记判分支，块首打上即命中
+                // `!ok && wasYielded` 分支（不计失败、回拨进度、下轮重试整块）；
+                // 块内其余段的标记在外层重试成功或 reconcile 时统一清（见外层
+                // wasYielded/wasShell 的无条件 remove 与 finally 摘牌）。
+                //
+                // ⚠️ 尺寸兜底沿用单段路径的口径：超限清空 + 记一行（防绕过清理的出口泄漏）。
+                if (yieldedSegmentKeys.size > 64) {
+                    yieldedSegmentKeys.clear()
+                    AppLog.putDebug("让路标记集超限已清空（可能存在未清理的出口）")
+                }
+                for (ci in entries.indices) {
+                    // entries 是 (段号, 文本) 对；段号 ci.first 即章内 index
+                    yieldedSegmentKeys.add(chapterTitle + "|" + entries[ci].first)
+                }
                 return 0
             }
             // ===== 判据的诚实口径（别自欺）=====
@@ -5141,6 +5167,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             "跨章预加载第 ${from + 1} 段失败（第 $fails 次），稍后重试（${preloaded.title.take(12)}）"
                         )
                     }
+                }
+            }
+            // ===== 12-01 04:3x：让路标记的**块内其余段**必须随手清 =====
+            //
+            // ## 为什么要加（配套上方批量让路打标记的改动）
+            // 批量让路时我给**整块每段**都打了 yieldedSegmentKeys 标记（键=章名|段号），
+            // 但外层 wasYielded 只 remove 了**块首**（segKey）。块内其余段的标记会残留
+            // ——该键与单段路径的标记同格式，残留后下轮若同段改走单段路径，
+            // 会被误判成「本轮让路」而白跳一次失败计数（与 11-28 修过的
+            // 「标记泄漏」同型，只是入口换了）。
+            //
+            // ## 清理点选这里的原因
+            // when 的 5 个分支都会走到（成功分支也执行——成功时块内段已备好，
+            // 标记自然该清）；放在 when 之后、reconcile 之前，一条循环覆盖全块，
+            // 不依赖各分支自己记得清。
+            if (batchClaimedIdx.size > 1) {
+                for (ci in 1 until batchClaimedIdx.size) {
+                    yieldedSegmentKeys.remove("${preloaded.title}|${batchClaimedIdx[ci]}")
                 }
             }
             // 11-30（任务1）：本轮收口统一对账——游标之前、未备且不在飞的段一律进待补，
