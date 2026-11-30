@@ -4508,6 +4508,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
                 // 本章真的全备完（游标已扫到章末、逐段确认已备、且无在飞、无待补）⇒ 写进度进下一章
                 preloadChapterProgress[idx] = total
+                // 11-30 15:5x 复核建议：顺带把游标推到章末。原因——重听场景下本章
+                // 若干段是靠「播放写好文件」被判来的，游标从没被领块推进过 ⇒ 之后每轮
+                // 3 路各自从旧游标扫到章末、逐段 exists()。推进到 total 后下一轮 O(1)。
+                // 安全性：待补集合里的段号必 < 游标（待补由「领过但失败」产生），
+                // 而分支①（补待补）在分支②（领新块）之前，不受影响；此处 pendingSet
+                // 已确认为空，更不会有段被跳过。
+                preloadClaimCursor[idx] = total
                 preloadDesyncRounds.remove(idx)
                 continue
             }
@@ -5466,9 +5473,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     title = chapterTitle,
                     content = text,
                     index = index,
-                    // ⚠️ 11-30 修（自查发现）：engine 也必须显式给，否则默认取
-                    // `ReadAloud.ttsEngine`——而文件名的 md5 输入是 `engine|voice|rate|index|text`，
-                    // 换引擎后这里算出的名字与旧文件对不上，回退必然全 miss。
+                    // 11-30 15:5x 复核订正：这里显式传 engine **只是为了自文档**，
+                    // 与不传完全等价——`TtsCacheFileName.sysTts` 的默认就是
+                    // `engine ?: ReadAloud.ttsEngine ?: "default"`，前后算出的文件名逐字节相同。
+                    // （原注释称「不传就换引擎必全 miss」，那是错的：跨引擎回退本来就
+                    //  不可能靠音色表命中，旧文件键里含的是旧 engine 串；用户口径只要求
+                    //  「换音色仍用旧缓存」。所以这里既没修好什么、也没修坏什么。）
                     engine = ReadAloud.ttsEngine,
                     voice = voice,
                 )
