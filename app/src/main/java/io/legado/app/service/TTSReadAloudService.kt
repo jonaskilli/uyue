@@ -1841,11 +1841,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 val got = withTimeoutOrNull(PRELOAD_REUSE_WAIT_MS) { pending.await() }
                 val spent = SystemClock.elapsedRealtime() - waitStart
                 if (got != null && got.exists() && got.length() > MIN_VALID_AUDIO_BYTES) {
-                    AppLog.putDebug("播放复用在飞预热：等了 ${spent}ms，直接拿成品 ${got.name}")
+                    AppLog.putDebug("播放复用在飞预：等了 ${spent}ms，直接拿成品 ${got.name}")
                     return got
                 }
                 AppLog.putDebug(
-                    "在飞预热未等到（${spent}ms，got=${if (got == null) "null" else "${runCatching { got.length() }.getOrDefault(0)}B"}），" +
+                    "在飞预未等到（${spent}ms，got=${if (got == null) "null" else "${runCatching { got.length() }.getOrDefault(0)}B"}），" +
                         "本笔自己合成: ${cacheFile.name}"
                 )
             }
@@ -2282,12 +2282,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     if (hit) continue
 
                     if (preloadOneSegment(i, raw, tts)) okCount++ else
-                        AppLog.putDebug("预热第 ${i + 1} 段失败，跳过继续")
+                        AppLog.putDebug("预第 ${i + 1} 段失败，跳过继续")
                 }
-                AppLog.putDebug("预热链结束: 备好 $okCount 段（起点 $start）")
+                AppLog.putDebug("预链结束: 备好 $okCount 段（起点 $start）")
             }.onFailure {
                 if (it is CancellationException) throw it
-                AppLog.putDebug("预热链异常: ${it.localizedMessage}")
+                AppLog.putDebug("预链异常: ${it.localizedMessage}")
             }
         }
     }
@@ -2592,7 +2592,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         val finalCacheForDedup = getCacheFileForText(rawText, index, chapterTitle)
         if (inFlightSyntheses.containsKey(finalCacheForDedup.absolutePath)) {
             AppLog.putDebug(
-                "预热跳过：该段正在合成中（避免重复提交）index=$index text=${rawText.take(12)}"
+                "预跳过：该段正在合成中（避免重复提交）index=$index text=${rawText.take(12)}"
             )
             return true
         }
@@ -2663,7 +2663,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 返回值语义与既有的一致：查到别人在飞 = 视同已备（外层不计失败，下一轮再来）。
         if (inFlightPreloads.putIfAbsent(finalCacheForDedup.absolutePath, preloadDone) != null) {
             AppLog.putDebug(
-                "预热跳过：该段已有预热在飞（避免同段两份下载）index=$index text=${rawText.take(12)}"
+                "预跳过：该段已有预在飞（避免同段两份下载）index=$index text=${rawText.take(12)}"
             )
             return true
         }
@@ -2844,7 +2844,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             synthesisCompleters.remove(uid)
             throw e
         } catch (e: Exception) {
-            AppLog.putDebug("预热段提交异常: ${e.localizedMessage}")
+            AppLog.putDebug("预段提交异常: ${e.localizedMessage}")
             false
         } finally {
             synthesisCompleters.remove(uid)
