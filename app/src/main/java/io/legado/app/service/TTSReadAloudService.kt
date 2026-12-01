@@ -1841,11 +1841,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 val got = withTimeoutOrNull(PRELOAD_REUSE_WAIT_MS) { pending.await() }
                 val spent = SystemClock.elapsedRealtime() - waitStart
                 if (got != null && got.exists() && got.length() > MIN_VALID_AUDIO_BYTES) {
-                    AppLog.putDebug("播放复用在飞预：等了 ${spent}ms，直接拿成品 ${got.name}")
+                    AppLog.putDebug("播放复用在飞预合成：等了 ${spent}ms，直接拿成品 ${got.name}")
                     return got
                 }
                 AppLog.putDebug(
-                    "在飞预未等到（${spent}ms，got=${if (got == null) "null" else "${runCatching { got.length() }.getOrDefault(0)}B"}），" +
+                    "在飞预合成未等到（${spent}ms，got=${if (got == null) "null" else "${runCatching { got.length() }.getOrDefault(0)}B"}），" +
                         "本笔自己合成: ${cacheFile.name}"
                 )
             }
@@ -2282,12 +2282,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     if (hit) continue
 
                     if (preloadOneSegment(i, raw, tts)) okCount++ else
-                        AppLog.putDebug("预第 ${i + 1} 段失败，跳过继续")
+                        AppLog.putDebug("预合成第 ${i + 1} 段失败，跳过继续")
                 }
-                AppLog.putDebug("预链结束: 备好 $okCount 段（起点 $start）")
+                AppLog.putDebug("预合成链结束: 备好 $okCount 段（起点 $start）")
             }.onFailure {
                 if (it is CancellationException) throw it
-                AppLog.putDebug("预链异常: ${it.localizedMessage}")
+                AppLog.putDebug("预合成链异常: ${it.localizedMessage}")
             }
         }
     }
@@ -2371,7 +2371,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             )
             if (ret != TextToSpeech.SUCCESS) {
                 synthesisCompleters.remove(uid)
-                AppLog.putDebug("批量预加载提交失败：${entries.size} 段，跳过本轮")
+                AppLog.putDebug("批量预合成提交失败：${entries.size} 段，跳过本轮")
                 return 0
             }
             // ===== 11-29 晚（真机 23:09–23:17 实测）：批量等待预算必须按段数放大 =====
@@ -2412,14 +2412,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             if (uid in preloadCompletedIds) {
                 preloadCompletedIds.remove(uid)
                 AppLog.putDebug(
-                    "批量预加载已完成（合成成功、回调被关）：${entries.size} 段，" +
+                    "批量预合成已完成（合成成功、回调被关）：${entries.size} 段，" +
                         "结果已在 UTTS 缓存，按已备记账（不重提）"
                 )
                 return entries.size
             }
             if (uid in preloadYieldIds) {
                 preloadYieldIds.remove(uid)
-                AppLog.putDebug("批量预加载让路（合成器忙）：${entries.size} 段本轮未合成，不计失败")
+                AppLog.putDebug("批量预合成让路（合成器忙）：${entries.size} 段本轮未合成，不计失败")
                 // ===== 12-01 04:3x（配合 UTTS 修①）：整块让路也要给外层打让路标记 =====
                 //
                 // ## 为什么必须补（12-01 03:05–03:14 场对账结论）
@@ -2471,7 +2471,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 val timedOut = waitSpentMs >= batchWaitMs - 100
                 if (timedOut) {
                     AppLog.putDebug(
-                        "批量预加载超时：${entries.size} 段，到点未回（等了 ${waitSpentMs}ms，" +
+                        "批量预合成超时：${entries.size} 段，到点未回（等了 ${waitSpentMs}ms，" +
                             "上限 ${batchWaitMs}ms；外层按失败重试）"
                     )
                 } else {
@@ -2482,7 +2482,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 「引擎回包」，排查方向会跑偏。这里按标记集分开写。
                     val clearedLocally = clearedPendingIds.remove(uid)
                     AppLog.putDebug(
-                        "批量预加载未完成：${entries.size} 段，" +
+                        "批量预合成未完成：${entries.size} 段，" +
                             (if (clearedLocally)
                                 "引擎实例被重建/销毁时本地了结（等了 ${waitSpentMs}ms，" +
                                     "结果未知；外层按失败重试）"
@@ -2494,7 +2494,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 return 0
             }
             AppLog.putDebug(
-                "批量预加载已交 UTTS 并行合成：${entries.size} 段（回包 ${delivered.length()}B 静音占位，" +
+                "批量预合成已交 UTTS 并行合成：${entries.size} 段（回包 ${delivered.length()}B 静音占位，" +
                     "真实音频在 UTTS synth_cache，后续单段请求命中即证明）"
             )
             entries.size
@@ -2502,7 +2502,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             synthesisCompleters.remove(uid)
             throw e
         } catch (e: Exception) {
-            AppLog.putDebug("批量预加载异常: ${e.localizedMessage}")
+            AppLog.putDebug("批量预合成异常: ${e.localizedMessage}")
             0
         } finally {
             synthesisCompleters.remove(uid)
@@ -2548,7 +2548,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 用 rawText（不是 applyTtsScripts 之后的）与播放侧 synthesizeSingle 同源。
         if (rawText.matches(AppPattern.notReadAloudRegex)) {
             AppLog.putDebug(
-                "跨章预加载诊断: index=$index 纯符号段，跳过合成（${rawText.trim().take(12)}）"
+                "跨章预合成诊断: index=$index 纯符号段，跳过合成（${rawText.trim().take(12)}）"
             )
             return true // 视同「本段无需备货」，与已备同等对待：不计失败、继续下一段
         }
@@ -2592,7 +2592,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         val finalCacheForDedup = getCacheFileForText(rawText, index, chapterTitle)
         if (inFlightSyntheses.containsKey(finalCacheForDedup.absolutePath)) {
             AppLog.putDebug(
-                "预跳过：该段正在合成中（避免重复提交）index=$index text=${rawText.take(12)}"
+                "预合成跳过：该段正在合成中（避免重复提交）index=$index text=${rawText.take(12)}"
             )
             return true
         }
@@ -2663,7 +2663,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 返回值语义与既有的一致：查到别人在飞 = 视同已备（外层不计失败，下一轮再来）。
         if (inFlightPreloads.putIfAbsent(finalCacheForDedup.absolutePath, preloadDone) != null) {
             AppLog.putDebug(
-                "预跳过：该段已有预在飞（避免同段两份下载）index=$index text=${rawText.take(12)}"
+                "预合成跳过：该段已有预合成在飞（避免同段两份下载）index=$index text=${rawText.take(12)}"
             )
             return true
         }
@@ -2694,7 +2694,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 if (yielded) preloadYieldIds.remove(uid)
                 if (yielded) {
                     AppLog.putDebug(
-                        "预加载让路：第${index + 1}段（合成器忙，本轮未合成，不计失败）"
+                        "预合成让路：第${index + 1}段（合成器忙，本轮未合成，不计失败）"
                     )
                     // 标记本轮为「让路」，外层据此跳过失败计数。
                     // 键用「章名|段号」：调用处传的 chapterTitle 就是 preloaded.title
@@ -2753,7 +2753,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         // 这里保持「<=44B 一律判失败」不变——无论上游什么原因，
                         // 只有文件头、零采样的文件都不能记成「已备」。
                         AppLog.put(
-                            "预加载返回空壳音频（仅 ${deliveredSize}B 文件头，零采样；" +
+                            "预合成返回空壳音频（仅 ${deliveredSize}B 文件头，零采样；" +
                                 "非让路——让路在前面已分流）：第${index + 1}段 " +
                                 "text=${rawText.take(12)} —— 判失败，不记已备"
                         )
@@ -2781,7 +2781,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     }
                     if (!isValidAudioFile(delivered)) {
                         AppLog.put(
-                            "预加载音频校验不通过（${deliveredSize}B）：第${index + 1}段" +
+                            "预合成音频校验不通过（${deliveredSize}B）：第${index + 1}段" +
                                 " text=${rawText.take(12)} —— 判失败，不记已备"
                         )
                         return false
@@ -2797,14 +2797,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 导致「到底算不算备上」只能靠推测（见上方 44B 空壳事故）。
                     if (finalCache.exists() && finalCache.length() > MIN_VALID_AUDIO_BYTES) {
                         AppLog.putDebug(
-                            "预加载收编跳过：正式缓存已存在第${index + 1}段（${finalCache.length()}B）"
+                            "预合成收编跳过：正式缓存已存在第${index + 1}段（${finalCache.length()}B）"
                         )
                     } else {
                         val renamed = runCatching { delivered.renameTo(finalCache) }
                             .getOrDefault(false)
                         if (renamed) {
                             AppLog.putDebug(
-                                "预加载收编成功（rename）：第${index + 1}段 ${deliveredSize}B"
+                                "预合成收编成功（rename）：第${index + 1}段 ${deliveredSize}B"
                             )
                         } else {
                             val copied = runCatching {
@@ -2812,13 +2812,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             }.getOrDefault(false)
                             if (copied) {
                                 AppLog.putDebug(
-                                    "预加载收编成功（rename 失败→已复制）：第${index + 1}段 ${deliveredSize}B"
+                                    "预合成收编成功（rename 失败→已复制）：第${index + 1}段 ${deliveredSize}B"
                                 )
                             } else {
                                 // 收编彻底失败 ⇒ 文件没进正式缓存 ⇒ 播放必然 MISS。
                                 // 绝不能算「已备」，否则又是谎报（本次事故同型）。
                                 AppLog.put(
-                                    "预加载收编失败（rename=false copy=false）：" +
+                                    "预合成收编失败（rename=false copy=false）：" +
                                         "第${index + 1}段（tmp=${delivered.absolutePath}，" +
                                         "final=${finalCache.absolutePath}）—— 判失败，不记已备"
                                 )
@@ -2829,7 +2829,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 收编最后一道确认：以**磁盘事实**为准，不信任何中间结论。
                     if (!finalCache.exists() || finalCache.length() <= MIN_VALID_AUDIO_BYTES) {
                         AppLog.put(
-                            "预加载收编后复查失败：正式缓存不存在或仍是空壳" +
+                            "预合成收编后复查失败：正式缓存不存在或仍是空壳" +
                                 "（${runCatching { finalCache.length() }.getOrDefault(0)}B）：" +
                                 "第${index + 1}段 —— 判失败，不记已备"
                         )
@@ -2844,7 +2844,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             synthesisCompleters.remove(uid)
             throw e
         } catch (e: Exception) {
-            AppLog.putDebug("预段提交异常: ${e.localizedMessage}")
+            AppLog.putDebug("预合成段提交异常: ${e.localizedMessage}")
             false
         } finally {
             synthesisCompleters.remove(uid)
@@ -4054,11 +4054,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 协程启动必打（确认 launch 有没有执行）；轮函数内的静默 return
         // 再各打一行，复现一次就能锁死卡点。
         AppLog.put(
-            "跨章预加载诊断: ensureChapterPreload 被调用, limitChapter=${AppConfig.audioPreDownloadNum}, " +
+            "跨章预合成诊断: ensureChapterPreload 被调用, limitChapter=${AppConfig.audioPreDownloadNum}, " +
                 "已有协程=${preloadJob?.isActive == true}, textToSpeech=${textToSpeech != null}, ttsInitFinish=$ttsInitFinish"
         )
         if (preloadJob?.isActive == true) return
-        AppLog.putDebug("跨章预加载诊断: 启动调度协程")
+        AppLog.putDebug("跨章预合成诊断: 启动调度协程")
         preloadJob = lifecycleScope.launch(Dispatchers.IO) {
             // 11-22 00:3x（用户实报「点击朗读到开始播放要花好久」）：**首轮之前**先让
             // 600ms 给播放笔——起播瞬间预热比播放早 31ms 抢到引擎串行门、独占 2.6 秒，
@@ -4126,12 +4126,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     runChapterPreloadRound(lane)
                 }
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                AppLog.putDebug("跨章预加载诊断[路$lane]: 轮次 180s 超时自愈重启")
+                AppLog.putDebug("跨章预合成诊断[路$lane]: 轮次 180s 超时自愈重启")
                 false
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                AppLog.putDebug("跨章预加载轮次异常[路$lane]: ${e.localizedMessage}")
+                AppLog.putDebug("跨章预合成轮次异常[路$lane]: ${e.localizedMessage}")
                 false
             }
             // 有活立刻继续（按「近到远」一段接一段）；没活才歇一会儿再查。
@@ -4204,16 +4204,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 只要听到声音，预热就该立刻开跑（那才是稳态该有的分工）。
         while (SystemClock.elapsedRealtime() < deadline) {
             if (playbackSubmitAt > baselineSubmitAt) {
-                AppLog.putDebug("跨章预加载诊断: 首段优先窗口——播放已提交，让路")
+                AppLog.putDebug("跨章预合成诊断: 首段优先窗口——播放已提交，让路")
                 return
             }
             if (playbackStartCount > baselineStartCount) {
-                AppLog.putDebug("跨章预加载诊断: 首段优先窗口——首段已出声，开始备货")
+                AppLog.putDebug("跨章预合成诊断: 首段优先窗口——首段已出声，开始备货")
                 return
             }
             delay(50L)
         }
-        AppLog.putDebug("跨章预加载诊断: 首段优先窗口结束（期间无播放提交），开始备货")
+        AppLog.putDebug("跨章预合成诊断: 首段优先窗口结束（期间无播放提交），开始备货")
     }
 
     /**
@@ -4321,7 +4321,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      */
     private suspend fun runChapterPreloadRound(lane: Int = 0): Boolean {
         val book = ReadBook.book ?: run {
-            AppLog.putDebug("跨章预加载诊断: 轮次退出 book=null")
+            AppLog.putDebug("跨章预合成诊断: 轮次退出 book=null")
             return false
         }
         // ===== 11-23（用户实报「新书一直出上文探针定位失败、串书防护一直剔除角色」）=====
@@ -4333,7 +4333,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         val prevBookUrl = Companion.preloadBookUrl
         if (prevBookUrl != null && prevBookUrl != bookUrl) {
             AppLog.put(
-                "跨章预加载诊断: 换书，清空预加载状态（旧=${prevBookUrl.takeLast(24)}，" +
+                "跨章预合成诊断: 换书，清空预合成状态（旧=${prevBookUrl.takeLast(24)}，" +
                     "新=${bookUrl.takeLast(24)}）"
             )
             preloadChapterProgress.clear()
@@ -4362,11 +4362,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         }
         if (prevBookUrl == null) Companion.preloadBookUrl = bookUrl
         if (textToSpeech == null) {
-            AppLog.putDebug("跨章预加载诊断: 轮次退出 textToSpeech=null")
+            AppLog.putDebug("跨章预合成诊断: 轮次退出 textToSpeech=null")
             return false
         }
         if (!ttsInitFinish) {
-            AppLog.putDebug("跨章预加载诊断: 轮次退出 引擎未就绪")
+            AppLog.putDebug("跨章预合成诊断: 轮次退出 引擎未就绪")
             return false
         }
         // 用户设置「听书预加载数量(章节)」多少就备多少章——**不加人为上限**。
@@ -4432,7 +4432,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         if (preloadChainJob?.isActive == true) {
             // 11-21 20:2x（用户口径「提示让路这种没必要显示」）：put→putDebug，
             // 与本函数其余两处让路日志同级别——排障开调试日志仍可见，平时不刷屏。
-            AppLog.putDebug("跨章预加载诊断: 让路放弃（滚动补货链在跑）")
+            AppLog.putDebug("跨章预合成诊断: 让路放弃（滚动补货链在跑）")
             return false
         }
         val now = SystemClock.elapsedRealtime()
@@ -4494,7 +4494,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 用 putDebug：备货排队等待是正常节奏（上一章还在备），
                     // 只在排障开调试日志时可见，平时不该刷屏。
                     AppLog.putDebug(
-                        "跨章预加载单调等待：第${prevIdx + 1}章未备完" +
+                        "跨章预合成单调等待：第${prevIdx + 1}章未备完" +
                             "（$prevDone/$prevTotal），本轮不越章去备第${idx + 1}章"
                     )
                     break
@@ -4502,20 +4502,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
             if ((preloadChapterRetryAt[idx] ?: 0L) > now) continue
             val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, idx) ?: run {
-                AppLog.putDebug("跨章预加载诊断: 第${idx + 1}章 getChapter=null")
+                AppLog.putDebug("跨章预合成诊断: 第${idx + 1}章 getChapter=null")
                 continue
             }
             val preloaded = preloadChapterCache[idx] ?: run {
-                AppLog.putDebug("跨章预加载诊断: 第${idx + 1}章 开始构建段表")
+                AppLog.putDebug("跨章预合成诊断: 第${idx + 1}章 开始构建段表")
                 val built = buildPreloadSegments(book, chapter)
                 AppLog.put(
-                    "跨章预加载诊断: 第${idx + 1}章 段表构建完成 结果=${built?.segments?.size ?: "null"}章"
+                    "跨章预合成诊断: 第${idx + 1}章 段表构建完成 结果=${built?.segments?.size ?: "null"}章"
                 )
                 if (built == null) {
                     // 正文没下载到本地（预下载还没轮到 / 排版不可用）：记重试时刻，稍后再来
                     preloadChapterRetryAt[idx] = now + PRELOAD_CHAPTER_RETRY_MS
                     AppLog.putDebug(
-                        "跨章预加载跳过: 第${chapter.index + 1}章正文未就绪（${chapter.title.take(12)}），稍后重试"
+                        "跨章预合成跳过: 第${chapter.index + 1}章正文未就绪（${chapter.title.take(12)}），稍后重试"
                     )
                     return false
                 }
@@ -4592,7 +4592,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             if (!nowSpeakHere && offset == 0 && nowSpeak > 0) {
                 // 只在真踩到「跨章旧值」时留一行：正常稳态零噪音，复现时一眼能认
                 AppLog.putDebug(
-                    "跨章预加载下限按0: nowSpeak=$nowSpeak 属第${nowSpeakChapterIndex + 1}章，" +
+                    "跨章预合成下限按0: nowSpeak=$nowSpeak 属第${nowSpeakChapterIndex + 1}章，" +
                         "当前第${idx + 1}章（段表章=$contentListChapterIndex）"
                 )
             }
@@ -4678,7 +4678,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             pendingSet.add(hole)
                             blockedByInFlight = true
                             AppLog.putDebug(
-                                "跨章预加载诊断: 第${idx + 1}章第${hole + 1}段 是更早的空洞，" +
+                                "跨章预合成诊断: 第${idx + 1}章第${hole + 1}段 是更早的空洞，" +
                                     "本轮不越过它去领新块（严格顺序）"
                             )
                         }
@@ -4727,7 +4727,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 reconcilePreloadPending(idx, preloaded, pendingSet)
                 if (pendingSet.isNotEmpty()) {
                     AppLog.putDebug(
-                        "跨章预加载诊断: 第${idx + 1}章对账发现待补 ${pendingSet.size} 段，暂不宣告完成"
+                        "跨章预合成诊断: 第${idx + 1}章对账发现待补 ${pendingSet.size} 段，暂不宣告完成"
                     )
                     return false
                 }
@@ -4748,7 +4748,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 等它完成后再从它后面开始（下一轮游标/待补都自然从它之后继续）。
                 if (blockedByInFlight) {
                     AppLog.putDebug(
-                        "跨章预加载等待在飞段: 第${idx + 1}章（严格顺序不越过，本轮空转）"
+                        "跨章预合成等待在飞段: 第${idx + 1}章（严格顺序不越过，本轮空转）"
                     )
                 }
                 return false
@@ -4805,7 +4805,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 ),
             )
             AppLog.put(
-                "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 提交preload_only前（文本=${rawText.take(10)}）"
+                "跨章预合成诊断: 第${idx + 1}章第${from + 1}段 提交preload_only前（文本=${rawText.take(10)}）"
             )
             var ok = false
             var interruptedByPlayback = false
@@ -4853,7 +4853,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
                 if (playbackCame) {
                     AppLog.putDebug(
-                        "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 临门让路" +
+                        "跨章预合成诊断: 第${idx + 1}章第${from + 1}段 临门让路" +
                             "（播放笔刚提交，本轮先不备货）"
                     )
                     // 不推进进度、不计失败——下一轮从同一段重来（与原「被播放打断」同语义）
@@ -4918,7 +4918,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         preloadOneSegmentLocked(from, rawText, tts, displayTotal, preloaded.title)
                     }
                     AppLog.put(
-                        "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 preloadOneSegment 返回=$result " +
+                        "跨章预合成诊断: 第${idx + 1}章第${from + 1}段 preloadOneSegment 返回=$result " +
                             "批=${batchEntries.size} " +
                             "耗时=${(SystemClock.elapsedRealtime() - submitAt) / 1000}s " +
                             "代次变化=${abortGeneration != genBefore}"
@@ -4934,7 +4934,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 if (preloadJob?.isActive != true) throw e
                 interruptedByPlayback = true
             } catch (e: Exception) {
-                AppLog.putDebug("跨章预加载合成异常: ${e.localizedMessage}")
+                AppLog.putDebug("跨章预合成合成异常: ${e.localizedMessage}")
             } finally {
                 // ===== 11-29：**领取必须无条件摘牌** =====
                 //
@@ -4964,7 +4964,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // false——这不是合成失败，不该记失败次数、更不该让日志页出现
             // 「1/81、2/81 重来一遍」的进度回退观感。服务都没了，本轮就地收口。
             if (!ok && !interruptedByPlayback && !isRun) {
-                AppLog.putDebug("跨章预加载诊断: 第${idx + 1}章第${from + 1}段 服务停止，不计失败")
+                AppLog.putDebug("跨章预合成诊断: 第${idx + 1}章第${from + 1}段 服务停止，不计失败")
                 // 11-28：这里提前 return ⇒ 下面的 when 不会执行 ⇒ 让路标记不会被清除。
                 // 标记集是短命账本，残留会让**下次同一段**（章名|段号相同）被误判成
                 // 「本轮让路」而跳过一次失败计数。所以任何绕过 when 的出口都要自己清。
@@ -5053,7 +5053,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     for (ci in batchClaimedIdx) pendingSet.remove(ci)
                     recomputePreloadProgress(idx, preloaded)
                     AppLog.putDebug(
-                        "跨章预加载已备: 第${idx + 1}章 第${from + 1}/$total 段" +
+                        "跨章预合成已备: 第${idx + 1}章 第${from + 1}/$total 段" +
                             (if (batchClaimedIdx.size > 1)
                                 "（含第${batchClaimedIdx.drop(1).joinToString("、") { "${it + 1}" }}段，" +
                                     "批${batchEntries.size}）"
@@ -5100,13 +5100,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             .coerceAtMost(PRELOAD_INTERRUPT_BACKOFF_MAX_MS)
                         preloadChapterRetryAt[idx] = SystemClock.elapsedRealtime() + backoff
                         AppLog.putDebug(
-                            "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 被播放打断（第 $ints 次），" +
+                            "跨章预合成诊断: 第${idx + 1}章第${from + 1}段 被播放打断（第 $ints 次），" +
                                 "退避 ${backoff}ms 再试"
                         )
                     } else {
                         preloadInterruptCount[intKey] = ints
                         AppLog.putDebug(
-                            "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 被播放打断"
+                            "跨章预合成诊断: 第${idx + 1}章第${from + 1}段 被播放打断"
                         )
                     }
                 }
@@ -5135,12 +5135,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             .coerceAtMost(PRELOAD_YIELD_BACKOFF_MAX_MS)
                         preloadChapterRetryAt[idx] = SystemClock.elapsedRealtime() + backoff
                         AppLog.putDebug(
-                            "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 让路（合成器忙）" +
+                            "跨章预合成诊断: 第${idx + 1}章第${from + 1}段 让路（合成器忙）" +
                                 "第 $yields 次，退避 ${backoff}ms、不计失败"
                         )
                     } else {
                         AppLog.putDebug(
-                            "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 让路（合成器忙），" +
+                            "跨章预合成诊断: 第${idx + 1}章第${from + 1}段 让路（合成器忙），" +
                                 "不计失败、下轮重试"
                         )
                     }
@@ -5163,13 +5163,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     preloadChapterRetryAt[idx] = SystemClock.elapsedRealtime() +
                         PRELOAD_SEGMENT_RETRY_MS * 4
                     AppLog.putDebug(
-                        "跨章预加载诊断: 第${idx + 1}章第${from + 1}段 空壳" +
+                        "跨章预合成诊断: 第${idx + 1}章第${from + 1}段 空壳" +
                             "（第 ${shellFailCount["${preloaded.title}|$from"] ?: 0}/$PRELOAD_SHELL_MAX_FAILS 次），" +
                             "不计真失败、下轮重试"
                     )
                 }
                 else -> {
-                    AppLog.putDebug("跨章预加载诊断: 第${idx + 1}章第${from + 1}段 合成返回失败")
+                    AppLog.putDebug("跨章预合成诊断: 第${idx + 1}章第${from + 1}段 合成返回失败")
                     // 真失败**不推进进度**，退避后重试同一段；
                     // 连续 3 次仍失败才跳过，避免死磕合不出的段。
                     val failKey = "$idx|$from"
@@ -5189,7 +5189,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         // 重算进度；同块其余未完成段由本轮末尾 reconcile 收回待补。
                         preloadMarkAbandoned(idx, from, preloaded)
                         AppLog.put(
-                            "跨章预加载第 ${from + 1} 段空壳 ${shellHits} 次，跳过以免整章卡住" +
+                            "跨章预合成第 ${from + 1} 段空壳 ${shellHits} 次，跳过以免整章卡住" +
                                 "（${preloaded.title.take(12)}；上游写音频故障，非本段文字问题）"
                         )
                     } else if (fails >= PRELOAD_SEGMENT_MAX_FAILS) {
@@ -5197,7 +5197,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         // 11-30：同上，放弃该段、记 abandoned、重算进度
                         preloadMarkAbandoned(idx, from, preloaded)
                         AppLog.putDebug(
-                            "跨章预加载第 ${from + 1} 段连续失败 ${fails} 次，跳过（${preloaded.title.take(12)}）"
+                            "跨章预合成第 ${from + 1} 段连续失败 ${fails} 次，跳过（${preloaded.title.take(12)}）"
                         )
                     } else {
                         preloadSegmentFailCount[failKey] = fails
@@ -5209,7 +5209,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         preloadChapterRetryAt[idx] =
                             SystemClock.elapsedRealtime() + PRELOAD_SEGMENT_RETRY_MS
                         AppLog.putDebug(
-                            "跨章预加载第 ${from + 1} 段失败（第 $fails 次），稍后重试（${preloaded.title.take(12)}）"
+                            "跨章预合成第 ${from + 1} 段失败（第 $fails 次），稍后重试（${preloaded.title.take(12)}）"
                         )
                     }
                 }
@@ -5253,13 +5253,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         preloadActiveChapter = -1
         if (pending.isNotEmpty()) {
             AppLog.putDebug(
-                "跨章预加载诊断: 一圈走完但未备完（currentIdx=$currentIdx, limit=$limitChapter, " +
+                "跨章预合成诊断: 一圈走完但未备完（currentIdx=$currentIdx, limit=$limitChapter, " +
                     "待完成=$pending）"
             )
             postPreloadState(summarizePreloadState(currentIdx, limitChapter))
             return false
         }
-        AppLog.putDebug("跨章预加载诊断: 一圈走完全部已备（currentIdx=$currentIdx, limit=$limitChapter）")
+        AppLog.putDebug("跨章预合成诊断: 一圈走完全部已备（currentIdx=$currentIdx, limit=$limitChapter）")
         postPreloadState(summarizePreloadState(currentIdx, limitChapter))
         return false
     }
@@ -5321,15 +5321,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             report = if (total > 0) {
                 val title = cached?.title?.take(10).orEmpty()
                 val titlePart = if (title.isNotBlank()) " · $title" else ""
-                "预加载 第${idx + 1}章 ${done}/$total 段$titlePart"
+                "预合成 第${idx + 1}章 ${done}/$total 段$titlePart"
             } else {
-                "预加载 准备中 · 第${idx + 1}章"
+                "预合成 准备中 · 第${idx + 1}章"
             }
             break
         }
         if (report == null) {
-            return if (limitChapter > 0) "预加载完成 · 后续 $laterDone/$limitChapter 章已备"
-            else "预加载完成"
+            return if (limitChapter > 0) "预合成完成 · 后续 $laterDone/$limitChapter 章已备"
+            else "预合成完成"
         }
         return if (limitChapter > 0) "$report（后续 $laterDone/$limitChapter 章）" else report
     }
@@ -5417,7 +5417,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             if (laidOut != null) return laidOut
         }
         // ③ 降级口径（有已知分叉：图片/HTML 期替换等）。如实打日志，不假装无事发生。
-        AppLog.putDebug("跨章预加载降级取段: 第${chapter.index + 1}章排版不可用，用正文直切")
+        AppLog.putDebug("跨章预合成降级取段: 第${chapter.index + 1}章排版不可用，用正文直切")
         val bodySegments = bookContent.toString()
             .replace(Regex("[袮꧁]"), " ")
             .split("\n").filter { it.isNotEmpty() }
