@@ -4630,6 +4630,31 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     }
                 }
                 // ② 待补清空后，从游标领新块（连续取；遇到在飞/章末即止）
+                //
+                // ===== 12-02 03:1x（修⑧·禁止越过更早的未备段）：这是「乱序」的直接缺口 =====
+                //
+                // ## 现场（12-01 23:15 场，用户第 4 次报同一问题）
+                // 段 56 的完整轨迹（appLog 行号即时间序）：
+                //   23:15:00.220 提交 → 23:15:06.999 让路(1次)
+                //   23:15:07.009 提交 → 23:15:21.585 让路(2次，退避 1600ms)
+                //   此后**再没被提交过**，而 55/57/58/59/62 全都被处理并成功。
+                // 用户截图看到的「段 56 一直请求中，57/59/60 早已预好」正是这一段。
+                //
+                // ## 为什么会被越过
+                // 旧判据只要求 `pendingSet.isEmpty()`。但让路段走的是
+                // `releaseClaimedBlockToPending` → 若它同时被 `preloadMarkAbandoned`
+                // 或进度回拨处理，**可能既不在待补、也不在飞**（让路计数与退避闸
+                // `preloadChapterRetryAt` 是章级的，段本身落空）。于是：
+                //   · 3 路车道的某一路领 [56..58] 让路 → 整块回收，`pendingSet` 有 56
+                //   · 退避闸生效期间另一路进来，`pendingSet` 恰好被判空（已补完/被移出）
+                //   · 分支②从游标继续领 → 游标早已因前几次推进越过 56 ⇒ 直接领 57+
+                // ⇒ **56 永久空洞，后面的段全备好**。
+                //
+                // ## 修法：领新块前，先确认「本章 [下限, 游标) 之间没有未备且不在飞的段」
+                // 这是「严格顺序」的真正实现（注释里一直这么写，但代码没落地）。
+                // 发现更早的空洞就**不领新块**，把它补进待补集合，让下一轮先补它。
+                // 成本：每次领新块多扫一遍本段区间（已备判定走缓存 exists，毫秒级）；
+                // 只在 `pendingSet` 为空时扫，正常路径不增加开销。
                 if (batchClaimedIdx.isEmpty() && !blockedByInFlight && pendingSet.isEmpty()) {
                     var s = preloadClaimCursor[idx] ?: currentChapterFloor
                     if (s < currentChapterFloor) s = currentChapterFloor
@@ -4639,6 +4664,26 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         if (isPreloadSegDone(idx, s, preloaded)) { s++; continue }
                         break
                     }
+                    // ★ 12-02 修⑧：从本章下限扫到 s，任何「未备且不在飞」的段都算更早的空洞。
+                    // 有空洞 ⇒ 本次不领新块（否则就制造用户报的乱序），把它放进待补优先补。
+                    if (!blockedByInFlight) {
+                        var hole = -1
+                        var h = currentChapterFloor
+                        while (h < s) {
+                            if (inFlightPreloadSegs.contains("$idx|$h")) { h++; continue }
+                            if (!isPreloadSegDone(idx, h, preloaded)) { hole = h; break }
+                            h++
+                        }
+                        if (hole >= 0) {
+                            pendingSet.add(hole)
+                            blockedByInFlight = true
+                            AppLog.putDebug(
+                                "跨章预加载诊断: 第${idx + 1}章第${hole + 1}段 是更早的空洞，" +
+                                    "本轮不越过它去领新块（严格顺序）"
+                            )
+                        }
+                    }
+
                     if (s >= total) {
                         // ===== 11-30 15:0x（独立复核揪出，真 bug）=====
                         // 「游标到章末 + 待补为空」**不等于整章备完**——还得看本章有没有在飞段。
