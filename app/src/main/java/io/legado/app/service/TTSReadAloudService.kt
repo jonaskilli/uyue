@@ -1898,6 +1898,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 11-20：后台预加载标记（UTTS 侧据此不落日志页、不破窗、不占播放槽位，
                 // 但仍走正常单段合成出真实音频）。
                 if (preloadOnly) putBoolean("preload_only", true)
+                // ===== 11-30 19:2x（UTTS 预合成索引快速路径开关）=====
+                // 未开「实时更新音频」时，允许 UTTS 在「本段已被预热过」的情况下
+                // 直接用预热时分析好的音色 + 缓存音频，跳过规则/AI（治「已备好却卡十几秒」，
+                // 同时让换旁白后已备段继续用旧声）。开着时不传——用户要新声，不能拿旧缓存。
+                if (!preloadOnly && !AppConfig.gengxinRealtimeUpdate) {
+                    putBoolean("prefer_prepared_audio", true)
+                }
             }
 
             val result = tts.runCatching {
@@ -2668,9 +2675,42 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 全部 complete(null)：通道若已被重建、这些请求本就收不到回调，主动了结让失败路径
         // 立刻走「失败→重试」，不再白等看门狗。安全性同 clearTTS()：只有「引擎实例要换」才走
         // play() 重建路径，正常排队（通道未断）不影响；误了结也只触发一次无害重试。
-        val pendingPre = synthesisCompleters.values.toList()
-        pendingPre.forEach { d -> runCatching { d.complete(null) } }
-        synthesisCompleters.clear()
+        // ===== 12-03：**预热笔不许在这里被"了结"**（治同段真合成两次 + 日志重复）=====
+        //
+        // ## 现场（12-03 01:20:15，装机 U阅 3.26.12022251 + UTTS d24c9d7a）
+        // 一次 play 之后同一毫秒出现：
+        // ```
+        // 01:20:15.038  预热未交付音频 第56段      ← 被判失败
+        // 01:20:15.102  第14章第56段 提交preload_only前   ← 立刻重提
+        // 01:20:16.364  TTS提交引擎 index=55        ← 播放侧又提一次
+        // 01:20:17.013  UTTS 获取成功 89.2 KB (r2cbbdx8swdga)
+        // 01:20:17.466  预加载收编成功（rename）：第56段 212724B
+        // ```
+        // 同一段文本在 UTTS 侧**真发了两次网络请求**（两个不同 reqId、两个不同大小），
+        // 用户日志页看到的「同一段两条成功」就是这个，不是显示重复。
+        //
+        // ## 根因
+        // 这里把 `synthesisCompleters` **全部** complete(null)，包括预热笔的。
+        // 预热协程在 `preloadOneSegmentLocked` 里 `await()` 立刻返回 null、
+        // 判「未交付音频」→ 返回 false → 外层重试同一段；
+        // **但预热协程本身没有被取消，UTTS 侧那笔合成也还在跑**。
+        // 于是「播放侧现场合成」与「预热重提」两条路同时合成同一段。
+        //
+        // ## 为什么不能靠「了结」来救通道断
+        // 本段注释的初衷是：切章重建引擎后，在途请求收不到回调、只能干等 96s 看门狗。
+        // 但那个场景**预热笔根本不需要了结**——它没有用户体验上的等待，
+        // 且 `preloadOneSegmentLocked` 自己有 `preloadSegmentTimeoutMs` 超时兜底；
+        // 更关键的是：`play()` 紧接着会 `abortGeneration++` + `textToSpeech.stop()`，
+        // 预热笔会走「被播放打断」通道（不计失败、进度回拨），本来就是设计内行为。
+        //
+        // 所以这里只了结**播放笔**（它们才需要立刻走重试链），预热笔原样留着
+        // 让 cancel/打断机制处理。判据用 utteranceId 前缀，与全文件同一口径。
+        val pendingPre = synthesisCompleters.entries
+            .filter { (uid, _) -> !uid.startsWith("PRELOAD_") }
+        pendingPre.forEach { (uid, d) ->
+            runCatching { d.complete(null) }
+            synthesisCompleters.remove(uid)
+        }
 
         synthesisTask = lifecycleScope.launch(Dispatchers.IO) {
             var needPreload = false
