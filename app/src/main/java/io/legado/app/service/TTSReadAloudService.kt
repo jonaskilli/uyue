@@ -300,6 +300,26 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private const val MIN_VALID_AUDIO_BYTES = 44L
 
         /**
+         * 12-02 晚：预热笔「秒败」阈值（毫秒）——onStart 后这么快就报错，必是假错误。
+         *
+         * ## 为什么需要这个数
+         * 12-02 21:19–21:25 第4章 70 笔预热全部 `onStart →(1~30ms)→ onError(-3)`，
+         * 而 UTTS 侧同一秒有「获取成功：N KB / isPreload=true」共 59 笔——音频真合出来了。
+         * UTTS 走 error() 必落「Synthesize Interrupted」行，整场 0 条；服务也没重启。
+         * ⇒ 这个 -3 是 Android 框架在 done() 之后补发的收尾噪声
+         *   （破窗引用：预热笔刻意不写 lastTtsCallback，UTTS 那句注销对它空操作）。
+         *
+         * ## 取值依据（实测，不是估的）
+         * 本场预热笔耗时分布：0~4s，最短的标题段也要 0.9~1.5s。
+         * 真合成失败不可能 3ms 返回——引擎连接都没建立完。
+         * 取 800ms：留出「极快命中/极短段」余量，又能干净切开 1~30ms 的假错误。
+         *
+         * ⚠️ 只用于预热笔（PRELOAD_）。播放笔的 -3 必须原样上报，
+         *    它靠 ensureNotAborted() 区分「自己掐的」与「真失败」。
+         */
+        private const val PRELOAD_FAKE_ERR_MS = 800L
+
+        /**
          * 11-27 根治「跨章预加载无限重扫」（真机 19:28–22:58 实锤）。
          *
          * ## 现场（第10章 107 段，被完整重扫 213 遍）
@@ -678,6 +698,33 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 长句合成本身可能超过看门狗时长，所以只在**没有任何回调**时才触发。
      */
     private val startedCallbacks = ConcurrentHashMap.newKeySet<String>()
+    /**
+     * 12-02 晚：utteranceId -> onStart 的时刻（elapsedRealtime）。
+     *
+     * 只服务一件事：识别「预热笔的秒败假错误」——`onStart` 后极短时间内收到
+     * `onError(-3)`，实为 Android 框架在 `done()` 之后补发的收尾噪声，
+     * 不是引擎合成失败（真失败不可能 3ms 返回，最短标题段也要 0.9s）。
+     * 详见 onError 里 [PRELOAD_FAKE_ERR_MS] 的注释。
+     *
+     * 为什么不复用 [startedCallbacks]：那个是 Set，只表示「在集合里」，
+     * 没有时间信息；且它被首回调看门狗（`contains` 判据）依赖，
+     * 改结构会牵动看门狗语义。单独一张表、用完即清，互不影响。
+     */
+    private val startedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /**
+     * 12-02 晚：预热笔「秒败假错误」的 uid 标记集（短命，消费即清）。
+     *
+     * 语义 = **本笔的 -3 是 Android 框架在 done() 之后补发的收尾噪声**，
+     * 不是这段文字合不出（详见 onError 里 PRELOAD_FAKE_ERR_MS 处的一整段论证）。
+     *
+     * 为什么要独立一个集合、不复用现有通道：
+     *   · `preloadYieldIds`（让路）⇒ 下游会「立刻重跑同一段」，
+     *     秒败走它会变成 3ms 一轮的高频空转，白烧 API；
+     *   · 普通失败计数 ⇒ 3 次即「连续失败 3 次跳过」，会让正常段落被永久拉黑
+     *     （本场第4章第 1~7 段正是这么没的）。
+     * 所以单开一条：**不计失败、不推进进度、下轮自然重试**。
+     */
+    private val preloadFakeErrIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** utteranceId -> 合成目标临时文件 */
     private val synthesisTargetFiles = ConcurrentHashMap<String, File>()
     /**
@@ -1049,7 +1096,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         override fun onStart(s: String?) {
             LogUtils.d(TAG, "onStart synthesis utteranceId:$s")
             // 11-16：首回调看门狗用（见 startedCallbacks 注释）
-            s?.let { startedCallbacks.add(it) }
+            s?.let {
+                startedCallbacks.add(it)
+                // 12-02 晚：记开始时刻，供 onError 识别「秒败假错误」（见 PRELOAD_FAKE_ERR_MS）
+                startedAtMs[it] = SystemClock.elapsedRealtime()
+            }
         }
 
         override fun onDone(s: String?) {
@@ -1058,6 +1109,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             AppLog.putDebug("TTS回调 onDone id=$s")
             s ?: return
             startedCallbacks.remove(s)
+            startedAtMs.remove(s)
             val targetFile = synthesisTargetFiles.remove(s)
             val completer = synthesisCompleters.remove(s)
             if (completer != null) {
@@ -1127,7 +1179,87 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             val failedTarget = synthesisTargetFiles.remove(utteranceId)
             val completer = synthesisCompleters.remove(utteranceId)
             val isPreloadUid = utteranceId?.startsWith("PRELOAD_") == true
+            // ===== 12-02 晚：**无条件诊断行**（临时，定位完删）=====
+            //
+            // 为什么要无条件打：本次（21:19–21:25 第4章）70 笔预热全部
+            // `onStart → 3ms → onError(-3)`、onDone **0 笔**，而 UTTS 侧
+            // 59 笔「获取成功 N KB」全都有音频。到底是
+            //   ① 音频已写进 tmp 却被 onError 丢掉（可用文件判据救回），还是
+            //   ② 框架快速失败、一个字节都没写（救不回，得从 UTTS 侧修），
+            // 只看这条日志的 exists/length 立刻能分叉，不必再靠反推。
+            if (isPreloadUid) {
+                AppLog.putDebug(
+                    "预热 onError 诊断：id=$utteranceId code=$errorCode " +
+                        "exists=${failedTarget?.exists() ?: false} " +
+                        "length=${runCatching { failedTarget?.length() }.getOrNull() ?: -1}B " +
+                        "started=${utteranceId in startedCallbacks}"
+                )
+            }
             if (completer != null) {
+                // ===== 12-02 晚：**「秒败」是框架补发的假错误，不是合成失败** =====
+                //
+                // ## 现场（12-02 21:19–21:25，第4章预热 70 笔）
+                // 每一笔都是这个形态：`onStart` →（1~30ms）→ `onError(-3)`，
+                // 且 onDone **0 笔**；而同一秒 UTTS 侧 `system_tts.log` 有
+                // 「获取成功：N KB / isPreload=true」——**音频真的合出来了**。
+                // 逐秒对照表里「UTTS 成功 1 / U阅 onError 1」成对出现 20+ 次。
+                //
+                // ## 为什么 -3 不是 UTTS 发的
+                // UTTS 走 `callback.error()` 时必伴随
+                // 「Synthesize Interrupted」或「Synthesize Crash Caught」落盘行，
+                // 整场 **0 条**；同时 UTTS 服务 21:19:32→21:25:24 未重启、
+                // 无引擎重建。⇒ 这个 -3 是 **Android 框架在 done() 之后补发**的，
+                // 成因是破窗用的 lastTtsCallback 引用——而预热笔刻意不写那个槽位
+                // （见 SystemTtsService 头注释），所以 UTTS 侧那句
+                // `if (lastTtsCallback == callback) lastTtsCallback = null`
+                // 对预热笔是空操作，框架仍握着旧引用 ⇒ 收尾补一个 -3。
+                //
+                // ## 判据为什么用「时长」
+                // 真合成失败不可能 3ms 就返回：一笔最短的标题段也要 0.9~1.5s
+                // （本场实测预热笔 0~4s）。故「onStart 后 < [PRELOAD_FAKE_ERR_MS] 就报错」
+                // 只可能是框架收尾噪声，不可能是引擎真失败。
+                // 这样既救回被误判的段，也不会把「真的慢失败」误当成功——
+                // 慢失败仍走下面的文件判据（文件没内容照样判失败）。
+                //
+                // ⚠️ 只对预热笔生效：播放笔的 -3 必须原样上报给重试链，
+                // 它还要靠 ensureNotAborted() 区分「自己掐的」与「真失败」。
+                val startedAt = startedAtMs.remove(utteranceId)
+                val fastMs = startedAt?.let { SystemClock.elapsedRealtime() - it }
+                val isFakeFastError = isPreloadUid && fastMs != null &&
+                    fastMs < PRELOAD_FAKE_ERR_MS
+                if (isFakeFastError) {
+                    // ===== 12-02 晚：秒败 = 框架收尾噪声，**不是这段文字合不出** =====
+                    //
+                    // ## 现场（21:19–21:25 第4章，70 笔全中）
+                    // 每笔 `onStart →(1~30ms)→ onError(-3)`，onDone 0 笔；
+                    // 而同一秒 UTTS 有「获取成功 N KB / isPreload」共 59 笔。
+                    // UTTS 走 error() 必落 Interrupted 行（整场 0 条）、服务未重启
+                    // ⇒ 这个 -3 是 **Android 框架在 done() 之后补发**的收尾噪声
+                    // （预热笔刻意不写 lastTtsCallback，UTTS 那句注销对它空操作）。
+                    //
+                    // ## 为什么不能登记 preloadYieldIds（让路通道）
+                    // 让路的语义是「不推进、**立刻重跑同一段**」。秒败走那条会变成
+                    // 「3ms 失败 → 立刻重提 → 又 3ms 失败」的高频空转：
+                    // 本场同段已被连提 3 次（21:23:02/06/09），再给「立刻重试」信号
+                    // 只会把 3 次变 30 次，白烧 API。
+                    //
+                    // ## 也不能按普通失败计（会触发「连续 3 次跳过」）
+                    // 第4章第 1~7 段就是这样被永久拉黑的——明明是框架噪声，
+                    // 却让正常段落背锅，之后再也不备，播放时只能现场合成。
+                    //
+                    // ## 采用：独立短命标记 + 下游按「不计失败」处理
+                    // 这里只登记 uid（拿不到章名/段号的上下文），
+                    // 由 preloadOneSegmentLocked 用 uid 查这个标记，
+                    // 走「不计失败、不推进、下轮自然重试」的既有语义。
+                    if (preloadFakeErrIds.size > 64) preloadFakeErrIds.clear()
+                    preloadFakeErrIds.add(utteranceId!!)
+                    AppLog.putDebug(
+                        "预热假错误（框架收尾 -3，${fastMs}ms）：框架噪声，不计真失败：" +
+                            "id=$utteranceId"
+                    )
+                    completer.complete(null)
+                    return
+                }
                 if (isPreloadUid && failedTarget != null &&
                     failedTarget.exists() && failedTarget.length() > MIN_VALID_AUDIO_BYTES
                 ) {
@@ -1151,6 +1283,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 return
             }
             startedCallbacks.remove(s)
+            startedAtMs.remove(s)
             synthesisTargetFiles.remove(s)
             val completer = synthesisCompleters.remove(s)
             completer?.complete(null)
@@ -2167,6 +2300,23 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         AppLog.putDebug("让路标记集超限已清空（可能存在未清理的出口）")
                     }
                     yieldedSegmentKeys.add(chapterTitle + "|" + index)
+                    return false
+                }
+                // ===== 12-02 晚：预热笔「秒败假错误」——不计失败、不推进、下轮自然重试 =====
+                //
+                // 与上一条让路的差别只在**重试时机**：让路是「播放让开就立刻重跑」，
+                // 而秒败是框架噪声，立刻重跑只会 3ms 一轮空转（本场同段已被连提 3 次）。
+                // 所以这里不登记 yieldedSegmentKeys（那条会让外层立刻重跑），
+                // 只按「本轮没备上」返回 false，让外层走它自己的轮次间隔。
+                // 但**必须**登记到 shell 那条「不计真失败」的通道，否则会累积到
+                // 「连续失败 3 次跳过」→ 正常段落被永久拉黑（本场第4章第 1~7 段）。
+                if (preloadFakeErrIds.remove(uid)) {
+                    AppLog.putDebug(
+                        "预热假错误收口：第${index + 1}段（框架收尾噪声，不计真失败，" +
+                            "下轮重试）"
+                    )
+                    if (shellSegmentKeys.size > 64) shellSegmentKeys.clear()
+                    shellSegmentKeys.add(chapterTitle + "|" + index)
                     return false
                 }
                 if (delivered != null && delivered.exists() && delivered.length() > 0) {
