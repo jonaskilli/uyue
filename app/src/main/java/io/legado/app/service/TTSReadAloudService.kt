@@ -98,6 +98,21 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private const val BUFFERED_COUNT_TTL_MS = 500L
 
         /**
+         * 12-03：跨章累加时，连续多少个「无段表且无记账」的章才停止往后扫。
+         *
+         * 原实现遇到第一个无段表的章就 `return`，理由是「预加载近到远顺序备，
+         * 没建表说明还没轮到」。但段表是**按需建**的，`countBufferedAhead` 又被
+         * 播放主链高频调用 ⇒ 它看到的「无段表」多半只是**建表还没轮到**。
+         * 真机 12-03 01:20–01:24：全程「中断=第15章无段表」、跨章恒 0，
+         * 而第15章 01:22:41 就建好表、01:23 已备 15 段。
+         *
+         * 现在改为「无表但有记账 ⇒ 照算并继续扫」，只有**连续 2 章**都无表无账才停：
+         * 1 章容忍漏建表（相邻章常见），2 章基本可确认备货前沿还没到这里，
+         * 兼顾不漏数和不白扫 400+ 次 stat。
+         */
+        private const val CROSS_EMPTY_STREAK_STOP = 2
+
+        /**
          * 11-22 21:4x：`缓冲上报诊断` 的**心跳**间隔（毫秒）。
          *
          * 诊断只在「内容变了」或「距上次 ≥ 5 秒」时落一行：预加载每 2 秒一笔、播放每段一笔，
@@ -141,6 +156,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          */
         private val preloadPreparedStore =
             java.util.concurrent.ConcurrentHashMap<Int, MutableSet<Int>>()
+
+        /**
+         * 12-03：`preloadPreparedStore` 的**单调版本号**，每新备上一段 +1。
+         *
+         * ## 为什么需要（用户实报「缓冲段数总感觉有误差」）
+         * `countBufferedAhead` 有 500ms 结果缓存，key 原本只有 `fromSeg|chapterTitle`——
+         * 不含「已备集合」。于是「同一播放位置 + 500ms 内新备上了几段」这个**最常见**的
+         * 情况会返回旧值：数字比实际已备少，而且同一秒内忽高忽低。
+         * 现场（12-03 01:23 第15章）缓冲数在 11/12/13 之间跳，整章记账数却在稳定上涨。
+         *
+         * 把本版本号拼进缓存 key 即可：有新备段落账 ⇒ key 变 ⇒ 立刻重算；
+         * 没有新段时仍命中缓存，保留原性能优化（跨章累加要 400+ 次 stat）。
+         *
+         * 只在 `preloadPreparedStore` 真正新增元素时自增；`clear()` / `remove()` 时
+         * 一并自增，保证「已备被清空」也能立刻反映到缓冲数上（否则清空后仍返回旧值）。
+         */
+        @Volatile
+        private var preparedEpoch: Long = 0L
 
         /**
          * 上一次预加载属于哪本书（bookUrl）——11-23 新增，用来按**书身份**判换书。
@@ -1381,7 +1414,32 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
             // 11-22 14:4x：同一段 500ms 内不重复全扫（成本见 bufferedCountCache 注释）。
             // 播放每推进一段起点就变，key 自然失效；这里只兜「同段被反复重报」。
-            val cacheKey = "$fromSeg|$chapterTitle"
+            //
+            // ===== 12-03（用户实报「缓冲段数总感觉有误差」）：key 必须带**已备版本号** =====
+            //
+            // ## 现场（12-03 01:23 第15章）
+            // 同一秒内缓冲数在 11/12/13 之间来回跳，而预加载「已备」行在稳定单调上涨：
+            // ```
+            // 01:23:12.056  缓冲数: 本章=11 记录14
+            // 01:23:14.705  缓冲数: 本章=12 记录15
+            // 01:23:17.589  缓冲数: 本章=11 记录15   ← 记录没变，数字却掉了
+            // ```
+            // 「记录数」是 `preloadPreparedStore` 的**整章**大小（只涨不跌），
+            // 缓冲数却是「从 fromSeg+1 往后」的窗口计数（本该只随播放推进单调变化）。
+            // 两者对不上只有一个解释：**返回的是 500ms 内的旧缓存值**。
+            //
+            // ## 为什么这是 12-03 才明显
+            // 缓存 key 是 `fromSeg|chapterTitle`，不含「已备集合」。
+            // 原来预热慢、500ms 内基本不会新备上段，缓存返回旧值和真值差别小；
+            // 12-03 开并发 + 按段掐之后预热产出变快（316 段/15 分钟），
+            // 500ms 内新备 1~2 段是常态 ⇒ 缓存把「少算的旧值」反复塞回去，
+            // 用户看到的就是「数字忽高忽低、对不上已备」。
+            //
+            // ## 修法
+            // key 里带上 `preloadPreparedStore` 的**本场累计版本号**（preparedEpoch）。
+            // 每次新备上一段就 +1，于是「有新段落账 ⇒ key 变 ⇒ 立刻重算」；
+            // 没有新段时仍走缓存，保留原性能优化（跨章累加要 400+ 次 stat）。
+            val cacheKey = "$fromSeg|$chapterTitle|${Companion.preparedEpoch}"
             bufferedCountCache?.let { c ->
                 if (c.key == cacheKey &&
                     SystemClock.elapsedRealtime() - c.at < BUFFERED_COUNT_TTL_MS
@@ -1508,6 +1566,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             var crossN = 0
             var crossDetail = ""
             var crossStop = "未进入"
+            // 12-03：连续多少章「无段表且无记账」才停止往后扫（见无表分支注释）
+            var emptyStreak = 0
             runCatching {
                 val book = ReadBook.book
                 val curIdx = ReadBook.durChapterIndex
@@ -1523,9 +1583,41 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 for (offset in 1..limit) {
                     val idx = curIdx + offset
                     val pre = preloadChapterCache[idx]
-                    if (pre == null) {          // 没建表 ⇒ 还没备到
-                        crossStop = "第${idx + 1}章无段表"
-                        return@runCatching
+                    if (pre == null) {          // 没建表
+                        // ===== 12-03（用户实报「缓冲总感觉有误差」）：无段表不能直接收工 =====
+                        //
+                        // ## 现场（12-03 01:20–01:24）
+                        // 每一行缓冲数都写着「中断=第15章无段表」，跨章恒 0；
+                        // 可同一场里第15章 01:22:41 就建好表、01:23 已备 15 段了。
+                        // 也就是说：**表还没建的那一刻起，跨章部分就一直被当成 0**。
+                        //
+                        // ## 为什么原来敢 `return`
+                        // 旧注释的假设是「预加载近到远顺序备，没建表说明还没轮到它」。
+                        // 但段表是**按需建**的（`builtTables` 只在轮函数扫到该章时才建），
+                        // 而 `countBufferedAhead` 被播放主链高频调用——
+                        // 它看到的「无段表」往往只是**建表还没轮到**，不是「还没备货」。
+                        // 更关键：记账（preloadPreparedStore）是**独立于段表**存的。
+                        // 表没建 ≠ 账上没有；此时直接 return 会把已有的账整段丢掉。
+                        //
+                        // ## 修法
+                        // 无段表时**不中断**，先按记账数把这一章算进去（账里有就直接数），
+                        // 再继续往后扫。真正的「后面都没货」由下一层判据兜：
+                        // 连续 `CROSS_EMPTY_STREAK_STOP` 个章「无表且无账」才收工，
+                        // 既不会漏掉账，也不会为了 10 个空章白扫 400+ 次 stat。
+                        val fallbackSet = Companion.preloadPreparedStore[idx]
+                        if (fallbackSet != null && fallbackSet.isNotEmpty()) {
+                            crossN += fallbackSet.size
+                            crossDetail += (if (crossDetail.isEmpty()) "" else ", ") +
+                                "第${idx + 1}章=${fallbackSet.size}(无表/记录${fallbackSet.size})"
+                            emptyStreak = 0
+                            continue
+                        }
+                        emptyStreak++
+                        if (emptyStreak >= CROSS_EMPTY_STREAK_STOP) {
+                            crossStop = "连续${emptyStreak}章无表无账"
+                            return@runCatching
+                        }
+                        continue
                     }
                     val segs = pre.segments
                     if (segs.isEmpty()) {
@@ -3874,6 +3966,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             preloadChapterCache.clear()
             preloadChapterRetryAt.clear()
             Companion.preloadPreparedStore.clear()
+            // 12-03：清账也要推进版本号——否则缓冲计数缓存会继续返回清空前的旧值
+            Companion.preparedEpoch++
             preloadSegmentFailCount.clear()
             preloadDesyncRounds.clear()
             preloadInterruptCount.clear()
@@ -3915,6 +4009,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             preloadChapterCache.remove(it)
             preloadChapterRetryAt.remove(it)
             Companion.preloadPreparedStore.remove(it)
+            Companion.preparedEpoch++
             preloadDesyncRounds.remove(it)
             // 11-27 顺手修既有笔误：原来 `remove(it)` 传的是**章号**而不是 key `k`，
             // 于是这些失败计数从来没被真正删掉（只会越积越多）。
@@ -4072,7 +4167,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
                 preloadChapterCache[idx] = built
                 // 11-23：段表重建后旧的分段口径可能已变，旧账不再可信，清掉重记。
-                Companion.preloadPreparedStore.remove(idx)
+                if (Companion.preloadPreparedStore.remove(idx) != null) {
+                    Companion.preparedEpoch++
+                }
                 built
             }
             val total = preloaded.segments.size
@@ -4523,9 +4620,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 引擎已回成功（下一行「已备」在涨）就是「这段能直接播」的充足证据：
                     // 真落盘改名失败时播放会改走 UTTS 的 synth_cache，照样能连听。
                     // 所以这里**只记账、不验文件**；文件扫描留在计数侧做兜底与对照。
-                    Companion.preloadPreparedStore
+                    //
+                    // 12-03：新增段落账时**必须**推进 preparedEpoch（见该字段注释）——
+                    // 否则 countBufferedAhead 的 500ms 缓存会继续返回「新段还没算进去」的旧值，
+                    // 表现为缓冲数在同一秒内忽高忽低、与「已备」行对不上。
+                    val storeForAdd = Companion.preloadPreparedStore
                         .getOrPut(idx) { java.util.Collections.synchronizedSet(mutableSetOf()) }
-                        .add(from)
+                    if (storeForAdd.add(from)) {
+                        Companion.preparedEpoch++
+                    }
                     // 11-28：**真备上一段就清零失配计数**。
                     // 失配闸的语义是「账本说齐了、磁盘却说没有」——
                     // 既然这一段真落了盘，就证明缓存键与写入侧是一致的，
