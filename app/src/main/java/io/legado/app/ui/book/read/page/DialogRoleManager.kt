@@ -378,6 +378,23 @@ object DialogRoleManager {
     // · 写盘前先备份 .bak（防呆），对齐失败的条目进 orphan 不删；
     // · RealignmentStatus.realignFailed / 开关关闭：静默跳过，行为与旧版完全一致；
     // · 全程在本函数已有的 IO 线程里执行，毫秒级，不碰朗读链路。
+    /**
+     * 旧 results 里「有效条目」数（有名字才算，空对象/缺 name 的不算）。
+     *
+     * 用途见 [realignCacheIfNeeded] 的「不许写成空」防线：用同一口径数新旧两侧，
+     * 才能判断这次重排是不是把有数据退化成了没数据。
+     */
+    private fun countValidResults(results: JSONObject?): Int {
+        if (results == null) return 0
+        var n = 0
+        val keys = results.keys()
+        while (keys.hasNext()) {
+            val obj = results.optJSONObject(keys.next()) ?: continue
+            if (obj.optString("name", "").trim().isNotEmpty()) n++
+        }
+        return n
+    }
+
     private fun realignCacheIfNeeded(textChapter: TextChapter, bookName: String) {
         if (!AppConfig.roleAnnotationRealignment) return
         val chapterTitle = textChapter.title
@@ -431,9 +448,55 @@ object DialogRoleManager {
         }
         if (!changed) return
 
+        // ===== 12-03：**绝不许把有数据的缓存写成空**（真机事故防线）=====
+        //
+        // ## 事故（《说好的豪门联姻…》第 32/36 章）
+        // 两章原本各有 31 / 23 条好标注，某次重排后主文件变成 `results:{}`（77~86B），
+        // 好数据只剩在 `.bak` 里——用户看到「这章标注全没了」。
+        //
+        // ## 为什么会走到这里
+        // 上面的 `changed` 判据只问「新结果与旧结果**不同**吗」，没问「新版是不是
+        // **退化成空**了」。当本章正文引号被替换规则改得面目全非、`buildRealignedResults`
+        // 把绝大部分条目判成孤儿/或这一轮正文几乎没解析出对话时，产出可能是极少量
+        // 甚至 0 条；只要键集与旧的不同，`changed` 就为 true，于是**照写空盘**。
+        //
+        // ## 防线：结果从「有」变「无」一律拒绝写
+        // 旧缓存有 N 条有效条目，而重排产出为 0 条 ⇒ 这是明确的退化，不是重排。
+        // 直接放弃写盘并留日志（原缓存完整保留，用户顶多看到旧序号错位——
+        // 那远好过整章标注消失）。「宁旧勿错」是这套重排模块从 11-21 起就定的原则，
+        // 这里把它落到最后一道闸上。
+        val oldValidCount = countValidResults(oldResults)
+        if (oldValidCount > 0 && realigned.results.length() == 0) {
+            AppLog.put(
+                "缓存重排已拒绝：旧 ${oldValidCount} 条 → 新 0 条（疑似正文引号解析退化），" +
+                    "保留原缓存不写盘：${chapterTitle.take(20)}"
+            )
+            return
+        }
+
         try {
             val bak = File(file.parentFile, file.name + ".bak")
-            if (!bak.exists()) runCatching { file.copyTo(bak, overwrite = false) }
+            // ===== 12-03：备份只在「现有备份比当前文件更有内容」时才覆盖 =====
+            //
+            // 旧逻辑 `if (!bak.exists()) copy(...)` —— .bak 一旦生成**永不更新**，
+            // 于是它可能停留在很久以前的状态（甚至是个空壳版本），真出事故时
+            // 拿它恢复不到最近的正确数据。
+            //
+            // 新口径：当前主文件有有效条目、且（无备份 或 备份条目更少）才写备份。
+            // 这样 .bak 始终是「最近一次有内容」的快照，不会用更差的内容覆盖好备份。
+            runCatching {
+                val curValid = countValidResults(json.optJSONObject("results"))
+                val bakValid = if (bak.isFile) {
+                    countValidResults(
+                        runCatching {
+                            JSONObject(bak.readText()).optJSONObject("results")
+                        }.getOrNull()
+                    )
+                } else -1
+                if (curValid > 0 && curValid > bakValid) {
+                    file.copyTo(bak, overwrite = true)
+                }
+            }
             json.put("results", realigned.results)
             file.writeText(json.toString(2))
             AppLog.put("缓存重排: 《${bookName}》${chapterTitle.take(12)} → 新${realigned.mappedCount}条"
