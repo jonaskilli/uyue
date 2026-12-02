@@ -154,6 +154,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * ok=true（引擎回了音频）就是「这段能直接播」的证据——真落盘改名失败时，
          * 播放会改走 UTTS 的 synth_cache，照样连听。文件扫描只留作计数侧兜底与对照。
          */
+        /**
+         * 12-03：预热笔 uid 的进程内自增序号。
+         *
+         * 为什么必须有：uid 原本只由 `System.currentTimeMillis()` 生成，
+         * 双 lane 并发时**同毫秒提交两笔就会撞同一个 uid**（真机日志实证
+         * `PRELOAD_1796231454249` / `PRELOAD_1796232211122` 各有 2 次 onStart）。
+         * 撞 uid 后 `synthesisCompleters[uid]` 后者覆盖前者，前一笔 completer
+         * 无人引用、只能干等 120~300s 超时，且 onDone 会出现「A 的 done 了结 B」。
+         *
+         * AtomicLong 而非 Int：提交点可能被多线程并发调用（双 lane），
+         * 普通自增存在竞态，撞号概率虽低但不是零。
+         */
+        private val PRELOAD_UID_SEQ = java.util.concurrent.atomic.AtomicLong(0L)
+
         private val preloadPreparedStore =
             java.util.concurrent.ConcurrentHashMap<Int, MutableSet<Int>>()
 
@@ -1428,6 +1442,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 缓冲数却是「从 fromSeg+1 往后」的窗口计数（本该只随播放推进单调变化）。
             // 两者对不上只有一个解释：**返回的是 500ms 内的旧缓存值**。
             //
+            // ⚠️ 12-03 独立复核后的**诚实修正**（写在这里防下次误判）：
+            // 上面那段「缓存旧值」的推断**证据不足**。原因是——
+            // 缓存命中时**根本不打日志**（`bufferedCountCache` 命中直接 return），
+            // 所以日志里所有可见的「变化」都是**重算结果**，我无法从日志证明
+            // 「缓存返回旧值」发生过几次。复核给的量化也支持这点：
+            // 同章相邻变化中「<500ms 且数值变化」只有 88 次，而「≥500ms」有 311 次
+            // ⇒ 多数抖动发生在缓存**过期之后**，属真实重算，不是缓存串值。
+            //
+            // 结论：**本改动逻辑正确（缓存 key 不含已备集合确实是缺陷），但收益大概率很小，
+            // 用户感知到的「误差」主要应由另一处解释——即下面那个「跨章无段表提前收工」**。
+            // 保留本改动（对齐正确性、成本为零），但**不要**把它当成主修复。
+            //
             // ## 为什么这是 12-03 才明显
             // 缓存 key 是 `fromSeg|chapterTitle`，不含「已备集合」。
             // 原来预热慢、500ms 内基本不会新备上段，缓存返回旧值和真值差别小；
@@ -2341,8 +2367,26 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         //
         // 修法：tmp 落到 ttsFolderPath（同目录、同卷），rename 退化为纯改名。
         // 文件名加 preload_ 前缀 + 时间戳，与 .tmp 后缀区分，不混入播放侧收编扫描。
-        val tmp = File(ttsFolderPath, "preload_${System.currentTimeMillis()}.wav")
-        val uid = "PRELOAD_${System.currentTimeMillis()}"
+        // ===== 12-03（独立复核揪出）：uid **必须**带自增序号，否则同毫秒两笔撞车 =====
+        //
+        // ## 现场（12-03 01:09 场日志实证）
+        // `PRELOAD_1796231454249` 与 `PRELOAD_1796232211122` 各有 **2 次 onStart**——
+        // 同毫秒提交两笔预热（双 lane 并发时概率不低），uid 完全相同。
+        //
+        // ## 危害链
+        // `synthesisCompleters[uid] = completer` 后者覆盖前者 ⇒
+        //   · 前一笔的 completer 从此**无人引用**，只能干等超时（默认 120s、上限 300s）；
+        //   · 框架回调 `onDone(uid)` 只了结 map 里**存活的那个** ⇒
+        //     「A 的 done 去了结 B」，A 永远等不到、B 拿到 A 的文件。
+        // 实证：第15章第22段 01:23:30.820 提交，直到 01:24:29.874 才「被播放打断」，
+        // 中间 59 秒纯等待；第14/22 段在已备列表里缺失。
+        //
+        // ## 修法
+        // 时间戳后加进程内自增序号，同毫秒也不会重（AtomicLong 保证并发安全）。
+        // 保留时间戳前缀：便于从日志直接看出新旧，且与 `PRELOAD_` 前缀判据不冲突。
+        val uidSeq = Companion.PRELOAD_UID_SEQ.getAndIncrement()
+        val uid = "PRELOAD_${System.currentTimeMillis()}_$uidSeq"
+        val tmp = File(ttsFolderPath, "preload_${System.currentTimeMillis()}_$uidSeq.wav")
         // 借用主合成链的完成回调机制：onDone 会 complete(目标文件)、onError 会 complete(null)。
         // ⚠️ 类型必须与 synthesisCompleters 声明的 CompletableDeferred<File?> 一致（CI 实锤过一次）。
         val completer = CompletableDeferred<File?>()
