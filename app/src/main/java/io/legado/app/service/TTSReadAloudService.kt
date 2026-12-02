@@ -1091,7 +1091,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     preloadYieldIds.add(utteranceId)
                 }
             }
-            // ===== 12-02 晚：**已落盘的音频不能被 onError 丢掉** =====
+            // ===== 12-02 晚：**预热笔已落盘的音频不能被 onError 丢掉** =====
             //
             // ## 现场（12-02 21:19–21:25 场，第4章预热）
             // UTTS 侧 `isPreload=true` 且带 `获取成功：N KB` 的行 **59 笔**（音频真产出了），
@@ -1102,25 +1102,37 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // ## 根因
             // 旧写法在这里无条件 `complete(null)`，把**已经写好并存在的目标文件**丢掉：
             //   · 预热走 `synthesizeToFile`，音频是边合成边写文件的，
-            //     在 onError 到达时文件往往已经完整（后续 `synthesisTargetFiles` 被 remove 后
+            //     在 onError 到达时文件往往已经完整（`synthesisTargetFiles` 被 remove 后
             //     文件仍在磁盘上，只是引用丢了 ⇒ 永远没人统计它）；
             //   · onDone 那侧本来就有「文件存在且有内容才算成功」的判据（见上），
             //     onError 这侧却没有——**同一个事实，两条回调两种判法**。
             //
-            // ## 处置
-            // 判据与 onDone **逐字对齐**：目标文件存在且非空 ⇒ 当成功交付；
-            // 否则才是真失败（complete(null)）。
-            // 这样即使上游仍回 -3（UTTS 侧收尾噪声 / 预热笔回调被关），
-            // 只要音频真落盘了，这一段就照样算「已备」——不谎报、也不白丢。
+            // ## ⚠️ 只对预热笔（PRELOAD_）生效，播放路径一个字不动
+            // 播放侧 `doSynthesizeText` 拿到 null 后会先调 `ensureNotAborted()` 判代次
+            // （跳段/停止时 abortGeneration 已变 ⇒ 抛取消），再把文件交给
+            // `isValidAudioFile` 与 `renameTo(cacheFile)`。若让播放笔也「有文件就算成功」，
+            // 就会**跳过代次检查** ⇒ 用户跳段后可能播出旧段。故此处显式限定预热 ID 前缀：
+            // 预热笔没有代次语义（它只看「音频有没有落盘」），修复只对它成立。
             //
-            // ⚠️ 不改变错误码语义：`preloadYieldIds` 等让路登记仍在上面的 if 里照旧执行，
-            //    本处只修正「交付物判定」，不碰「本轮算不算让路/失败」的账。
+            // ## ⚠️ 这里只做轻量 stat，不做 MediaMetadataRetriever 解析
+            // 本方法是 framework 的 UtteranceProgressListener 回调，跑在回调线程上；
+            // `isValidAudioFile` 内部是同步 IO（MediaMetadataRetriever.setDataSource），
+            // 在这里调用会阻塞回调线程。
+            // 而且**下游本来就有完整校验链**，不需要重复：
+            //   preloadOneSegmentLocked 拿到文件后依次判
+            //   `length() > MIN_VALID_AUDIO_BYTES` → `isValidAudioFile` → 收编 → 复查磁盘，
+            //   任一步不过就判失败、不记已备。
+            // 所以这里只把「文件存在且大于裸 WAV 头」这个轻量事实交出去，
+            // 半截音频/空壳/无效音频全部由下游那串判据挡掉——**不会**把残片记成已备。
             val failedTarget = synthesisTargetFiles.remove(utteranceId)
             val completer = synthesisCompleters.remove(utteranceId)
+            val isPreloadUid = utteranceId?.startsWith("PRELOAD_") == true
             if (completer != null) {
-                if (failedTarget != null && failedTarget.exists() && failedTarget.length() > 0) {
+                if (isPreloadUid && failedTarget != null &&
+                    failedTarget.exists() && failedTarget.length() > MIN_VALID_AUDIO_BYTES
+                ) {
                     AppLog.putDebug(
-                        "预热回调错误但音频已落盘，按成功交付：" +
+                        "预热回调错误但目标文件已落盘，交下游校验：" +
                             "id=$utteranceId code=$errorCode ${failedTarget.length()}B"
                     )
                     completer.complete(failedTarget)
