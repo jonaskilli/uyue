@@ -1091,9 +1091,43 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     preloadYieldIds.add(utteranceId)
                 }
             }
-            synthesisTargetFiles.remove(utteranceId)
+            // ===== 12-02 晚：**已落盘的音频不能被 onError 丢掉** =====
+            //
+            // ## 现场（12-02 21:19–21:25 场，第4章预热）
+            // UTTS 侧 `isPreload=true` 且带 `获取成功：N KB` 的行 **59 笔**（音频真产出了），
+            // 而 U阅 侧同一个 `PRELOAD_xxx` 先 onStart、紧接着 onError(-3)，共 70 对；
+            // 同期「预加载返回空壳音频 / 校验不通过 / 收编」三种日志**全为 0 条**
+            // ⇒ 代码从没走到 `delivered != null` 分支 ⇒ delivered 恒为 null。
+            //
+            // ## 根因
+            // 旧写法在这里无条件 `complete(null)`，把**已经写好并存在的目标文件**丢掉：
+            //   · 预热走 `synthesizeToFile`，音频是边合成边写文件的，
+            //     在 onError 到达时文件往往已经完整（后续 `synthesisTargetFiles` 被 remove 后
+            //     文件仍在磁盘上，只是引用丢了 ⇒ 永远没人统计它）；
+            //   · onDone 那侧本来就有「文件存在且有内容才算成功」的判据（见上），
+            //     onError 这侧却没有——**同一个事实，两条回调两种判法**。
+            //
+            // ## 处置
+            // 判据与 onDone **逐字对齐**：目标文件存在且非空 ⇒ 当成功交付；
+            // 否则才是真失败（complete(null)）。
+            // 这样即使上游仍回 -3（UTTS 侧收尾噪声 / 预热笔回调被关），
+            // 只要音频真落盘了，这一段就照样算「已备」——不谎报、也不白丢。
+            //
+            // ⚠️ 不改变错误码语义：`preloadYieldIds` 等让路登记仍在上面的 if 里照旧执行，
+            //    本处只修正「交付物判定」，不碰「本轮算不算让路/失败」的账。
+            val failedTarget = synthesisTargetFiles.remove(utteranceId)
             val completer = synthesisCompleters.remove(utteranceId)
-            completer?.complete(null)
+            if (completer != null) {
+                if (failedTarget != null && failedTarget.exists() && failedTarget.length() > 0) {
+                    AppLog.putDebug(
+                        "预热回调错误但音频已落盘，按成功交付：" +
+                            "id=$utteranceId code=$errorCode ${failedTarget.length()}B"
+                    )
+                    completer.complete(failedTarget)
+                } else {
+                    completer.complete(null)
+                }
+            }
         }
 
         @Deprecated("Deprecated in Java")
@@ -2250,6 +2284,21 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     }
                     true
                 } else {
+                    // ===== 12-02 晚：**这个分支以前一个字都不打，故障藏了两轮** =====
+                    //
+                    // 现场（21:19–21:25）：84 笔预热返回 false，可「空壳/校验/收编」三种
+                    // 日志全 0 条 ⇒ 全是从这里出去的，日志里查不到任何痕迹。
+                    // 排查只能靠「三种日志都没出现」反推，等于凭空猜。
+                    //
+                    // 这里的语义是「引擎没交回文件」，成因至少三种，处置各不相同：
+                    //   · 让路（合成器忙）——已在上面 yielded 分支分流，走不到这里；
+                    //   · 回调报错但音频其实已落盘——本次已在 onError 侧按文件判据接住；
+                    //   · 真失败（超时/网络/插件错）——该计失败、该退避、连续 3 次跳过。
+                    // 打了这行才能把三者分开，否则下次还得靠反推。
+                    AppLog.putDebug(
+                        "预热未交付音频（无文件回调）：第${index + 1}段 " +
+                            "text=${rawText.take(12)} —— 判失败，不记已备"
+                    )
                     false
                 }
             }
