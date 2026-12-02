@@ -2473,6 +2473,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         } finally {
             synthesisCompleters.remove(uid)
             synthesisTargetFiles.remove(uid)
+            // 12-02 晚：秒败标记必须无条件清。它由 onError 登记、在 try 内消费；
+            // 若本函数在消费前就异常/取消退出（服务停止、协程取消），
+            // 残留会让下一次同 uid 的请求被误判——虽然 uid 带时间戳不会复用，
+            // 但集合会只涨不落。这里与上面两个 Map 同处清理，保证不留垃圾。
+            preloadFakeErrIds.remove(uid)
+            startedAtMs.remove(uid)
             // 11-21 20:5x：收编成功时 tmp 已改名走人（delete 无害）；失败/超时/被打断
             // 时照旧清理半截文件，不留垃圾。
             runCatching { tmp.delete() }
