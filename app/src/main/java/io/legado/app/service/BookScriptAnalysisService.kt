@@ -152,6 +152,32 @@ class BookScriptAnalysisService : BaseService() {
             }.getOrNull()
         }
 
+        /**
+         * 统计「真正分析出结果」的章数。
+         *
+         * ===== 12-03（用户报「目录上提示已分析，正文却一个标注都没有」）=====
+         *
+         * ## 旧实现只数文件个数，不算内容
+         * 原来直接 `dir.listFiles { 是json }` 取 size。问题在于**空壳文件也算一个**：
+         * `ensureChapterCacheMeta()` 在真正跑 AI 之前就会先建档落盘（写 title +
+         * totalDialogs + 空 results），用户中断分析后这些空壳留在磁盘上，于是：
+         *
+         * ```
+         * {"title":"第39章 悔不当初","totalDialogs":17,"results":{}}
+         * ```
+         * 17 句对话、0 条标注 —— 界面却计入「已分析」，用户在目录上看到
+         * 「已分析 N/M 章」，翻进去一个标注都没有。
+         *
+         * 真机实证（《说好的豪门联姻…》47 章，12-02 21:59 之后中断）：
+         * 第 29~47 章共 17 章全是这种空壳，旧口径把它们全算成已分析。
+         *
+         * ## 新判据：results 至少有一条，才算这章分析过
+         * 只多读一个小 JSON（这些文件通常几 KB，最多几十个），换「提示与内容一致」。
+         * 解析失败同样不计入 —— 坏文件不是「已分析」。
+         *
+         * ⚠️ 不要改成「results 条数 >= totalDialogs」：AI 对路人对话可能合理地
+         * 只标一部分，那条判据会把正常章误判成未分析。只用「非空」这一条硬判据。
+         */
         private fun countAnalyzedChapterFiles(book: Book, total: Int): Int {
             val dir = AiCacheFileUtil.getBookDirByName(book.name)
             val files = runCatching {
@@ -161,7 +187,13 @@ class BookScriptAnalysisService : BaseService() {
                             && !file.name.endsWith(".tmp", ignoreCase = true)
                 }
             }.getOrNull()
-            return (files?.size ?: 0).coerceIn(0, total)
+            val analyzed = files?.count { file ->
+                runCatching {
+                    val results = JSONObject(file.readText()).optJSONObject("results")
+                    results != null && results.length() > 0
+                }.getOrDefault(false)
+            } ?: 0
+            return analyzed.coerceIn(0, total)
         }
 
         suspend fun refreshAnalyzedCount(book: Book?) = withContext(Dispatchers.IO) {
@@ -397,8 +429,17 @@ class BookScriptAnalysisService : BaseService() {
             val window = buildChapterWindow(book, idx, total, clean)
             val currentSpan = window.spans.firstOrNull { it.chapterIndex == idx }
                 ?: continue
-            val newMetaFiles = ensureChapterCacheMeta(currentSpan)
-            bumpAnalyzedChapterCount(book.name, newMetaFiles)
+            // ===== 12-03：建档**不再**计入「已分析」 =====
+            //
+            // 旧代码在这里 `bumpAnalyzedChapterCount(book.name, ensureChapterCacheMeta(...))`
+            // ——只要新建了空壳文件就把进度 +1。于是中途中断时，界面已经上报
+            // 「已分析 N 章」，而盘上是 N 个 `results:{}` 的空壳，正文零标注
+            //（用户报「目录提示已分析，正文却什么都没标」）。
+            //
+            // 现在：建档只是打地基，**必须等真分析出条数才计**。计数改由
+            // [writeChapterPatches] 在写入真实结果后按「本章从 0 条变非空」推进。
+            // 返回值仍用于「本次新建了几个文件」的日志/统计，不再喂进度。
+            ensureChapterCacheMeta(currentSpan)
 
             if (currentSpan.dialogueCount == 0) {
                 progressIndex = idx + 1
@@ -851,7 +892,15 @@ class BookScriptAnalysisService : BaseService() {
             recordsSnapshot = merged
             writeRecords(merged, analysisObj, analysisJson)        }
         val newFiles = writeChapterPatches(outcome.chapterPatches)
-        bumpAnalyzedChapterCount(analysisObj.optString("bookName"), newFiles)
+        // ===== 12-03：不再按「写盘文件数」推进进度 =====
+        //
+        // 旧代码这里是 `bumpAnalyzedChapterCount(bookName, newFiles)` —— newFiles 是
+        // 「本次新建了几个 json」，与「这章有没有真标注」无关。空壳建档也算新建，
+        // 于是进度虚涨（用户报「目录显示已分析，正文零标注」）。
+        //
+        // 正确口径已移到 [writeChapterPatches] 内部：只有「本章此前 0 条 → 现在有内容」
+        // 才 +1。newFiles 仅用于日志，不再喂进度。
+        AppLog.putDebug("全书分析: 本章写入 ${newFiles} 个新文件")
     }
 
     private suspend fun evalString(expr: String, values: Map<String, Any?>): String? =
@@ -919,6 +968,11 @@ class BookScriptAnalysisService : BaseService() {
     private fun writeChapterPatches(patches: List<ChapterPatch>): Int {
         var created = 0
         patches.forEach { patch ->
+            // ===== 12-03（用户令「没分析好就不该生成文件」）=====
+            // 本次补丁里一条结果都没有 ⇒ 这章没分析出东西，**不写文件**。
+            // 旧代码会照写一个 results:{} 的空壳，磁盘上留一堆 77~86B 空文件，
+            // 界面又把它当成「已分析」。空手而归就什么都别落。
+            if (patch.results.length() == 0) return@forEach
             val file = File(patch.path)
             val existed = file.isFile
             val obj = runCatching {
@@ -928,11 +982,21 @@ class BookScriptAnalysisService : BaseService() {
             obj.put("totalDialogs", patch.totalDialogs)
             val results = obj.optJSONObject("results")
                 ?: JSONObject().also { obj.put("results", it) }
+            // 12-03：记下本次写入前是否已有结果，用于「本章首次产出真结果」的计数判定
+            val hadResultsBefore = results.length() > 0
             for (key in patch.results.keys()) {
                 results.put(key, patch.results.getJSONObject(key))
             }
             writeChapterCacheObject(file, obj)
             if (!existed) created++
+            // ===== 12-03：进度只在**真正产出标注**时推进 =====
+            //
+            // 与建档处配对：建档不再计「已分析」，这里补上正确口径——
+            // 本章此前 0 条、本次写入后有内容，才算这一章从「未分析」变成「已分析」。
+            // 已有结果的章重复分析不重复计数。
+            if (!hadResultsBefore && results.length() > 0) {
+                bumpAnalyzedChapterCount(ReadBook.book?.name ?: "", 1)
+            }
             // 11-21 20:3x（用户令「角色分析完立马显示标记」）：分析把正在读的
             // 那一章缓存写盘后立即通知重挂——此前要等翻页/切章才显示。
             // notifyCacheWritten 自带 300ms 防抖与「仅当前章」过滤，零成本旁路。
@@ -943,17 +1007,43 @@ class BookScriptAnalysisService : BaseService() {
         return created
     }
 
+    /**
+     * 为本章预建缓存骨架（title / totalDialogs）。
+     *
+     * ===== 12-03（用户令「没分析好就不该生成文件」）=====
+     *
+     * ## 旧行为：无条件建空壳
+     * 以前每进一章都先写一个 `{"title":…,"totalDialogs":N,"results":{}}` 落盘，
+     * 然后才跑 AI。中途中断/失败时这些空壳就永久留在磁盘上：
+     *   · 界面把「有 json 文件」当成「已分析」（旧 countAnalyzedChapterFiles 口径），
+     *     用户在目录看到「已分析 N 章」，翻进去正文零标注；
+     *   · 目录里躺着一堆 77~86 字节的空文件，看不出是没分析还是分析失败。
+     * 真机实证：《说好的豪门联姻…》第 29~47 章共 17 章全是这种空壳。
+     *
+     * ## 新行为：只在「本来就有内容」时补元数据，否则不建文件
+     *   · 文件已存在且 results 非空 → 只更新 title/totalDialogs（保证元数据新）；
+     *   · 文件不存在或结果为空 → **什么都不写**，等 [writeChapterPatches]
+     *     真正落标注时再一次性建文件。
+     *
+     * ## 为什么骨架不是必须的
+     * [writeChapterPatches] 落盘时会自己 `obj.put("title"/"totalDialogs")` 再写，
+     * 不依赖这个骨架。"先建空文件"没有任何下游依赖，纯粹是历史遗留。
+     *
+     * ⚠️ 返回值语义保留（「本次是否新建了文件」），但现在恒为 0 —— 本函数不再新建
+     * 任何文件。保留签名是为了不动调用方与统计口径。
+     */
+    @Suppress("UNUSED_PARAMETER")
     private fun ensureChapterCacheMeta(span: ChapterSpan): Int {
         val file = File(span.cachePath)
-        val existed = file.isFile
-        val obj = runCatching {
-            if (file.isFile) JSONObject(file.readText()) else JSONObject()
-        }.getOrDefault(JSONObject())
+        // 只处理「已有真实结果」的文件：补元数据，不新建
+        if (!file.isFile) return 0
+        val obj = runCatching { JSONObject(file.readText()) }.getOrNull() ?: return 0
+        val results = obj.optJSONObject("results") ?: return 0
+        if (results.length() == 0) return 0
         obj.put("title", span.title)
         obj.put("totalDialogs", span.dialogueCount)
-        if (!obj.has("results")) obj.put("results", JSONObject())
         writeChapterCacheObject(file, obj)
-        return if (existed) 0 else 1
+        return 0
     }
 
     /**
