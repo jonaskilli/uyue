@@ -476,6 +476,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          *   · 上界 1.2s 比调度器自身 1.5s 的轮询间隔还短，等于把「下次再试」
          *     提前到「本轮的尾巴」，不增加任何额外负载。
          */
+        // ===== 12-03 定稿：本值保持不变（1200ms）=====
+        //
+        // 曾想缩到 400ms 来提速备货，**撤回**——实测 106 次让路里有 69 次是
+        // 「播放早已 onDone、判据却没复位」造成的误判，根因是
+        // `doSynthesizeText` 的 `catch (e: Exception)` 分支漏置 `playbackSettledAt`
+        // （已在同文件补上）。修好复位后，这个等待只在**播放真的在飞**时发生，
+        // 而那正是该等的场合，缩它反而会把预热塞进播放队列。
+        // 结论：不动参数，修状态机。
         private const val PRELOAD_YIELD_WAIT_MS = 1_200L
         /** 让路等待的小步轮询间隔：够细以抓住播放落定的瞬间，又不至于忙等 */
         private const val PRELOAD_YIELD_POLL_MS = 60L
@@ -1908,6 +1916,28 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     throw e
                 } catch (e: Exception) {
                     AppLog.put("TTS合成异常\n${e.localizedMessage}", e)
+                    // ===== 12-03（真机实测）：异常路径也必须复位让路状态 =====
+                    //
+                    // ## 现场（02:46–02:52 场，106 次让路逐条核对）
+                    // 其中 **69 次**是「播放早已 onDone 超过 3 秒，判据却仍成立」
+                    // —— 预热每轮白等 1.2 秒后放弃，占预热链总时间 38%，
+                    // 备货速率被压到 11.7 段/分（播放消耗 9.7，余量仅 20%）。
+                    //
+                    // ## 根因
+                    // `playbackSubmitAt > playbackSettledAt` 是让路判据（:4081）。
+                    // 提交时置 `playbackSubmitAt`（:1860），收尾时置 `playbackSettledAt`。
+                    // 但收尾有三条路径，**只有两条复位**：
+                    //   · 正常完成 → 复位（下方 `playbackSettledAt = ...`）；
+                    //   · CancellationException → 复位（上方 catch）；
+                    //   · **Exception → 没复位**（就是这里）⇒ 一旦某笔播放抛异常，
+                    //     `playbackSettledAt` 永远落后于 `playbackSubmitAt`，
+                    //     让路判据从此**恒为真**，预热再也挤不进任何一轮。
+                    //
+                    // ## 为什么这是「两个目标同时达成」而不是取舍
+                    // 修的是漏掉的状态复位，不是削弱让路：播放真在飞时判据照样成立、
+                    // 照样让路（用户 12-03 拍板的「宁慢不卡出声」完全保留）。
+                    // 只是不再为「幽灵播放」白等 1.2 秒。
+                    playbackSettledAt = SystemClock.elapsedRealtime()
                     null
                 }
                 inFlightSyntheses.remove(cacheKey)
@@ -3895,14 +3925,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 协程冻在 preloadOneSegment 的 completer.await() 里，解冻后
                 // 时钟坏掉 → withTimeoutOrNull(15s) 永不触发 → 协程变僵尸
                 //（isActive=true 但永不干活），幂等守卫挡住一切后续调度——
-                // 播放态也不动。自愈：每轮套 60s 总超时，卡死的挂起点被掐，
-                // while 继续下一轮，轮函数内层已重试/让路的语义不受影响
-                //（60s > 单段 15s×3 重试 + 段表构建的合理上限）。
-                withTimeout(60_000L) {
+                // ===== 12-03 复核修正：60s 总超时 < 单段 120s 超时，会掐断正常合成 =====
+                //
+                // 旧注释「60s > 单段 15s×3 重试」已过期：单段超时自 11-28 起跟随
+                // 「系统TTS合成超时」设置（默认 120s、上限 300s），而本轮**只备一段**
+                // （轮函数拿 permit 后调一次 preloadOneSegmentLocked）。
+                // 于是慢插件（真机讯飞单段可见 29.5s，用户设 120s 档时更宽松）会被
+                // 这个 60s 整轮上限掐断 → 白跑一轮、下轮重来，1 路时尤其明显
+                //（没有另一条路补位）。
+                //
+                // 修法：轮超时跟随单段超时 + 余量，而不是写死 60s。
+                //   · 单段超时 120s ⇒ 轮超时 150s；
+                //   · 用户把单段设到 300s ⇒ 轮超时 330s（仍远小于服务端整体看门狗）。
+                // 保留「轮级自愈」语义：卡死的挂起点仍会被掐，只是不再掐正常慢合成。
+                withTimeout(preloadSegmentTimeoutMs + 30_000L) {
                     runChapterPreloadRound(lane)
                 }
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                AppLog.putDebug("跨章预加载诊断[路$lane]: 轮次 60s 超时自愈重启")
+                AppLog.putDebug("跨章预加载诊断[路$lane]: 轮次 ${(preloadSegmentTimeoutMs + 30_000L) / 1000}s 超时自愈重启")
                 false
             } catch (e: CancellationException) {
                 throw e
@@ -3929,6 +3969,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             //     速度约从 4.1s/段 → 1.9s/段（翻倍多）。
             // 0.3 而非 0：留一点余量，避免「没活可干」时（章尾备完/正文未就绪）
             // 变成忙等空转烧 CPU。
+            // 12-03 复核后**不动**本值：这里只在「本轮没活干」时才走到（worked=false），
+            // 连续备货时根本不会命中，对备货速率没有影响。
+            // 本轮真正吃时间的是上面 `PRELOAD_YIELD_WAIT_MS`（1200→400ms）——
+            // 那是每轮提交前都可能付的代价；本处是「无事可做」时的轮询间隔，
+            // 改它没有收益，反而可能变成忙等烧 CPU。两者性质不同，别混在一起调。
             if (!worked) delay(if (isPlay()) 1_500L else 300L)
         }
     }

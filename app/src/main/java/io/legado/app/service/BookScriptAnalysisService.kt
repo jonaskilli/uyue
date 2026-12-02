@@ -179,6 +179,30 @@ class BookScriptAnalysisService : BaseService() {
          * ⚠️ 不要改成「results 条数 >= totalDialogs」：AI 对路人对话可能合理地
          * 只标一部分，那条判据会把正常章误判成未分析。只用「非空」这一条硬判据。
          */
+        /**
+         * 这章是否**真的标注了正文对话**。
+         *
+         * ===== 12-03 复核补充：序号 "0" 不算正文标注 =====
+         * 脚本会把「章节标题那对引号」写成 results["0"]（见 buildChapterPatches：
+         * `if (pair.isChapterTitle) titlePatch.results.put("0", …)`），它不占正文序号。
+         * 所以 `results.length() > 0` 会把「只有标题键、正文一条没标」的章也算成已分析
+         * ⇒ 小范围复现「目录说已分析、正文没标注」。
+         *
+         * 判据：**存在任一非 "0" 的键**才算。空对象、只有 "0" 都不算。
+         *
+         * ⚠️ 不要扩展到「条数 >= totalDialogs」：AI 对路人对话会合理地少标，
+         * 那条会把正常章误判成未分析。
+         */
+        private fun hasRealDialogResults(results: JSONObject?): Boolean {
+            if (results == null || results.length() == 0) return false
+            val keys = results.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k != "0") return true
+            }
+            return false
+        }
+
         private fun countAnalyzedChapterFiles(book: Book, total: Int): Int {
             val dir = AiCacheFileUtil.getBookDirByName(book.name)
             val files = runCatching {
@@ -190,8 +214,7 @@ class BookScriptAnalysisService : BaseService() {
             }.getOrNull()
             val analyzed = files?.count { file ->
                 runCatching {
-                    val results = JSONObject(file.readText()).optJSONObject("results")
-                    results != null && results.length() > 0
+                    hasRealDialogResults(JSONObject(file.readText()).optJSONObject("results"))
                 }.getOrDefault(false)
             } ?: 0
             return analyzed.coerceIn(0, total)
@@ -916,7 +939,10 @@ class BookScriptAnalysisService : BaseService() {
             recordsSnapshot = merged
             writeRecords(merged, analysisObj, analysisJson)
         }
-        val newFiles = writeChapterPatches(outcome.chapterPatches)
+        val newFiles = writeChapterPatches(
+            outcome.chapterPatches,
+            analysisObj.optString("bookName")
+        )
         // ===== 12-03：不再按「写盘文件数」推进进度 =====
         //
         // 旧代码这里是 `bumpAnalyzedChapterCount(bookName, newFiles)` —— newFiles 是
@@ -991,7 +1017,7 @@ class BookScriptAnalysisService : BaseService() {
         writeAtomic(File(target), merged)
     }
 
-    private fun writeChapterPatches(patches: List<ChapterPatch>): Int {
+    private fun writeChapterPatches(patches: List<ChapterPatch>, bookName: String): Int {
         var created = 0
         patches.forEach { patch ->
             // ===== 12-03（用户令「没分析好就不该生成文件」）=====
@@ -1009,7 +1035,7 @@ class BookScriptAnalysisService : BaseService() {
             val results = obj.optJSONObject("results")
                 ?: JSONObject().also { obj.put("results", it) }
             // 12-03：记下本次写入前是否已有结果，用于「本章首次产出真结果」的计数判定
-            val hadResultsBefore = results.length() > 0
+            val hadResultsBefore = hasRealDialogResults(results)
             for (key in patch.results.keys()) {
                 results.put(key, patch.results.getJSONObject(key))
             }
@@ -1020,8 +1046,8 @@ class BookScriptAnalysisService : BaseService() {
             // 与建档处配对：建档不再计「已分析」，这里补上正确口径——
             // 本章此前 0 条、本次写入后有内容，才算这一章从「未分析」变成「已分析」。
             // 已有结果的章重复分析不重复计数。
-            if (!hadResultsBefore && results.length() > 0) {
-                bumpAnalyzedChapterCount(ReadBook.book?.name ?: "", 1)
+            if (!hadResultsBefore && hasRealDialogResults(results)) {
+                bumpAnalyzedChapterCount(bookName, 1)
             }
             // 11-21 20:3x（用户令「角色分析完立马显示标记」）：分析把正在读的
             // 那一章缓存写盘后立即通知重挂——此前要等翻页/切章才显示。
