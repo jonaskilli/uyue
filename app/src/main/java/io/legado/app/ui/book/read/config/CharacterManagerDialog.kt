@@ -824,6 +824,11 @@ class CharacterManagerDialog : DialogFragment() {
                     if (char.has("fixedVoice")) put("fixedVoice", char.optBoolean("fixedVoice", false))
                     if (char.has("fixedGenderAge")) put("fixedGenderAge", char.optBoolean("fixedGenderAge", false))
                     if (char.has("genderAgeHistory")) put("genderAgeHistory", char.opt("genderAgeHistory"))
+                    // 12-04 补：`tempVoice`（附身/夺舍/假扮/变身等临时换声状态）也要透传。
+                    // 与 CharacterVoiceHelper.createGengxinFile 同口径——消费端规则拿到
+                    // gengxin 是**整份替换** characterRecords，少透一个字段就等于把该字段抹掉；
+                    // 且规则读 `tempVoice === undefined` 与读空串是两种语义，故有值必带。
+                    if (char.has("tempVoice")) put("tempVoice", char.optString("tempVoice", ""))
                 }
                 saveRecords.put(record)
             }

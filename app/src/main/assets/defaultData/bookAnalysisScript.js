@@ -712,8 +712,24 @@ function _mergeIntoMainRecord(records, aliasName, mainInfo) {
         mainRec.aliases = merged.join("|");
         // 12-04：主角卡保护——用户手工设的主角（age="主角"）保留原性别年龄，
         // 不被本批 AI 识别值覆盖（同朗读规则 line ~4092 的判定）。
-        if (_isProtagonistRecord(mainRec)) {
-            _log("【真名扶正】" + alias + " → " + main + "：原记录已设为主角，保留原性别年龄");
+        //
+        // 12-04 复核补：**必须同时检查 pure（被并掉的那张别名卡）**。
+        // 用户设主角时点的是角色列表里的**某一行**，而那一行可能正好是别名卡：
+        // 下面那个 for 循环会把 `r === pure` 整条丢弃，若 pure 是主角卡，
+        // 它的 age="主角" 就随着这张卡一起消失，mainRec 的性别年龄又照旧被 AI 覆盖
+        // ⇒ 主角保护一枪没放。真机表现：用户设的主角跑完一次全书分析后标识没了，
+        // 下一轮规则当普通卡处理，声龄重判、发音人被换；用户只会说「我设的主角怎么又变了」。
+        var mainIsProtagonist = _isProtagonistRecord(mainRec);
+        var pureIsProtagonist = _isProtagonistRecord(pure);
+        if (mainIsProtagonist || pureIsProtagonist) {
+            // pure 是主角卡时，把主角标识转移到幸存下来的 mainRec 上，
+            // 否则并卡之后主角身份凭空蒸发（usageCount 也跟随主角口径=100）。
+            if (pureIsProtagonist && !mainIsProtagonist) {
+                mainRec.age = "主角";
+                mainRec.usageCount = 100;
+            }
+            _log("【真名扶正】" + alias + " → " + main + "："
+                + (mainIsProtagonist ? "原记录" : "别名卡") + "已设为主角，保留原性别年龄");
         } else {
             if (mainGender) mainRec.gender = mainGender;
             if (mainAge) mainRec.age = mainAge;
