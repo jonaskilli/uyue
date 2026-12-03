@@ -2122,14 +2122,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * return 而失效）；只有系统 TTS 链路调用——synth_cache 只由 UTTS 引擎产生，
      * HTTP 朗读服务不经过它。
      *
-     * 由 [removeCacheFile] **开头**调用（11-16 复核修正：挂末尾会随本地水位提前
-     * return 而失效）；只有系统 TTS 链路调用——synth_cache 只由 UTTS 引擎产生，
-     * HTTP 朗读服务不经过它。
-     *
-     * 由 [removeCacheFile] **开头**调用（11-16 复核修正：挂末尾会随本地水位提前
-     * return 而失效）；只有系统 TTS 链路调用——synth_cache 只由 UTTS 引擎产生，
-     * HTTP 朗读服务不经过它。
-     *
      * 与本地缓存清理的差异（为什么不同，两套口径都有意为之）：
      *  - 本地缓存按「水位 + 保留时间」清：水位防抖动，避免刚合成的段被马上清掉又重合成；
      *  - synth_cache 的缓存键是「文本+音色+参数」，没有章节概念，播放永远走本地缓存，
