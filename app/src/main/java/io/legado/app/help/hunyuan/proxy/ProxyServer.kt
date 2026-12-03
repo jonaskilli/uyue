@@ -1131,7 +1131,7 @@ object ProxyServer {
     }
 
     /** 是否「混元」（aistudio 网页版）模型：hunyuan3 / hunyuan3-think / hunyuan4 / hunyuan4-think。 */
-    private fun isHunyuanModel(m: String): Boolean {
+    internal fun isHunyuanModel(m: String): Boolean {
         // 生图模型（hunyuan-image）名字里同样含 hunyuan，先排除，避免被聊天通道误吞
         if (isHunyuanImageModel(m)) return false
         val lower = m.lowercase()
@@ -1139,7 +1139,7 @@ object ProxyServer {
     }
 
     /** 是否混元生图模型（hunyuan-image / 混元生图）。 */
-    private fun isHunyuanImageModel(m: String): Boolean {
+    internal fun isHunyuanImageModel(m: String): Boolean {
         val lower = m.lowercase()
         return HUNYUAN_IMAGE_MODELS.any { lower.startsWith(it) || lower.contains(it) }
     }
@@ -1157,7 +1157,7 @@ object ProxyServer {
     }
 
     /** 是否 MiniMax 模型（MiniMax-M3.1-Flash-Preview 等）。 */
-    private fun isMiniMaxModel(m: String): Boolean {
+    internal fun isMiniMaxModel(m: String): Boolean {
         val lower = m.lowercase()
         return MINIMAX_MODELS.any { lower.startsWith(it) || lower.contains(it) }
     }
@@ -1196,7 +1196,7 @@ object ProxyServer {
     }
 
     /** 是否 StudioGlobal 生图模型（免登录）：model 名含 gpt-image（gpt-image-2 / gpt-image-1.5 / gpt-image-2.5）。 */
-    private fun isStudioGlobalImageModel(m: String): Boolean {
+    internal fun isStudioGlobalImageModel(m: String): Boolean {
         val lower = m.lowercase()
         return STUDIO_GLOBAL_IMAGE_MODELS.any { lower.contains(it) }
     }
@@ -1237,7 +1237,7 @@ object ProxyServer {
      * 豆包 ratio（9:16 等）映射到混元生图的 scale（如 720x1280）。
      * 网页端生图只认常用比例，2:5 / 5:2 用最近的竖屏/横屏近似。
      */
-    private fun ratioToHunyuanScale(ratio: String): String = when (ratio) {
+    internal fun ratioToHunyuanScale(ratio: String): String = when (ratio) {
         "1:1" -> "1024x1024"
         "3:4" -> "768x1024"
         "4:3" -> "1024x768"
@@ -1759,7 +1759,7 @@ object ProxyServer {
         )
     }
 
-    private suspend fun RoutingContext.handleMiniMaxChat(
+    internal suspend fun RoutingContext.handleMiniMaxChat(
         req: ChatCompletionRequest,
         completionId: String,
         created: Int
@@ -2351,7 +2351,7 @@ object ProxyServer {
      * 会话路由挂在 URL 上，故每次请求先新建一个会话，回复完成后按开关删除（与千问一致，避免堆积历史）。
      * 思考链（type=thought）不混入正文，只取 type=text。
      */
-    private suspend fun RoutingContext.handleHunyuanChat(
+    internal suspend fun RoutingContext.handleHunyuanChat(
         req: ChatCompletionRequest, completionId: String, created: Int
     ) {
         val cookie = nextHunyuanCookie()
@@ -2502,7 +2502,7 @@ object ProxyServer {
         )
     }
 
-    private suspend fun RoutingContext.handleQwenChat(
+    internal suspend fun RoutingContext.handleQwenChat(
         req: ChatCompletionRequest, completionId: String, created: Int
     ) {
         val cookie = nextQwenCookie()

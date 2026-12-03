@@ -1949,12 +1949,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 val segmentTitle = AiCacheFileUtil.chapterCacheTitle(book, chapter)
                 // 优先使用 ReadBook 已排版的 TextChapter 生成段列表，和主播放来源一致
                 val textChapter = ReadBook.textChapter(offset)
-                val segments: List<String>
-                val segmentTitle: String
-                if (textChapter != null && textChapter.pages.isNotEmpty()) {
+                val segments: List<String> = if (textChapter != null && textChapter.pages.isNotEmpty()) {
                     // 11-13：主播放 contentList 已恒按整章段落切（BaseReadAloudService），
                     // 预加载必须同口径——否则缓存键 index 分叉，预加载白合成
-                    segments = textChapter.getNeedReadAloud(0, false, 0)
+                    textChapter.getNeedReadAloud(0, false, 0)
                         .split("\n")
                         .filter { it.isNotEmpty() }
                 } else {
@@ -1978,16 +1976,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         .replace(Regex("[袮꧁]"), " ")
                         .split("\n")
                         .filter { it.isNotEmpty() }
-                    // 11-13 修缓存键分叉：标题必须走与主播放完全同一公式。
-                    // 主播放的 textChapter.title 来自 ChapterProvider 构造时的
-                    // getDisplayTitle(getTitleReplaceRules(), useReplaceRule)（ReadBook.kt:844），
-                    // 原始 chapter.title 未过标题替换规则/繁简转换——开了标题替换规则的书，
-                    // 两条路径 md5 不同 → 预加载白合成、主播放再付一次（真金白银的 API 浪费）。
-                    // contentProcessor 本分支已取得，直接同口径调用。
-                    segmentTitle = chapter.getDisplayTitle(
-                        contentProcessor.getTitleReplaceRules(),
-                        book.getUseReplaceRule()
-                    )
                 }
 
                 if (segments.isEmpty()) continue

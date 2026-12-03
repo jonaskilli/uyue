@@ -2435,8 +2435,6 @@ abstract class BaseReadAloudService : BaseService(),
             if (singleParagraphMode || continueFromParagraph) {
                 // 两者都要求从段落开头朗读，而非从页面/章节的中间位置切入
                 paragraphStartPos = 0
-            } else if (locateByParagraph) {
-                paragraphStartPos = 0
             } else {
                 // 11-13 下午口径统一（用户拍板「第三条要从段首读」）：翻页跟随
                 //（startPos==0）无论按页与否都从完整段首读。此前非按页模式算
