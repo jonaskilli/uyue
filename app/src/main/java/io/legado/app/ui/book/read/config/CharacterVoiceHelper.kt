@@ -159,11 +159,11 @@ object CharacterVoiceHelper {
                     if (char.has("fixedVoice")) put("fixedVoice", char.optBoolean("fixedVoice", false))
                     if (char.has("fixedGenderAge")) put("fixedGenderAge", char.optBoolean("fixedGenderAge", false))
                     if (char.has("genderAgeHistory")) put("genderAgeHistory", char.opt("genderAgeHistory"))
-                    // 12-04 补：`tempVoice`（附身/夺舍/假扮/变身等临时换声状态）也要透传。
-                    // 消费端规则拿到 gengxin 是**整份替换** characterRecords
-                    //（见规则 JS `_openGengxinEnvelope` 之后的 `characterManager.characterRecords = newRecords`），
-                    // 少透一个字段 = 该字段被抹掉。规则读 `record.tempVoice === undefined`
-                    // 与读空串是两种语义，所以字段存在时必须带上原值。
+                    // 12-04 补：`tempVoice` 也透传（**结构完整性，不是功能修复**）。
+                    // 消费端规则拿到 gengxin 是整份替换 characterRecords，少透一个字段
+                    // 就少一个字段；但 12-04 逐处核过规则 v1.7.79 的 23 处 tempVoice，
+                    // 全是 `analysis.tempVoice` 与内存态 `tempVoiceStates`，
+                    // **规则从不读角色卡上的这个字段** ⇒ 当前惰性，缺它不丢任何功能。
                     if (char.has("tempVoice")) put("tempVoice", char.optString("tempVoice", ""))
                 }
                 saveRecords.put(record)

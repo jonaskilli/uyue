@@ -824,10 +824,12 @@ class CharacterManagerDialog : DialogFragment() {
                     if (char.has("fixedVoice")) put("fixedVoice", char.optBoolean("fixedVoice", false))
                     if (char.has("fixedGenderAge")) put("fixedGenderAge", char.optBoolean("fixedGenderAge", false))
                     if (char.has("genderAgeHistory")) put("genderAgeHistory", char.opt("genderAgeHistory"))
-                    // 12-04 补：`tempVoice`（附身/夺舍/假扮/变身等临时换声状态）也要透传。
-                    // 与 CharacterVoiceHelper.createGengxinFile 同口径——消费端规则拿到
-                    // gengxin 是**整份替换** characterRecords，少透一个字段就等于把该字段抹掉；
-                    // 且规则读 `tempVoice === undefined` 与读空串是两种语义，故有值必带。
+                    // 12-04 补：`tempVoice` 也透传（**结构完整性，不是功能修复**）。
+                    // 12-04 逐处核过规则 v1.7.79：全部 23 处 tempVoice 都是
+                    // `analysis.tempVoice`（AI 逐行产出）与内存态 `tempVoiceStates`，
+                    // **规则从不读角色卡上的这个字段** ⇒ 本字段当前是惰性的，
+                    // 少透不漏功能。透传只为「角色记录经邮筒中转后字段不缩水」，
+                    // 将来规则真要用时不必回头再改一遍分析侧。
                     if (char.has("tempVoice")) put("tempVoice", char.optString("tempVoice", ""))
                 }
                 saveRecords.put(record)
