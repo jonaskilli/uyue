@@ -102,6 +102,12 @@ abstract class BaseReadAloudService : BaseService(),
         /** 音效文件（JSON）存放目录，音效规则管理界面也往这里写入 */
         const val SOUND_EFFECT_DIR = "/storage/emulated/0/Download/chajian/bendiyinxiao2"
 
+        /** 11-19：自动切章后等「段表跟上」的上限，超时即恢复原判章末逻辑 */
+        private const val CHAPTER_SWITCH_GUARD_MAX_WAIT_MS = 5000L
+
+        /** 11-19：确认段表没跟上之后，补发重播的等待时间（先让 UI 自己那次 play 跑完） */
+        private const val CHAPTER_SWITCH_GUARD_RETRY_MS = 400L
+
         @JvmStatic
         var isRun = false
             private set

@@ -65,6 +65,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -288,7 +289,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 引擎**既没有 onStart 也没有 onDone/onError**，播放链一直等到
      * `sysTtsSynthesizeTimeout`（默认 120 秒）才放弃，用户看到的就是「卡住不动」。
      *
-     * 所以补一个「首回调看门狗」：提交后 [FIRST_CALLBACK_TIMEOUT_MS] 内
+     * 所以补一个「首回调看门狗」：提交后 [firstCallbackTimeoutMs] 内
      * 连 onStart 都没来，就判定引擎根本没接收这笔请求 → 立刻清实例走重试，
      * 不必陪它干等两分钟。
      *
@@ -784,7 +785,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 try {
                     // 11-16：先等「首回调」——引擎若根本没接手，没必要陪它等满 120 秒。
                     // 判据：窗口内既无 onStart、completer 也未完成 ⇒ 引擎没反应。
-                    val firstCb = withTimeoutOrNull(FIRST_CALLBACK_TIMEOUT_MS) {
+                    val firstCb = withTimeoutOrNull(firstCallbackTimeoutMs) {
                         while (!completer.isCompleted && !startedCallbacks.contains(currentUtteranceId)) {
                             delay(100L)
                         }
@@ -795,7 +796,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         synthesisTargetFiles.remove(currentUtteranceId)
                         clearTTS()
                         AppLog.put(
-                            "TTS首回调超时：提交 ${FIRST_CALLBACK_TIMEOUT_MS / 1000} 秒内引擎无 onStart，" +
+                            "TTS首回调超时：提交 ${firstCallbackTimeoutMs / 1000} 秒内引擎无 onStart，" +
                                 "已清除实例待重试: $currentUtteranceId"
                         )
                         throw SynthesisFirstCallbackTimeout()
@@ -1736,7 +1737,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         // 与算合成进度）。只在段切换时写一次，不是定时写；失败静默。
                         // segText=本段正文前 60 字，UTTS 靠它匹配日志卡片（日志无段号字段）。
                         io.legado.app.help.ReadProgressFile.report(
-                            ReadBook.durChapterIndex, nowSpeak, speakTotalSegs,
+                            ReadBook.durChapterIndex, nowSpeak, contentList.size,
                             contentList.getOrNull(nowSpeak).orEmpty(),
                             // 11-23 21:5x：书名/章名与段表同源（黄条指错书的根治）。
                             // bookName 来自 readAloudBookName（与 textChapter 同一次快照，
