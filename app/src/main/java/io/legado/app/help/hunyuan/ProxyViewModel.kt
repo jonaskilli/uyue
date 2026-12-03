@@ -88,6 +88,15 @@ class ProxyViewModel(app: Application) : AndroidViewModel(app) {
     /** 与 maxTokens 对齐的附加信息（refresh_token / expires_at）。 */
     private val maxTokenDetails = MutableStateFlow(loadList("max_token_details", "max_token_detail"))
 
+    /** MiniMax 每日签到记录：token -> yyyy-MM-dd，仅当天首次调用模型时签到。 */
+    private val minimaxCheckinDates = MutableStateFlow(
+        runCatching {
+            JSONObject(prefs.getString("minimax_checkin_dates", "{}") ?: "{}").let { o ->
+                o.keys().asSequence().associateWith { o.optString(it) }
+            }
+        }.getOrDefault(emptyMap())
+    )
+
     /** 当前选中的 DeepSeek Token 下标（浏览器提取会写入此下标）。 */
     val deepseekSelectedIndex = MutableStateFlow(loadDeepSeekSelectedIndex())
 
@@ -120,6 +129,14 @@ class ProxyViewModel(app: Application) : AndroidViewModel(app) {
         // 启动时把当前选中的 LongCat 配置应用到客户端，并把列表交给服务端用于轮换
         applyLongCatConfig(longCatConfigs.value.getOrNull(longCatSelectedIndex.value) ?: "")
         ProxyServer.setLongCatConfigList(longCatConfigs.value)
+        ProxyServer.setMiniMaxCheckinDatesJson(
+            prefs.getString("minimax_checkin_dates", "{}") ?: "{}"
+        )
+        ProxyServer.onMiniMaxCheckedIn = { token, date ->
+            val updated = minimaxCheckinDates.value.toMutableMap().apply { put(token, date) }
+            minimaxCheckinDates.value = updated
+            prefs.edit().putString("minimax_checkin_dates", JSONObject(updated).toString()).apply()
+        }
         ProxyServer.onMiniMaxTokenRefreshed = { old, access, refresh, expires ->
             val tokens = maxTokens.value.toMutableList()
             val details = maxTokenDetails.value.toMutableList()
@@ -133,9 +150,15 @@ class ProxyViewModel(app: Application) : AndroidViewModel(app) {
                     .toString()
                 maxTokens.value = tokens
                 maxTokenDetails.value = details
+                // 签到日期按 token 记录，token 刷新后迁移，避免当天重复签到
+                val dates = minimaxCheckinDates.value.toMutableMap()
+                dates[old]?.let { dates[access] = it }
+                dates.remove(old)
+                minimaxCheckinDates.value = dates
                 prefs.edit()
                     .putString("max_tokens", JSONArray(tokens).toString())
                     .putString("max_token_details", JSONArray(details).toString())
+                    .putString("minimax_checkin_dates", JSONObject(dates).toString())
                     .apply()
             }
         }
@@ -664,6 +687,19 @@ class ProxyViewModel(app: Application) : AndroidViewModel(app) {
         maxTokenDetails.value = details
         prefs.edit().putString("max_token_details", JSONArray(details).toString()).apply()
         syncServerCookies()
+    }
+
+    /** 测试用：把所有 MiniMax 账号的签到日期设为上海时区昨天，并清除失败冷却。 */
+    fun resetMiniMaxCheckinDatesToYesterday() {
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+        cal.add(java.util.Calendar.DATE, -1)
+        val yesterday = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA).format(cal.time)
+        val updated = maxTokens.value.filter { it.isNotBlank() }.associateWith { yesterday }
+        minimaxCheckinDates.value = updated
+        prefs.edit().putString("minimax_checkin_dates", JSONObject(updated).toString()).apply()
+        ProxyServer.resetMiniMaxCheckinDates(updated)
+        HunyuanLocalGateway.invalidateConfig()
+        LogStore.i("MiniMax", "已重置签到记录为昨天: ${updated.size} 个账号")
     }
 
     /**

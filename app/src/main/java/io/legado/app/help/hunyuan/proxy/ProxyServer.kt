@@ -442,6 +442,91 @@ object ProxyServer {
     /** token 刷新后回写给 ViewModel 持久化：(旧 access_token, 新 access_token, 新 refresh_token, expires_at)。 */
     var onMiniMaxTokenRefreshed: ((String, String, String, Long) -> Unit)? = null
 
+    // ── MiniMax 每日签到：按 token 记录上次签到日期（yyyy-MM-dd） ──
+    private val checkinLock = Any()
+    /** access_token -> 上次签到日期（本地日期，仅当天首次调用模型时签到）。 */
+    private val minimaxCheckinDates = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** 签到失败冷却：access_token -> 上次失败时间（毫秒），半小时内不重试。 */
+    private val minimaxCheckinFailAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val CHECKIN_FAIL_COOLDOWN_MS = 30 * 60 * 1000L
+
+    /** 签到完成后回写 ViewModel 持久化：(token, yyyy-MM-dd)。 */
+    var onMiniMaxCheckedIn: ((String, String) -> Unit)? = null
+
+    private fun todayStr(): String =
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()).format(java.util.Date())
+
+    /** 载入持久化的签到日期（key 为 token）。 */
+    fun setMiniMaxCheckinDates(dates: Map<String, String>) {
+        synchronized(checkinLock) {
+            minimaxCheckinDates.clear()
+            minimaxCheckinDates.putAll(dates)
+        }
+    }
+
+    /** 从持久化的 JSON 字符串载入签到日期，供服务启动 / 网关恢复调用。 */
+    fun setMiniMaxCheckinDatesJson(json: String) {
+        val dates = runCatching {
+            org.json.JSONObject(json).let { o ->
+                o.keys().asSequence().associateWith { o.optString(it) }
+            }
+        }.getOrDefault(emptyMap())
+        setMiniMaxCheckinDates(dates)
+    }
+
+    /** 测试用：重置签到日期并清除失败冷却，使下次调用重新签到。 */
+    fun resetMiniMaxCheckinDates(dates: Map<String, String>) {
+        synchronized(checkinLock) {
+            minimaxCheckinDates.clear()
+            minimaxCheckinDates.putAll(dates)
+            minimaxCheckinFailAt.clear()
+        }
+    }
+
+    /** token 刷新后把旧 token 的签到日期迁移到新 token，避免当天重复签到。 */
+    private fun migrateCheckinDate(oldToken: String, newToken: String) {
+        synchronized(checkinLock) {
+            minimaxCheckinDates.remove(oldToken)?.let { minimaxCheckinDates[newToken] = it }
+            minimaxCheckinFailAt.remove(oldToken)?.let { minimaxCheckinFailAt[newToken] = it }
+        }
+    }
+
+    /**
+     * 仅在使用该凭证调用模型时触发签到。
+     * - 当天已签过（含"已领取"）→ 直接跳过；
+     * - 失败 → 记录失败时间，半小时内不再重试（避免过于频繁）；半小时后再次调用模型可重试；
+     * - 隔天 → 正常重新签到。
+     * 签到失败不影响对话，只记日志。
+     */
+    private suspend fun checkinIfNeeded(token: String) {
+        val today = todayStr()
+        val now = System.currentTimeMillis()
+        synchronized(checkinLock) {
+            if (minimaxCheckinDates[token] == today) return
+            val failAt = minimaxCheckinFailAt[token] ?: 0L
+            if (now - failAt < CHECKIN_FAIL_COOLDOWN_MS) return
+        }
+        try {
+            val result = MiniMaxClient.dailyCheckIn(token)
+            if (result.ok) {
+                // 成功 / 已领取：记当天日期，清除失败冷却
+                synchronized(checkinLock) {
+                    minimaxCheckinDates[token] = today
+                    minimaxCheckinFailAt.remove(token)
+                }
+                onMiniMaxCheckedIn?.invoke(token, today)
+                LogStore.i("MiniMax", "每日签到: ${result.message} (day=${result.dayNo}, points=${result.points})")
+            } else {
+                // 失败：记录冷却起点，不记成功日期，半小时后可重试
+                synchronized(checkinLock) { minimaxCheckinFailAt[token] = now }
+                LogStore.w("MiniMax", "每日签到失败(30分钟内不再重试): ${result.message}")
+            }
+        } catch (e: Exception) {
+            synchronized(checkinLock) { minimaxCheckinFailAt[token] = now }
+            LogStore.w("MiniMax", "每日签到异常(30分钟内不再重试): ${e.localizedMessage}")
+        }
+    }
+
     /**
      * @param tokens 与 max_tokens 对应的 access_token 列表
      * @param details 与 tokens 对齐的 JSON 字符串列表，可含 refresh_token / expires_at
@@ -484,11 +569,14 @@ object ProxyServer {
                     }
                 }
                 onMiniMaxTokenRefreshed?.invoke(cred.token, grant.accessToken, grant.refreshToken.ifBlank { cred.refresh }, expires)
+                migrateCheckinDate(cred.token, grant.accessToken)
                 cred = MiniMaxCred(grant.accessToken, grant.refreshToken.ifBlank { cred.refresh }, expires)
             } catch (e: Exception) {
                 LogStore.w("MiniMax", "续期失败: ${e.localizedMessage}")
             }
         }
+        // 仅在使用该凭证调用模型时签到；当天已签过会自动跳过
+        checkinIfNeeded(cred.token)
         return cred
     }
 
@@ -616,9 +704,104 @@ object ProxyServer {
         thread(name = "cnb-auth-init") {
             runCatching { CnbClient.ensureAuth(force = true) }
         }
-        // 11-13：传具名函数引用而非尾 lambda——绕开 R8 合成类反射（详见 configureApplication 注释）
-        engine = embeddedServer(CIO, port = port, host = "0.0.0.0", module = ::configureApplication)
-            .start(wait = false)    }
+        engine = embeddedServer(CIO, port = port, host = "0.0.0.0") {
+            install(ContentNegotiation) { json(json) }
+            install(CORS) {
+                anyHost()
+                allowMethod(HttpMethod.Options)
+                allowMethod(HttpMethod.Post)
+                allowMethod(HttpMethod.Get)
+                allowHeader(HttpHeaders.Authorization)
+                allowHeader(HttpHeaders.ContentType)
+            }
+            routing {
+                get("/") {
+                    call.respond(
+                        mapOf(
+                            "service" to "Hunyuan/Doubao Proxy (OpenAI-compatible)",
+                            "endpoint" to "POST /v1/chat/completions",
+                            "image_endpoint" to "POST /v1/images/generations"
+                        )
+                    )
+                }
+                get("/v1/models") {
+                    // 兜底列表：任何异常时仍返回合法 200 JSON，避免客户端报 500。
+                    // gpt-image-2 / gpt-image-1.5 / gpt-image-2.5 不进列表：免密钥通道使用者太多会明显变慢，
+                    // 隐藏后仍可在客户端手动填模型名调用（识别靠 isStudioGlobalImageModel）。
+                    // 剔除规则：同系列有基础版 + think 版时只列基础版；豆包只留生图/普通/专家。
+                    val fallbackJson = """{"object":"list","data":[
+                        {"id":"hy3-preview","object":"model","owned_by":"cnb"},
+                        {"id":"hunyuan3","object":"model","owned_by":"hunyuan"},
+                        {"id":"hunyuan4","object":"model","owned_by":"hunyuan"},
+                        {"id":"hunyuan4-flash","object":"model","owned_by":"hunyuan"},
+                        {"id":"hunyuan-image","object":"model","owned_by":"hunyuan"},
+                        {"id":"MiniMax-M3.1-Flash-Preview","object":"model","owned_by":"max"},
+                        {"id":"MiniMax-M3","object":"model","owned_by":"max"},
+                        {"id":"longcat","object":"model","owned_by":"longcat"},
+                        {"id":"longcat-search","object":"model","owned_by":"longcat"},
+                        {"id":"bailian","object":"model","owned_by":"bailian"},
+                        {"id":"doubao","object":"model","owned_by":"doubao"},
+                        {"id":"doubao-expert","object":"model","owned_by":"doubao"},
+                        {"id":"doubao-image","object":"model","owned_by":"doubao"},
+                        {"id":"Kimi","object":"model","owned_by":"kimi"},
+                        {"id":"deepseek","object":"model","owned_by":"deepseek"},
+                        {"id":"deepseek-pro","object":"model","owned_by":"deepseek"},
+                        {"id":"gml","object":"model","owned_by":"zhipu"},
+                        {"id":"gml-plus","object":"model","owned_by":"zhipu"},
+                        {"id":"glm-image","object":"model","owned_by":"zhipu"},
+                        {"id":"glm-image-hd","object":"model","owned_by":"zhipu"},
+                        {"id":"qwen","object":"model","owned_by":"qwen"},
+                        {"id":"wenxin","object":"model","owned_by":"wenxin"}
+                    ]}"""
+                    try {
+                        val data = org.json.JSONArray()
+                        val entries = listOf(
+                            CnbClient.DEFAULT_MODEL to "cnb",          // hy3-preview
+                            "hunyuan3" to "hunyuan",
+                            "hunyuan4" to "hunyuan",
+                            "hunyuan4-flash" to "hunyuan",
+                            "hunyuan-image" to "hunyuan",
+                            "MiniMax-M3.1-Flash-Preview" to "max",
+                            "MiniMax-M3" to "max",
+                            "longcat" to "longcat",
+                            "longcat-search" to "longcat",
+                            "bailian" to "bailian",
+                            "doubao" to "doubao",
+                            "doubao-expert" to "doubao",
+                            "doubao-image" to "doubao",
+                            "Kimi" to "kimi",
+                            "deepseek" to "deepseek",
+                            "deepseek-pro" to "deepseek",
+                            "gml" to "zhipu",
+                            "gml-plus" to "zhipu",
+                            "glm-image" to "zhipu",
+                            "glm-image-hd" to "zhipu",
+                            "qwen" to "qwen",
+                            "wenxin" to "wenxin"
+                        )
+                        for ((id, owner) in entries) {
+                            data.put(
+                                org.json.JSONObject()
+                                    .put("id", id)
+                                    .put("object", "model")
+                                    .put("owned_by", owner)
+                            )
+                        }
+                        val json = org.json.JSONObject()
+                            .put("object", "list")
+                            .put("data", data)
+                            .toString()
+                        call.respondText(json, ContentType.Application.Json)
+                    } catch (e: Exception) {
+                        LogStore.e("Proxy", "构建 /v1/models 失败，返回兜底列表: ${e.stackTraceToString()}")
+                        call.respondText(fallbackJson, ContentType.Application.Json)
+                    }
+                }
+                post("/v1/chat/completions") { handleChatCompletions() }
+                post("/v1/images/generations") { handleImageGen() }
+            }
+        }.start(wait = false)
+    }
 
     fun stop() {
         engine?.stop(1000, 2000)
@@ -632,6 +815,131 @@ object ProxyServer {
         }
     }
 
+    private suspend fun RoutingContext.handleChatCompletions() {
+        try {
+            val req = call.receive<ChatCompletionRequest>()
+            LogStore.i(
+                "Proxy",
+                "收到请求 | clientStream=${req.stream} upstreamStream=$streamMode model=${req.model} msgs=${req.messages.size}"
+            )
+
+            // 混元（aistudio 网页版）模型 → 走腾讯混元官方接口（混元3 / 混元4，含思考模式）
+            if (isHunyuanModel(req.model)) {
+                val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+                val created = (System.currentTimeMillis() / 1000).toInt()
+                handleHunyuanChat(req, completionId, created)
+                return
+            }
+
+            // Kimi 模型 → 走 Kimi 接口（聊天）
+            if (isKimiModel(req.model)) {
+                val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+                val created = (System.currentTimeMillis() / 1000).toInt()
+                handleKimiChat(req, completionId, created)
+                return
+            }
+
+            // 智谱（GLM）文本模型 → 走智谱游客接口（免登录）
+            if (isZhipuModel(req.model)) {
+                val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+                val created = (System.currentTimeMillis() / 1000).toInt()
+                handleZhipuChat(req, completionId, created, isZhipuPlusModel(req.model))
+                return
+            }
+
+            // 文心模型 → 走文心网页端匿名会话（免登录）
+            if (isWenxinModel(req.model)) {
+                val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+                val created = (System.currentTimeMillis() / 1000).toInt()
+                handleWenxinChat(req, completionId, created)
+                return
+            }
+
+            // LongCat（美团龙猫）模型 → 走 LongCat 接口
+            if (isLongCatModel(req.model)) {
+                val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+                val created = (System.currentTimeMillis() / 1000).toInt()
+                handleLongCatChat(req, completionId, created)
+                return
+            }
+
+            // 百炼（阿里云）模型 → 走百炼控制台接口
+            if (isBailianModel(req.model)) {
+                val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+                val created = (System.currentTimeMillis() / 1000).toInt()
+                handleBailianChat(req, completionId, created)
+                return
+            }
+
+            // MiniMax（max）模型 → 走 MiniMax Code 会员接口
+            if (isMiniMaxModel(req.model)) {
+                val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+                val created = (System.currentTimeMillis() / 1000).toInt()
+                handleMiniMaxChat(req, completionId, created)
+                return
+            }
+
+            // 千问模型 → 走千问接口（普通 / 思考，由模型名决定）
+            if (isQwenModel(req.model)) {
+                val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+                val created = (System.currentTimeMillis() / 1000).toInt()
+                handleQwenChat(req, completionId, created)
+                return
+            }
+
+            // DeepSeek 模型 → 走 DeepSeek 接口（含 PoW）
+            if (isDeepSeekModel(req.model)) {
+                val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+                val created = (System.currentTimeMillis() / 1000).toInt()
+                handleDeepSeekChat(req, completionId, created)
+                return
+            }
+
+            // 豆包模型 → 走豆包接口（聊天）
+            if (isDoubaoModel(req.model)) {
+                val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+                val created = (System.currentTimeMillis() / 1000).toInt()
+                handleDoubaoChat(req, completionId, created)
+                return
+            }
+
+            val model = mapModel(req.model)
+            val bodyJson = org.json.JSONObject().apply {
+                put("model", model)
+                put("stream", streamMode)
+                put(
+                    "messages",
+                    org.json.JSONArray(
+                        req.messages.map {
+                            org.json.JSONObject().put("role", it.role).put("content", it.content)
+                        }
+                    )
+                )
+                req.temperature?.let { put("temperature", it) }
+                req.max_tokens?.let { put("max_tokens", it) }
+            }
+
+            val completionId = "chatcmpl-${UUID.randomUUID().toString().take(12)}"
+            val created = (System.currentTimeMillis() / 1000).toInt()
+
+            if (streamMode) {
+                handleStreamUpstream(req, model, bodyJson.toString(), completionId, created)
+            } else {
+                handleNonStreamUpstream(req, model, bodyJson.toString(), completionId, created)
+            }
+        } catch (e: Exception) {
+            LogStore.e("Proxy", "请求处理失败: ${e.stackTraceToString()}")
+            if (!call.response.isSent) {
+                try {
+                    call.respond(
+                        HttpStatusCode.InternalServerError,
+                        mapOf("error" to (e.localizedMessage ?: e.toString()))
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
 
     /** 上游非流式：拿到完整内容后，按客户端要求返回 JSON 或单块 SSE。 */
     internal suspend fun RoutingContext.handleNonStreamUpstream(
@@ -823,14 +1131,16 @@ object ProxyServer {
     }
 
     /** 是否「混元」（aistudio 网页版）模型：hunyuan3 / hunyuan3-think / hunyuan4 / hunyuan4-think。 */
-    internal fun isHunyuanModel(m: String): Boolean {        // 生图模型（hunyuan-image）名字里同样含 hunyuan，先排除，避免被聊天通道误吞
+    private fun isHunyuanModel(m: String): Boolean {
+        // 生图模型（hunyuan-image）名字里同样含 hunyuan，先排除，避免被聊天通道误吞
         if (isHunyuanImageModel(m)) return false
         val lower = m.lowercase()
         return HUNYUAN_MODELS.any { lower.startsWith(it) || lower.contains(it) }
     }
 
     /** 是否混元生图模型（hunyuan-image / 混元生图）。 */
-    internal fun isHunyuanImageModel(m: String): Boolean {        val lower = m.lowercase()
+    private fun isHunyuanImageModel(m: String): Boolean {
+        val lower = m.lowercase()
         return HUNYUAN_IMAGE_MODELS.any { lower.startsWith(it) || lower.contains(it) }
     }
 
@@ -847,7 +1157,7 @@ object ProxyServer {
     }
 
     /** 是否 MiniMax 模型（MiniMax-M3.1-Flash-Preview 等）。 */
-    internal fun isMiniMaxModel(m: String): Boolean {
+    private fun isMiniMaxModel(m: String): Boolean {
         val lower = m.lowercase()
         return MINIMAX_MODELS.any { lower.startsWith(it) || lower.contains(it) }
     }
@@ -886,7 +1196,8 @@ object ProxyServer {
     }
 
     /** 是否 StudioGlobal 生图模型（免登录）：model 名含 gpt-image（gpt-image-2 / gpt-image-1.5 / gpt-image-2.5）。 */
-    internal fun isStudioGlobalImageModel(m: String): Boolean {        val lower = m.lowercase()
+    private fun isStudioGlobalImageModel(m: String): Boolean {
+        val lower = m.lowercase()
         return STUDIO_GLOBAL_IMAGE_MODELS.any { lower.contains(it) }
     }
 
@@ -926,7 +1237,8 @@ object ProxyServer {
      * 豆包 ratio（9:16 等）映射到混元生图的 scale（如 720x1280）。
      * 网页端生图只认常用比例，2:5 / 5:2 用最近的竖屏/横屏近似。
      */
-    internal fun ratioToHunyuanScale(ratio: String): String = when (ratio) {        "1:1" -> "1024x1024"
+    private fun ratioToHunyuanScale(ratio: String): String = when (ratio) {
+        "1:1" -> "1024x1024"
         "3:4" -> "768x1024"
         "4:3" -> "1024x768"
         "16:9" -> "1280x720"
@@ -1447,7 +1759,7 @@ object ProxyServer {
         )
     }
 
-    internal suspend fun RoutingContext.handleMiniMaxChat(
+    private suspend fun RoutingContext.handleMiniMaxChat(
         req: ChatCompletionRequest,
         completionId: String,
         created: Int
@@ -1656,6 +1968,181 @@ object ProxyServer {
 
     /** 生图接口：POST /v1/images/generations → 豆包生图 / 智谱生图 / 文心生图（按 model 区分）。 */
 
+            // 文心生图（免登录）：model 命中 wenxin → 走文心妙图，只返回第一张
+            if (isWenxinModel(model)) {
+                LogStore.i("Wenxin", "调用生图，prompt=${prompt.take(60)}")
+                val (urls, errMsg) = withContext(Dispatchers.IO) {
+                    try {
+                        WenxinClient.generateImage(prompt) to null
+                    } catch (e: Exception) {
+                        LogStore.e("Wenxin", "生图异常: ${e.stackTraceToString()}")
+                        emptyList<String>() to (e.localizedMessage ?: e.toString())
+                    }
+                }
+                if (errMsg != null) {
+                    call.respond(HttpStatusCode.BadGateway, mapOf("error" to errMsg))
+                    return
+                }
+                if (urls.isEmpty()) {
+                    call.respond(
+                        HttpStatusCode.BadGateway,
+                        mapOf("error" to "文心生图未返回图片（可能触发限流，请稍后重试）")
+                    )
+                    return
+                }
+                // 服务端一次返回 4 张，只返回第一张
+                call.respond(
+                    ImageGenResponse(
+                        created = (System.currentTimeMillis() / 1000).toInt(),
+                        data = listOf(ImageDataItem(url = urls.first()))
+                    )
+                )
+                return
+            }
+
+            // 智谱生图（免登录）：model 命中智谱生图 / UI「智谱」(zhipu) → 走智谱，只返回第一张
+            if (isZhipuImageModel(model)) {
+                val cinematic = isZhipuCinematicImageModel(model)
+                LogStore.i("Zhipu", "调用生图，prompt=${prompt.take(60)} ratio=$ratio 电影级=$cinematic")
+                val (urls, errMsg) = withContext(Dispatchers.IO) {
+                    try {
+                        ZhipuClient.generateImage(prompt, ratio, cinematic) to null
+                    } catch (e: Exception) {
+                        LogStore.e("Zhipu", "生图异常: ${e.stackTraceToString()}")
+                        emptyList<String>() to (e.localizedMessage ?: e.toString())
+                    }
+                }
+                if (errMsg != null) {
+                    call.respond(HttpStatusCode.BadGateway, mapOf("error" to errMsg))
+                    return
+                }
+                if (urls.isEmpty()) {
+                    call.respond(HttpStatusCode.BadGateway, mapOf("error" to "智谱生图未返回图片"))
+                    return
+                }
+                // 仅返回第一张
+                call.respond(
+                    ImageGenResponse(
+                        created = (System.currentTimeMillis() / 1000).toInt(),
+                        data = listOf(ImageDataItem(url = urls.first()))
+                    )
+                )
+                return
+            }
+
+            // StudioGlobal 生图（免登录）：model 命中 gpt-image → 走 send-chat 通道，只返回第一张
+            if (isStudioGlobalImageModel(model)) {
+                LogStore.i("StudioGlobal", "调用生图，model=$model prompt=${prompt.take(60)}")
+                val (urls, errMsg) = withContext(Dispatchers.IO) {
+                    try {
+                        StudioGlobalClient.generateImage(prompt, model) to null
+                    } catch (e: Exception) {
+                        LogStore.e("StudioGlobal", "生图异常: ${e.stackTraceToString()}")
+                        emptyList<String>() to (e.localizedMessage ?: e.toString())
+                    }
+                }
+                if (errMsg != null) {
+                    call.respond(HttpStatusCode.BadGateway, mapOf("error" to errMsg))
+                    return
+                }
+                if (urls.isEmpty()) {
+                    call.respond(
+                        HttpStatusCode.BadGateway,
+                        mapOf("error" to "StudioGlobal 生图未返回图片（匿名会话额度有限，可稍后重试）")
+                    )
+                    return
+                }
+                // 仅返回第一张
+                call.respond(
+                    ImageGenResponse(
+                        created = (System.currentTimeMillis() / 1000).toInt(),
+                        data = listOf(ImageDataItem(url = urls.first()))
+                    )
+                )
+                return
+            }
+
+            // 混元生图（aistudio 网页版混元图像3.0）：与混元文本共用 Cookie 轮换通道
+            if (isHunyuanImageModel(model)) {
+                val cookie = nextHunyuanCookie()
+                LogStore.i("Hunyuan", "调用生图，prompt=${prompt.take(60)} ratio=$ratio cookie空白=${cookie.isBlank()}")
+                if (cookie.isBlank()) {
+                    call.respond(
+                        HttpStatusCode.BadGateway,
+                        mapOf("error" to "混元未配置 Cookie：请在「浏览器」页登录 aistudio.tencent.com 后点「提取Cookie」")
+                    )
+                    return
+                }
+                val (urls, errMsg) = withContext(Dispatchers.IO) {
+                    try {
+                        HunyuanStudioClient.generateImage(prompt, ratioToHunyuanScale(ratio), cookie) to null
+                    } catch (e: Exception) {
+                        LogStore.e("Hunyuan", "生图异常: ${e.stackTraceToString()}")
+                        emptyList<String>() to (e.localizedMessage ?: e.toString())
+                    }
+                }
+                if (errMsg != null) {
+                    call.respond(HttpStatusCode.BadGateway, mapOf("error" to errMsg))
+                    return
+                }
+                if (urls.isEmpty()) {
+                    call.respond(
+                        HttpStatusCode.BadGateway,
+                        mapOf("error" to "混元生图未返回图片（可能 Cookie 失效或触发限流）")
+                    )
+                    return
+                }
+                // 仅返回第一张
+                call.respond(
+                    ImageGenResponse(
+                        created = (System.currentTimeMillis() / 1000).toInt(),
+                        data = listOf(ImageDataItem(url = urls.first()))
+                    )
+                )
+                return
+            }
+
+            val cookies = DoubaoClient.parseCookie(nextDoubaoCookie())
+            LogStore.i("Doubao", "调用生图，prompt=${prompt.take(60)} ratio=$ratio")
+
+            val (result, errMsg) = withContext(Dispatchers.IO) {
+                try {
+                    DoubaoClient.generateImage(prompt, cookies, ratio) to null
+                } catch (e: Exception) {
+                    LogStore.e("Doubao", "生图异常: ${e.stackTraceToString()}")
+                    null to (e.localizedMessage ?: e.toString())
+                }
+            }
+            if (errMsg != null) {
+                call.respond(HttpStatusCode.BadGateway, mapOf("error" to errMsg))
+                return
+            }
+            val data = (result?.images ?: emptyList()).map {
+                ImageDataItem(url = if (it.rawUrl.isNotBlank()) it.rawUrl else it.oriUrl)
+            }
+            if (data.isEmpty()) {
+                call.respond(HttpStatusCode.BadGateway, mapOf("error" to "豆包生图未返回图片"))
+                return
+            }
+            call.respond(
+                ImageGenResponse(
+                    created = (System.currentTimeMillis() / 1000).toInt(),
+                    data = data
+                )
+            )
+        } catch (e: Exception) {
+            LogStore.e("Doubao", "生图处理失败: ${e.stackTraceToString()}")
+            if (!call.response.isSent) {
+                try {
+                    call.respond(
+                        HttpStatusCode.InternalServerError,
+                        mapOf("error" to (e.localizedMessage ?: e.toString()))
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
 
     /**
      * Kimi 聊天：上游恒为 Connect 二进制帧流（见 KimiClient）。
@@ -2040,7 +2527,8 @@ object ProxyServer {
      * 会话路由挂在 URL 上，故每次请求先新建一个会话，回复完成后按开关删除（与千问一致，避免堆积历史）。
      * 思考链（type=thought）不混入正文，只取 type=text。
      */
-    internal suspend fun RoutingContext.handleHunyuanChat(        req: ChatCompletionRequest, completionId: String, created: Int
+    private suspend fun RoutingContext.handleHunyuanChat(
+        req: ChatCompletionRequest, completionId: String, created: Int
     ) {
         val cookie = nextHunyuanCookie()
         val text = extractDoubaoPrompt(req.messages)
@@ -2190,7 +2678,8 @@ object ProxyServer {
         )
     }
 
-    internal suspend fun RoutingContext.handleQwenChat(        req: ChatCompletionRequest, completionId: String, created: Int
+    private suspend fun RoutingContext.handleQwenChat(
+        req: ChatCompletionRequest, completionId: String, created: Int
     ) {
         val cookie = nextQwenCookie()
         val text = extractDoubaoPrompt(req.messages)
@@ -2449,21 +2938,16 @@ object ProxyServer {
         val entries = listOf(
             CnbClient.DEFAULT_MODEL to "cnb",
             "hunyuan3" to "hunyuan",
-            "hunyuan3-think" to "hunyuan",
             "hunyuan4" to "hunyuan",
-            "hunyuan4-think" to "hunyuan",
             "hunyuan4-flash" to "hunyuan",
-            "hunyuan4-flash-think" to "hunyuan",
             "hunyuan-image" to "hunyuan",
             "MiniMax-M3.1-Flash-Preview" to "max",
             "MiniMax-M3" to "max",
-            "MiniMax-M2.7" to "max",
-            "MiniMax-M2.7-highspeed" to "max",
             "longcat" to "longcat",
             "longcat-search" to "longcat",
             "bailian" to "bailian",
             "doubao" to "doubao",
-            "doubao-think" to "doubao",
+            "doubao-expert" to "doubao",
             "doubao-image" to "doubao",
             "Kimi" to "kimi",
             "deepseek" to "deepseek",
@@ -2473,7 +2957,6 @@ object ProxyServer {
             "glm-image" to "zhipu",
             "glm-image-hd" to "zhipu",
             "qwen" to "qwen",
-            "qwen-think" to "qwen",
             "wenxin" to "wenxin"
         )
         val data = org.json.JSONArray()

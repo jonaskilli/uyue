@@ -1173,7 +1173,6 @@ object ContentHelp {
 
     //  句中标点，由于某些网站常把“，”写为"."，故英文句点按照句中标点判断
     private const val MARK_SENTENCES_MID = ".，、,—…"
-    private const val MARK_SENTENCES_SAY = "问说喊唱叫骂道着答"
 
     //  XXX说：“”的冒号
     private const val MARK_QUOTATION_BEFORE = "，：,:"

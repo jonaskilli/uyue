@@ -44,6 +44,12 @@ object AudioCacheIndicatorManager {
         return raw.replace(Regex("[袮꧁]"), " ")
     }
 
+    /**
+     * 音频缓存文件名统一按原始章节名计算哈希：
+     * 替换/修复后的显示标题不参与音频缓存哈希，避免标题变化后缓存标记失效。
+     */
+    private fun cacheTitle(textChapter: TextChapter): String = textChapter.chapter.title
+
     /** 扫描当前章节各段落的缓存状态 */
     fun scanChapter(textChapter: TextChapter) {
         cachedParagraphMap.clear()

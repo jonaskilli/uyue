@@ -70,6 +70,9 @@ class ProxyService : android.app.Service() {
             ProxyServer.setHunyuanCookieList(hunyuan)
             ProxyServer.setDeepSeekTokenList(deepseek)
             ProxyServer.setMiniMaxTokenList(maxTokens, maxDetails)
+            ProxyServer.setMiniMaxCheckinDatesJson(
+                prefs.getString("minimax_checkin_dates", "{}") ?: "{}"
+            )
             ProxyServer.setLongCatConfigList(longcat)
             ProxyServer.setBailianConfigList(bailian)
 
@@ -138,6 +141,9 @@ class ProxyService : android.app.Service() {
         ProxyServer.setMiniMaxTokenList(
             loadList(lcPrefs, "max_tokens", "max_token"),
             loadList(lcPrefs, "max_token_details", "max_token_detail")
+        )
+        ProxyServer.setMiniMaxCheckinDatesJson(
+            lcPrefs.getString("minimax_checkin_dates", "{}") ?: "{}"
         )
         // 混元3（CNB）登录 Cookie 不经过 intent 传递，统一在此从配置还原，
         // 保证任何启动路径（界面启动 / 自动恢复）都能带上登录态 Cookie。

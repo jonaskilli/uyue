@@ -15,6 +15,15 @@ import io.legado.app.help.audiobook.JReadVoiceEngine
 
 class TtsPluginAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
+    /** 只用于配置卡片右上角标签外显，不改动配置里的 voiceTag 本身。 */
+    private fun displayTag(tag: String): String = when (tag.trim()) {
+        "括号1" -> "括号1【】"
+        "括号2" -> "括号2〖〗"
+        "括号3" -> "括号3「」"
+        "括号4" -> "括号4『』"
+        else -> tag.trim()
+    }
+
     private val rows = mutableListOf<ConfigListRow>()
     private var pluginsMap: Map<String, JReadVoiceEngine.VoicePlugin> = emptyMap()
 
@@ -453,7 +462,7 @@ class TtsPluginAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
                 tvTag.visibility = View.GONE
             } else {
                 tvTag.visibility = View.VISIBLE
-                tvTag.text = tag
+                tvTag.text = displayTag(tag)
             }
             val plugin = pluginsMap[config.pluginId]
             tvPluginName.text = if (plugin != null) displayNameForConfigCard(plugin) else ""

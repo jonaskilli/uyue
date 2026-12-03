@@ -43,6 +43,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.VisualTransformation
@@ -383,7 +384,11 @@ fun App(vm: ProxyViewModel) {
             onSelect = { vm.setSelectedIndex(it); showCookieDialog = false },
             onAdd = { vm.addCookie() },
             onDelete = { vm.removeCookie(it) },
-            onDismiss = { showCookieDialog = false }
+            onDismiss = { showCookieDialog = false },
+            neutralLabel = if (provider == "max") "清除签到记录" else null,
+            onNeutral = if (provider == "max") {
+                { vm.resetMiniMaxCheckinDatesToYesterday() }
+            } else null
         )
     }
     if (showTokenDialog) {
@@ -594,29 +599,21 @@ fun ProxyScreen(
     val portFlow by vm.port.collectAsState()
     val context = LocalContext.current
 
-    // 新增四项直接用模型名做标签：下拉里已有 cnb 通道的「混元3」，
-    // 再写汉字会分不清是哪个入口，故这里保持模型名原样。
+    // 直接用模型名做标签；下拉里已有 cnb 通道的「混元3」，写汉字会分不清入口。
+    // 剔除规则：同系列同时存在「基础版 + 带 think 版」时，只保留基础版；
+    // 豆包只保留生图 / 普通豆包 / 专家模式，其余变体（think/auto/pro）不占列表。
     val modelOptions = listOf(
         "hy3-preview" to "混元3",
         "hunyuan3" to "hunyuan3",
-        "hunyuan3-think" to "hunyuan3-think",
         "hunyuan4" to "hunyuan4",
-        "hunyuan4-think" to "hunyuan4-think",
         "hunyuan4-flash" to "hunyuan4-flash",
-        "hunyuan4-flash-think" to "hunyuan4-flash-think",
         "hunyuan-image" to "混元生图",
         "MiniMax-M3.1-Flash-Preview" to "M3.1-Flash-Preview",
         "MiniMax-M3" to "MiniMax-M3",
-        "MiniMax-M2.7" to "MiniMax-M2.7",
-        "MiniMax-M2.7-highspeed" to "MiniMax-M2.7-highspeed",
         "doubao" to "豆包",
-        "doubao-think" to "豆包-思考",
-        "doubao-auto" to "豆包-自动",
         "doubao-expert" to "豆包-专家",
-        "doubao-pro" to "豆包-Pro",
         "kimi" to "Kimi",
         "qwen" to "千问",
-        "qwen-think" to "千问-思考",
         "deepseek" to "DeepSeek",
         "zhipu" to "智谱",
         "glm-image-hd" to "智谱-电影级生图",
@@ -675,11 +672,10 @@ fun ProxyScreen(
     }
 
     Column(modifier) {
-        // 服务商选择：FlowRow 自动换行（与远程仓库一致）。
-        // 已知问题：换行到第二排的按钮「看得见却点不到」——Compose 绘制不裁剪所以显示得出来，
-        // 但点击命中测试会在 FlowRow 的布局边界处跳过整棵子树，触摸既到不了按钮也落不到别的组件。
-        // 因此 PROVIDERS 的顺序按常用程度排，把不常用的挤到第二排，保证常用的都在第一排可点。
+        // 服务商选择：FlowRow 自动换行。
+        // zIndex 提升命中顺序，避免下方输入框抢走换行后按钮的点击。
         FlowRow(
+            modifier = Modifier.zIndex(10f),
             verticalArrangement = Arrangement.Center,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -795,8 +791,6 @@ fun ProxyScreen(
         }
         Spacer(Modifier.height(2.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("模型:", style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.width(6.dp))
             ExposedDropdownMenuBox(
                 expanded = modelExpanded,
                 onExpandedChange = { modelExpanded = it },
@@ -825,25 +819,16 @@ fun ProxyScreen(
                 }
             }
             Spacer(Modifier.width(6.dp))
-            Text("流式回复", style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.width(6.dp))
+            Text("流式", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.width(4.dp))
             Switch(checked = streamMode, onCheckedChange = onStreamModeChange)
-        }
-        Spacer(Modifier.height(2.dp))
-        FlowRow(
-            verticalArrangement = Arrangement.Center,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            COutBtn(onClick = { ensureNotificationPermission() }, text = "通知权限")
-            COutBtn(onClick = { requestBatteryExemption() }, text = "电池优化")
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("完成回复后删除会话", style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.width(4.dp))
-                Switch(
-                    checked = deleteSessionAfterReply,
-                    onCheckedChange = onDeleteSessionChange
-                )
-            }
+            Spacer(Modifier.width(6.dp))
+            Text("完成后删除会话", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.width(4.dp))
+            Switch(
+                checked = deleteSessionAfterReply,
+                onCheckedChange = onDeleteSessionChange
+            )
         }
         Spacer(Modifier.height(2.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -880,10 +865,27 @@ fun ProxyScreen(
             }
         }
         Spacer(Modifier.height(2.dp))
-        Text(
-            "聊天: http://127.0.0.1:$portFlow/v1/chat/completions   生图: http://127.0.0.1:$portFlow/v1/images/generations",
-            style = MaterialTheme.typography.bodySmall
-        )
+        val chatUrl = "http://127.0.0.1:$portFlow/v1/chat/completions"
+        val imageUrl = "http://127.0.0.1:$portFlow/v1/images/generations"
+        // 两行网址在左、复制按钮贴最右，不额外占一行。
+        // 按当前选中的模型判断接口类型（含 image 视为生图，其余默认文本），
+        // 复制为「接口地址@@模型名@@00」，密钥固定 00。
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("聊天: $chatUrl", style = MaterialTheme.typography.bodySmall)
+                Text("生图: $imageUrl", style = MaterialTheme.typography.bodySmall)
+            }
+            COutBtn(onClick = {
+                val url = if (model.lowercase().contains("image")) imageUrl else chatUrl
+                val text = "$url@@$model@@00"
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("模型接口", text))
+                Toast.makeText(context, "已复制：$text", Toast.LENGTH_SHORT).show()
+            }, text = "复制")
+        }
         Spacer(Modifier.height(2.dp))
         HorizontalDivider()
         Spacer(Modifier.height(2.dp))
@@ -946,7 +948,9 @@ fun CredentialPickerDialog(
     onSelect: (Int) -> Unit,
     onAdd: () -> Unit,
     onDelete: (Int) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    neutralLabel: String? = null,
+    onNeutral: (() -> Unit)? = null
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -992,7 +996,12 @@ fun CredentialPickerDialog(
             Button(onClick = onAdd) { Text(addLabel) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (neutralLabel != null && onNeutral != null) {
+                    TextButton(onClick = onNeutral) { Text(neutralLabel) }
+                }
+                TextButton(onClick = onDismiss) { Text("关闭") }
+            }
         }
     )
 }

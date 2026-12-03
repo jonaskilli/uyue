@@ -260,4 +260,101 @@ object MiniMaxClient {
             }
         }
     }
+
+    // ── 每日签到 ──
+    private const val SIGNIN_BASE = "https://agent.minimax.cn"
+    private const val SIGNIN_TZ = "?timezone_id=Asia/Shanghai"
+
+    data class CheckInResult(
+        val ok: Boolean,        // 接口调用是否成功（含"已领取"，不含失败）
+        val claimed: Boolean,   // 本次是否真的领到了新积分
+        val points: Int,
+        val dayNo: Int,
+        val message: String
+    )
+
+    /**
+     * 用 OAuth token 执行每日签到。实测不需要 x-signature 等签名头，
+     * 唯一必需的是 query 参数 timezone_id=Asia/Shanghai。
+     * claim 幂等：当天已领时 claim_result=2，不重复加分。
+     */
+    suspend fun dailyCheckIn(token: String): CheckInResult = withContext(Dispatchers.IO) {
+        val headers = mapOf(
+            "Authorization" to "Bearer $token",
+            "User-Agent" to USER_AGENT,
+            "Accept" to "application/json, text/plain, */*",
+            "Origin" to SIGNIN_BASE,
+            "Referer" to "$SIGNIN_BASE/"
+        )
+
+        // 1. 查面板：确认今天是否可领，避免无谓 claim
+        val statusReq = Request.Builder()
+            .url("$SIGNIN_BASE/minimax-cloud/api/v1/signin/status$SIGNIN_TZ")
+            .get().apply { headers.forEach { (k, v) -> header(k, v) } }
+            .build()
+        var canClaim = false
+        var alreadyClaimed = false
+        var foundToday = false
+        var dayNo = 0
+        var points = 0
+        http.newCall(statusReq).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            val o = runCatching { JSONObject(body) }.getOrNull()
+            val code = o?.optJSONObject("base_resp")?.optInt("status_code", -1) ?: -1
+            if (code != 0) {
+                val msg = o?.optJSONObject("base_resp")?.optString("status_msg").orEmpty()
+                    .ifBlank { body.take(120) }
+                return@withContext CheckInResult(false, false, 0, 0, "查询签到状态失败: $msg")
+            }
+            val days = o?.optJSONObject("data")?.optJSONArray("days")
+            if (days != null) {
+                for (i in 0 until days.length()) {
+                    val d = days.optJSONObject(i) ?: continue
+                    if (d.optBoolean("is_today")) {
+                        foundToday = true
+                        dayNo = d.optInt("day_no")
+                        points = d.optInt("points") + d.optInt("bonus_points")
+                        // 实测：status=2 可领取，status=3 已领取；其它状态不能当作已签到
+                        when (d.optInt("status")) {
+                            2 -> canClaim = true
+                            3 -> alreadyClaimed = true
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if (!foundToday) {
+            return@withContext CheckInResult(false, false, points, dayNo, "签到面板未找到今天，已跳过")
+        }
+        if (alreadyClaimed) {
+            return@withContext CheckInResult(true, false, points, dayNo, "今天已签到过")
+        }
+        if (!canClaim) {
+            return@withContext CheckInResult(false, false, points, dayNo, "今天不可签到或状态未知")
+        }
+
+        // 2. 领取
+        val claimBody = "{}".toRequestBody(JSON_TYPE)
+        val claimReq = Request.Builder()
+            .url("$SIGNIN_BASE/minimax-cloud/api/v1/signin/claim$SIGNIN_TZ")
+            .post(claimBody).apply { headers.forEach { (k, v) -> header(k, v) } }
+            .header("Content-Type", JSON_TYPE.toString())
+            .build()
+        http.newCall(claimReq).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            val o = runCatching { JSONObject(body) }.getOrNull()
+            val code = o?.optJSONObject("base_resp")?.optInt("status_code", -1) ?: -1
+            if (code != 0) {
+                val msg = o?.optJSONObject("base_resp")?.optString("status_msg").orEmpty()
+                    .ifBlank { body.take(120) }
+                return@withContext CheckInResult(false, false, points, dayNo, "签到失败: $msg")
+            }
+            val data = o?.optJSONObject("data")
+            val got = data?.optInt("points") ?: points
+            val claimed = (data?.optInt("claim_result") ?: 0) != 2
+            return@withContext CheckInResult(true, claimed, got, data?.optInt("day_no") ?: dayNo,
+                if (claimed) "签到成功，+$got 积分" else "今天已签到过")
+        }
+    }
 }

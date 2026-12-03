@@ -37,6 +37,7 @@ import io.legado.app.help.tts.TtsEngineActivator
 import io.legado.app.lib.dialogs.SelectItem
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
+import io.legado.app.ui.book.toc.AiCacheFileUtil
 import io.legado.app.ui.book.read.page.entities.TextChapter
 import io.legado.app.utils.AudioCacheValidator
 import io.legado.app.utils.FileUtils
@@ -1943,6 +1944,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, nextIdx)
                     ?: continue
 
+                // 标题统一取 data.json 首行同口径：替换规则 + 双引号修复。
+                // 后续章节可能没有 TextChapter，不能依赖当前页排版或原始 chapter.title。
+                val segmentTitle = AiCacheFileUtil.chapterCacheTitle(book, chapter)
                 // 优先使用 ReadBook 已排版的 TextChapter 生成段列表，和主播放来源一致
                 val textChapter = ReadBook.textChapter(offset)
                 val segments: List<String>
@@ -1953,7 +1957,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     segments = textChapter.getNeedReadAloud(0, false, 0)
                         .split("\n")
                         .filter { it.isNotEmpty() }
-                    segmentTitle = textChapter.title
                 } else {
                     val rawContent = BookHelp.getContent(book, chapter) ?: continue
                     val contentProcessor = ContentProcessor.get(book)
@@ -1971,7 +1974,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         reSegment = book.getReSegment()
                     )
                     // 同步 TextChapter.getNeedReadAloud() 中对 [袮꧁] 的替换，确保缓存命中
-                    segments = bookContent.toString()
+                    bookContent.toString()
                         .replace(Regex("[袮꧁]"), " ")
                         .split("\n")
                         .filter { it.isNotEmpty() }

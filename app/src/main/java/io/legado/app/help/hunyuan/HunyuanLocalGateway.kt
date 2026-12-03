@@ -218,6 +218,9 @@ object HunyuanLocalGateway : Interceptor {
             loadList(p, "max_tokens", "max_token"),
             loadList(p, "max_token_details", "max_token_detail")
         )
+        ProxyServer.setMiniMaxCheckinDatesJson(
+            p.getString("minimax_checkin_dates", "{}") ?: "{}"
+        )
 
         val longcat = loadList(p, "longcat_configs", "longcat_config")
         ProxyServer.setLongCatConfigList(longcat)

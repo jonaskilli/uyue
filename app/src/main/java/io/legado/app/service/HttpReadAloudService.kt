@@ -56,6 +56,7 @@ import io.legado.app.help.tts.TtsEngineActivator
 import io.legado.app.help.tts.TtsWebSocketHelper
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
+import io.legado.app.ui.book.toc.AiCacheFileUtil
 import io.legado.app.utils.AudioCacheValidator
 import io.legado.app.utils.AudioConcatUtil
 import io.legado.app.utils.AudioConvertUtil
@@ -951,6 +952,7 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
                 currentCoroutineContext().ensureActive()
                 val targetIndex = currentIdx + i
                 val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, targetIndex) ?: break
+                val cacheTitle = AiCacheFileUtil.chapterCacheTitle(book, chapter)
                 val contentString = getPurifiedChapterContent(book, chapter)
                 val segments = mutableListOf<String>()
                 if (!contentString.isNullOrEmpty()) {
@@ -959,7 +961,12 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
                 segments.forEachIndexed { segIdx, rawText ->
                     currentCoroutineContext().ensureActive()
                     val fileName = getFileNameHelper(chapter.title, rawText, segIdx)
-                    val segmentText = applyTtsScripts(rawText, paragraphIndex = segIdx, chapterTitle = chapter.title, chapterParagraphs = segments)
+                    val segmentText = applyTtsScripts(
+                        rawText,
+                        paragraphIndex = segIdx,
+                        chapterTitle = cacheTitle,
+                        chapterParagraphs = segments
+                    )
                     val speakText = purifySpeakText(segmentText)
                         .replace(AppPattern.notReadAloudRegex, "")
 
