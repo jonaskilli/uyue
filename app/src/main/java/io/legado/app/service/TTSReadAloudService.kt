@@ -777,6 +777,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     putInt("para_index", index)
                     putInt("para_total", contentList.size)
                 }
+                putString("book_name", ReadBook.book?.name ?: "")
+                putString("chapter_title", chapterTitle)
             }
 
             val result = tts.runCatching {
@@ -2211,15 +2213,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     }
 
     private fun getFileNameHelper(title: String, content: String, index: Int = -1): String {
-        val t = title.trim()
-        val c = content.trim()
-        val engine = ReadAloud.ttsEngine ?: "default"
-        val voice = textToSpeech?.voice?.name ?: AppConfig.sysTtsVoiceName ?: "default"
-        val rate = (AppConfig.ttsSpeechRate + 5) / 10f
-        val indexPart = if (index >= 0) "|$index" else ""
-        val key = MD5Utils.md5Encode16("$engine|$voice|$rate$indexPart|$c")
-        val titlePart = if (t.isNotEmpty()) MD5Utils.md5Encode16(t) + "_" else ""
-        return "$titlePart$key"
+        // 11-21：算法收敛到 TtsCacheFileName（唯一权威实现），此处只剩转发。
+        // voice 与 getCacheFileForText 同口径：引擎实例的 voice.name 优先。
+        return TtsCacheFileName.sysTts(
+            title = title,
+            content = content,
+            index = index,
+            engine = ReadAloud.ttsEngine,
+            voice = textToSpeech?.voice?.name,
+        )
     }
 
     /**
@@ -2282,13 +2284,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     }
 
     private fun getCacheFileForText(text: String, index: Int = -1, chapterTitle: String = ""): File {
-        val engine = ReadAloud.ttsEngine ?: "default"
-        val rate = (AppConfig.ttsSpeechRate + 5) / 10f
-        val voice = textToSpeech?.voice?.name ?: AppConfig.sysTtsVoiceName ?: "default"
-        val indexPart = if (index >= 0) "|$index" else ""
-        val key = MD5Utils.md5Encode16("$engine|$voice|$rate$indexPart|$text")
-        val titlePart = if (chapterTitle.isNotEmpty()) MD5Utils.md5Encode16(chapterTitle.trim()) + "_" else ""
-        return File(ttsFolderPath, "$titlePart$key.wav")
+        // 11-21：算法收敛到 TtsCacheFileName（唯一权威实现），此处只剩转发。
+        // voice 取引擎实例的 voice.name 优先（写入时引擎已初始化）；
+        // 阅读页扫描侧拿不到引擎实例、回落设置项——正常情况两者一致。
+        val name = TtsCacheFileName.sysTts(
+            title = chapterTitle,
+            content = text,
+            index = index,
+        )
+        return File(ttsFolderPath, "$name.wav")
     }
 
     private fun hasSpeakFile(name: String): Boolean {
