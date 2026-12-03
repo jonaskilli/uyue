@@ -90,6 +90,18 @@ object ReadProgressFile {
         // 空串 = 无法确定书身份：UTTS 侧黄条判据要求 book 非空，自然不会出现假提示。
         bookName: String,
         chapterTitle: String,
+        // ===== 12-04 补回：播放推进时同步刷新缓冲段数 =====
+        //
+        // `bufferedAheadSegs` 原本只在**合成**时写入（reportSynthFront）。
+        // 但缓冲数的基准是「正在播放的段」（用户要求的口径），播放推进后
+        // 基准变了、数字却没跟着变——听几段之后数字会一直卡在旧值上，
+        // 而 UTTS 侧是拿这个旧数字往**新的播放位置**上画的，越听越偏。
+        // 长段播放时更明显：只靠 15s 心跳 touch() 续命，数字整段纹丝不动。
+        //
+        // 口径与 reportSynthFront 完全同一函数、同一基准（nowSpeak + 播放章标题），
+        // 两条路写同一个字段不会打架：谁最后写谁生效，但两者算的是同一个值。
+        // 传 -1 = 本笔没算（调用方没提供），保持旧值不动。
+        bufferedAhead: Int = -1,
     ) {
         // 同一段重复上报直接跳过：字幕同步循环 200ms 一跳，不挡会产生大量无谓写盘
         val book = bookName
@@ -122,6 +134,8 @@ object ReadProgressFile {
                 // 正文前缀（截 60 字）：日志行没有段号字段，「哪张卡是正在朗读」
                 // 靠章名+正文前缀匹配——正文是两边唯一的公共键（请求音频行 <b>正文</b>=原文）
                 json.put("segText", segText.take(60))
+                // 12-04 补回：段切换时同步刷新缓冲数（-1=没算，保持旧值）
+                if (bufferedAhead >= 0) json.put("bufferedAheadSegs", bufferedAhead)
                 json.put("at", System.currentTimeMillis())
                 f.writeText(json.toString())
             }
@@ -194,6 +208,71 @@ object ReadProgressFile {
             }
         }.onFailure {
             AppLog.putDebug("合成前沿写入失败: ${it.localizedMessage}")
+        }
+    }
+
+    /**
+     * 12-04 补回：**只刷新缓冲段数**（外加 `at`），不动播放组/合成组任何字段。
+     *
+     * ## 为什么需要它
+     * `bufferedAheadSegs` 有三处写入：合成提交（[reportSynthFront]）、段切换（[report]）。
+     * **合成"完成"这一刻没人写**——于是第 12 段落盘了，数字还停在上一笔提交时的值，
+     * 要等下一笔提交（约 2~4 秒后）才跳。用户看到的就是「明明已经合成好了，缓冲数不涨」。
+     *
+     * ## 与 [touch] 的区别
+     * touch 只续 `at`，不重算缓冲（字幕同步循环 200ms 一跳，重算太贵）；
+     * 本函数由**合成完成回调**调用（2~4 秒一次），自带重算，只写这一个字段。
+     *
+     * @param bufferedAhead -1 = 本次没算（调用方未提供），直接跳过
+     */
+    fun reportBufferedAhead(bufferedAhead: Int) {
+        if (bufferedAhead < 0) return
+        runCatching {
+            val dir = File(EngineDataDir.baseDir())
+            if (!dir.exists()) return@runCatching
+            synchronized(ioLock) {
+                val f = File(dir, FILE_NAME)
+                if (!f.exists()) return@runCatching
+                val json = runCatching { JSONObject(f.readText()) }
+                    .getOrElse { return@runCatching }
+                json.put("bufferedAheadSegs", bufferedAhead)
+                json.put("at", System.currentTimeMillis())
+                f.writeText(json.toString())
+            }
+        }.onFailure {
+            AppLog.putDebug("缓冲数刷新写入失败: ${it.localizedMessage}")
+        }
+    }
+
+    /**
+     * 12-04 补回：**换书瞬间把缓冲段数清零**。
+     *
+     * ## 为什么清账本不够
+     * `bufferedAheadSegs` 是**落盘字段**，只有段切换 [report]、
+     * 合成提交 [reportSynthFront]、合成完成 [reportBufferedAhead] 三条路会改它。
+     * 换书时清的是内存记账表 `preloadPreparedStore`，落盘那个数字没人动
+     * ⇒ 它停在换书前最后一笔的值上，直到下一次合成完成才被重算覆盖。
+     * 心跳 [touch] 只刷 `at`（字幕同步 200ms 一跳，重算太贵），救不了。
+     *
+     * ## 口径
+     * 换书后「新书还没备任何段」⇒ 缓冲就是 0，这是**真值**不是占位；
+     * 清零比留着旧书的数字诚实。
+     */
+    fun clearBufferedAhead() {
+        runCatching {
+            val dir = File(EngineDataDir.baseDir())
+            if (!dir.exists()) return@runCatching
+            synchronized(ioLock) {
+                val f = File(dir, FILE_NAME)
+                if (!f.exists()) return@runCatching
+                val json = runCatching { JSONObject(f.readText()) }
+                    .getOrElse { return@runCatching }
+                json.put("bufferedAheadSegs", 0)
+                json.put("at", System.currentTimeMillis())
+                f.writeText(json.toString())
+            }
+        }.onFailure {
+            AppLog.putDebug("缓冲数清零写入失败: ${it.localizedMessage}")
         }
     }
 

@@ -350,6 +350,139 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     /** 跨章预加载协程 */
     private var preloadJob: Job? = null
 
+    // ====== 12-04 补回：缓冲段数（吸顶进度条「缓冲 N 段」的数据源）======
+    //
+    // 背景：这个字段在生产线上（rollback/preload-base）一直有，12-04 的减法分支
+    // playback-reset 从更早的基线 cf750ad1 拉出来，整条链没带过来。
+    // 它**不属于预热机制**：口径是「从当前段往后连续还能连听多少段」，
+    // 判据纯缓存文件存在性，与预热有没有被删无关 —— 剪掉预热后这个数字照样该有。
+    //
+    // 与生产线的简化差异（刻意）：生产线还并了 `preloadPreparedStore` 内存记账
+    // （预热落盘那一刻记的权威事实）。减法分支没有预热，自然也没有那张账本，
+    // 这里**只按缓存文件判**——判据与播放路径 `synthesizeText` 开头那条命中判据
+    // 同源（file.exists && length>0），保证「数成已备的，播放时一定真能秒播」。
+    //
+    // 短时缓存：countBufferedAhead 要扫剩余段、最多 400+ 次 stat，
+    // 而播放主链（段切换/合成完成）调得不算稀，500ms 内同起点直接返回上次结果。
+    private class BufferedCountCache(val key: String, val at: Long, val value: Int)
+    private var bufferedCountCache: BufferedCountCache? = null
+    private val BUFFERED_COUNT_TTL_MS = 500L
+
+    /**
+     * 从 [fromSeg] 之后起算，**连续不断档**能连听多少段（本章 → 后续章接着数）。
+     *
+     * 口径（12-04 沿生产线定稿，勿改）：
+     *   · 从 fromSeg+1 起逐段判定，遇到第一个未备段立即停；
+     *   · 本章数到章末都不断档，才继续下一章、从第 0 段接着连续数；
+     *   · 纯符号段 / 空段不算缺口：播放侧本来就不念它们，跳过并继续往后数。
+     *
+     * 任何异常或算不出（段表章号与当前章不一致、入参无效）返回 -1，
+     * UTTS 侧对 -1 的处理是「不显示这个数字」，宁可少一个数字不显示假数据。
+     */
+    private fun countBufferedAhead(fromSeg: Int, chapterTitle: String): Int {
+        return runCatching {
+            if (fromSeg < 0 || contentList.isEmpty()) return -1
+            // 切章窗口保护：contentList 未必属于当前章（切章瞬间段表还是旧章的），
+            // 拿新章段号去索引旧段表会全错位 ⇒ 直接不给数字。
+            if (contentListChapterIndex >= 0 &&
+                contentListChapterIndex != ReadBook.durChapterIndex
+            ) return -1
+            val cacheKey = "$fromSeg|$chapterTitle"
+            bufferedCountCache?.let { c ->
+                if (c.key == cacheKey &&
+                    SystemClock.elapsedRealtime() - c.at < BUFFERED_COUNT_TTL_MS
+                ) return c.value
+            }
+            // 某段算不算「已备」：空段/纯符号返回 null（跳过，既不断档也不计数）
+            fun segDoneOrSkip(raw: String, i: Int, title: String): Boolean? {
+                if (raw.isBlank()) return null
+                if (raw.matches(AppPattern.notReadAloudRegex)) return null
+                val f = runCatching { getCacheFileForText(raw, i, title) }.getOrNull() ?: return false
+                return f.exists() && f.length() > 0
+            }
+            val start = (fromSeg + 1).coerceAtLeast(0)
+            var localN = 0
+            var gap = false
+            for (i in start..contentList.lastIndex) {
+                val raw = runCatching { getRawText(i) }.getOrNull()
+                if (raw == null) { gap = true; break }
+                val done = segDoneOrSkip(raw, i, chapterTitle)
+                if (done == null) continue           // 空段/纯符号：跳过，不算断档
+                if (!done) { gap = true; break }     // 第一个未备 ⇒ 立即停
+                localN++
+            }
+            if (gap) {
+                bufferedCountCache = BufferedCountCache(cacheKey, SystemClock.elapsedRealtime(), localN)
+                return localN
+            }
+            // 本章一路无断档 ⇒ 继续后续章接着数（上界=用户设的预下载章数）
+            var crossN = 0
+            runCatching {
+                val book = ReadBook.book ?: return@runCatching
+                val limit = AppConfig.audioPreDownloadNum.coerceAtLeast(0)
+                if (limit <= 0) return@runCatching
+                val curIdx = if (contentListChapterIndex >= 0) contentListChapterIndex
+                else ReadBook.durChapterIndex
+                for (offset in 1..limit) {
+                    val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, curIdx + offset)
+                        ?: break
+                    val segTitle = AiCacheFileUtil.chapterCacheTitle(book, chapter)
+                    val segs = buildPreloadSegments(book, chapter, segTitle, offset) ?: break
+                    var chapterConsecutive = 0
+                    var gapHere = false
+                    for (si in segs.indices) {
+                        val done = segDoneOrSkip(segs[si], si, segTitle)
+                        if (done == null) continue
+                        if (!done) { gapHere = true; break }
+                        chapterConsecutive++
+                    }
+                    crossN += chapterConsecutive
+                    if (gapHere) break      // 下一章一旦遇缺口立即停
+                }
+            }
+            val total = localN + crossN
+            bufferedCountCache = BufferedCountCache(cacheKey, SystemClock.elapsedRealtime(), total)
+            total
+        }.getOrElse { -1 }
+    }
+
+    /**
+     * 12-04 补回：构建某一章的朗读段列表（预下载与缓冲计数共用同一口径）。
+     *
+     * 抽出来的原因：段表口径分叉会让缓存键 index 对不上，预加载白合成、
+     * 缓冲数也会数不准。这里保证两边走**同一个函数、同一套过滤**。
+     * [offset] 是相对当前章的前跳章数（1=下一章），用于 ReadBook.textChapter 取已排版章节。
+     */
+    private fun buildPreloadSegments(
+        book: io.legado.app.data.entities.Book,
+        chapter: io.legado.app.data.entities.BookChapter,
+        segmentTitle: String,
+        offset: Int,
+    ): List<String>? {
+        val textChapter = ReadBook.textChapter(offset)
+        if (textChapter != null && textChapter.pages.isNotEmpty()) {
+            return textChapter.getNeedReadAloud(0, false, 0)
+                .split("\n")
+                .filter { it.isNotEmpty() }
+        }
+        val rawContent = BookHelp.getContent(book, chapter) ?: return null
+        val contentProcessor = ContentProcessor.get(book)
+        val bookContent = contentProcessor.getContent(
+            book = book,
+            chapter = chapter,
+            content = rawContent,
+            includeTitle = true,
+            useReplace = AppConfig.replaceEnableDefault && book.getUseReplaceRule(),
+            chineseConvert = AppConfig.chineseConverterType != 0,
+            fixQuote = book.getFixQuote(),
+            reSegment = book.getReSegment()
+        )
+        return bookContent.toString()
+            .replace(Regex("[袮꧁]"), " ")
+            .split("\n")
+            .filter { it.isNotEmpty() }
+    }
+
     // ====== 字幕同步 ======
     private var subtitleSyncJob: Job? = null
     /** 音效规则计算任务。与字幕同步循环解耦，避免长段落计算阻塞字幕显示 */
@@ -513,6 +646,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     completer.complete(targetFile)
                 } else {
                     completer.complete(null)
+                }
+            }
+            // ===== 12-04 补回：合成完成时刷新缓冲段数 =====
+            //
+            // 不补这一处的后果：bufferedAheadSegs 只在「提交」时写，而提交到落盘
+            // 之间有 2~4 秒——第 12 段已经合成好了，数字还停在提交时的 3，
+            // 用户看到的就是「明明合成好了，缓冲数不涨」。
+            //
+            // 为什么丢到 IO 线程：countBufferedAhead 要扫剩余段、最多 400+ 次 stat，
+            // 而 onDone 是**引擎回调线程**，在上面做全扫会拖慢回调、连带影响下一段。
+            // 500ms 结果缓存也在，连续完成时不会重复全扫。
+            synthScope.launch {
+                runCatching {
+                    val title = textChapter?.chapter?.title ?: textChapter?.title ?: ""
+                    val n = countBufferedAhead(nowSpeak, title)
+                    if (n >= 0) io.legado.app.help.ReadProgressFile.reportBufferedAhead(n)
                 }
             }
         }
@@ -1740,6 +1889,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             // 本服务段表所属那一章的标题，不再让读方另读 ReadBook.curTextChapter。
                             readAloudBookName,
                             textChapter?.chapter?.title ?: textChapter?.title ?: "",
+                            // 12-04 补回：段切换时同步刷新缓冲段数。
+                            // 不传的话数字会卡在旧值上，而 UTTS 是拿它往**新播放位置**上画的，
+                            // 越听越偏（长段更明显，只靠 15s touch() 续命时整段纹丝不动）。
+                            // 算不出来时 countBufferedAhead 返回 -1 = 保持旧值不动。
+                            countBufferedAhead(
+                                nowSpeak,
+                                textChapter?.chapter?.title ?: textChapter?.title ?: "",
+                            ),
                         )
                         lastNowSpeak = nowSpeak
                         lastProgressHeartbeatMs = System.currentTimeMillis()
@@ -1941,36 +2098,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 标题统一取 data.json 首行同口径：替换规则 + 双引号修复。
                 // 后续章节可能没有 TextChapter，不能依赖当前页排版或原始 chapter.title。
                 val segmentTitle = AiCacheFileUtil.chapterCacheTitle(book, chapter)
-                // 优先使用 ReadBook 已排版的 TextChapter 生成段列表，和主播放来源一致
-                val textChapter = ReadBook.textChapter(offset)
-                val segments: List<String> = if (textChapter != null && textChapter.pages.isNotEmpty()) {
-                    // 11-13：主播放 contentList 已恒按整章段落切（BaseReadAloudService），
-                    // 预加载必须同口径——否则缓存键 index 分叉，预加载白合成
-                    textChapter.getNeedReadAloud(0, false, 0)
-                        .split("\n")
-                        .filter { it.isNotEmpty() }
-                } else {
-                    val rawContent = BookHelp.getContent(book, chapter) ?: continue
-                    val contentProcessor = ContentProcessor.get(book)
-                    // includeTitle=true 与 TextChapter.getNeedReadAloud() 输出保持一致：
-                    // TextChapterLayout 排版时会把标题也写入 TextPage.text，
-                    // 所以 getNeedReadAloud().split("\n") 的第一个元素就是标题。
-                    val bookContent = contentProcessor.getContent(
-                        book = book,
-                        chapter = chapter,
-                        content = rawContent,
-                        includeTitle = true,
-                        useReplace = AppConfig.replaceEnableDefault && book.getUseReplaceRule(),
-                        chineseConvert = AppConfig.chineseConverterType != 0,
-                        fixQuote = book.getFixQuote(),
-                        reSegment = book.getReSegment()
-                    )
-                    // 同步 TextChapter.getNeedReadAloud() 中对 [袮꧁] 的替换，确保缓存命中
-                    bookContent.toString()
-                        .replace(Regex("[袮꧁]"), " ")
-                        .split("\n")
-                        .filter { it.isNotEmpty() }
-                }
+                // 12-04：段表构建抽到 buildPreloadSegments()，与缓冲计数共用同一口径
+                //（口径分叉会让缓存键 index 对不上，预加载白合成、缓冲数数不准）。
+                val segments: List<String> = buildPreloadSegments(book, chapter, segmentTitle, offset)
+                    ?: continue
 
                 if (segments.isEmpty()) continue
 

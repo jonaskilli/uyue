@@ -396,7 +396,11 @@ object DialogRoleManager {
     }
 
     private fun realignCacheIfNeeded(textChapter: TextChapter, bookName: String) {
-        if (!AppConfig.roleAnnotationRealignment) return
+        // 12-04 用户令：删掉「标注缓存自动重排」设置项——这是默认行为，不需要手动选。
+        // 原来这里读 AppConfig.roleAnnotationRealignment 决定开不开，现在恒为开：
+        // 替换规则改正文后，角色分析结果自动对到新位置，不用重新分析。
+        // （字段与 PreferKey 保留，仅 UI 入口撤掉；这样老用户的旧值不会因缺失而报错，
+        //   而本判据已不再读它，行为对所有人一致。）
         val chapterTitle = textChapter.title
         if (chapterTitle.isBlank()) return
         val cacheKey = "$bookName|$chapterTitle"
