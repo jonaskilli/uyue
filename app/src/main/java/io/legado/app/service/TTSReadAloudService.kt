@@ -2130,12 +2130,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 结果：每点一次播放，就把已提交过的段重新烧一遍。
                     //
                     // 修法：预下载这一侧不看时间窗，直接看「这笔到底有没有在飞」。
-                    // 在途登记仍在 ⇒ 跳过（有人正在合，等它落盘即可）；
-                    // 冷却记录仍在 ⇒ 也跳过（刚被掐、马上会落盘或已落盘）。
-                    // 两者都不在 ⇒ 正常提交。这不会永久卡住：登记/冷却都会被
-                    // synthScope 那笔在完成或取消时清掉（见 synthesizeText ③）。
+                    // 在途登记仍在 ⇒ 跳过（有人正在合，等它落盘即可）。
+                    // 两者都不在 ⇒ 正常提交。
+                    //
+                    // ⚠️ 12-04 复核修正：**不能**用 canceledAt 做跳过判据。
+                    // 起初我写了 `if (canceledAt.containsKey(path)) continue`，
+                    // 以为冷却记录「会被清掉」——查证后是错的：
+                    //   · 取消分支（catch CancellationException）写 canceledAt 后**直接 throw**，
+                    //     跳过下面的 inFlightSyntheses.remove / canceledAt.remove；
+                    //   · canceledAt 唯一的清理点是 `synthesizeText()` 开头的惰性复查，
+                    //     **只有该段再次被播放请求时才会走到**。
+                    // 于是：某段在预下载途中被 play() 掐掉后，若用户再没读到这里
+                    // （跨章预下载的段经常如此），canceledAt 永久残留 ⇒ 我这条判据
+                    // 会把它**永久排除**在预下载之外 ⇒ 该段缓存永远不再生成。
+                    // 冷却窗口本身只有 1.2s，拿它挡预下载既不必要（时间窗已过期）
+                    // 又有残留风险，故只保留「在途」这一条。
                     if (inFlightSyntheses.containsKey(cacheFile.absolutePath)) continue
-                    if (canceledAt.containsKey(cacheFile.absolutePath)) continue
 
                     val utteranceId = "PRELOAD_${AppConst.APP_TAG}_${System.currentTimeMillis()}_${offset}_$i"
                     // 11-14：预加载跨章，显式报自己的章序/总段数——不传的话
