@@ -447,6 +447,43 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     }
 
     /**
+     * 12-04 复核补：**在主线程之外**算缓冲段数并上报。
+     *
+     * ## 为什么必须走这里
+     *
+     * `countBufferedAhead` 要扫剩余段、最多 400+ 次 `stat`（/sdcard 是 FUSE，
+     * 单次 stat 比内存慢一到两个数量级），跨章还要查 `appDb` + 读章节正文 +
+     * 跑 `ContentProcessor` 正则。它原本在 `startSubtitleSync()` 的
+     * `lifecycleScope.launch{}`（**默认 Main 调度器**）里同步调用 ⇒ 主线程停顿。
+     *
+     * 单独算一次通常只有几十毫秒（`buildPreloadSegments` 遇第一个未备段就 break），
+     * 但**预下载把后面几章备满**时，它会数穿整章甚至后续几章 ⇒ 单次 0.5~2 秒
+     * 主线程停顿，极端情况 ANR。Room 开了 `allowMainThreadQueries` 所以不会崩，
+     * 只会卡——这种「不崩但卡」最难排查，所以从根上挪走。
+     *
+     * ## 为什么不直接在 report() 里传 -1 就完事
+     *
+     * `report()` 的 `bufferedAhead` 参数是同步入参，传 -1 只表示「这笔没算」，
+     * 数字就永远不更新了。必须**异步算完再单独调 `reportBufferedAhead(n)`**
+     * （那个函数本来就是「只刷这一个字段」，不碰段号/正文/合成组）。
+     *
+     * ## 去重
+     *
+     * 段切换是 200ms 一跳，但只在 `nowSpeak != lastNowSpeak` 时才进来，本身不密。
+     * 前一笔没算完就再进来时，`bufferedRefreshJob` 直接 cancel 旧的——旧结果
+     * 对应旧段号，算出来也是过期的，不如不算。
+     */
+    private fun refreshBufferedAheadAsync(fromSeg: Int, chapterTitle: String) {
+        bufferedRefreshJob?.cancel()
+        bufferedRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                val n = countBufferedAhead(fromSeg, chapterTitle)
+                if (n >= 0) io.legado.app.help.ReadProgressFile.reportBufferedAhead(n)
+            }
+        }
+    }
+
+    /**
      * 12-04 补回：构建某一章的朗读段列表（预下载与缓冲计数共用同一口径）。
      *
      * 抽出来的原因：段表口径分叉会让缓存键 index 对不上，预加载白合成、
@@ -485,6 +522,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     // ====== 字幕同步 ======
     private var subtitleSyncJob: Job? = null
+    /** 12-04 复核补：缓冲段数的异步刷新任务（见 refreshBufferedAheadAsync 的注释）。 */
+    private var bufferedRefreshJob: Job? = null
     /** 音效规则计算任务。与字幕同步循环解耦，避免长段落计算阻塞字幕显示 */
     private var effectCalcJob: Job? = null
     private var currentSubtitles: List<String> = emptyList()
@@ -801,24 +840,41 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 翻页 / 切章」这类正常的主动取消，会把在途那几段永久静音
                 // （真机日志：stop → onDestroy → 「TTS合成异常 Job was cancelled」→ 静音占位）。
                 // 取消必须原样抛出，让调用方走取消分支而不是失败分支。
-                val result = try {
-                    doSynthesizeText(text, utteranceId, index, chapterTitle, rawText)
-                } catch (e: CancellationException) {
-                    // 11-14（方案 A）：取消不立即销账——留一个冷却记录，让紧接着的
-                    // 同 key 调用方先复查缓存再决定，避免「掐掉→重提→再掐」空转。
-                    // 只登记时间，不保留 CompletableDeferred（那个已完成，留着会误导等待方）。
-                    canceledAt[cacheKey] = System.currentTimeMillis()
+                //
+                // 12-04 复核补：**收尾放进 finally**，不能只靠 catch(Exception)。
+                // 原来三行清理（remove inFlight / remove canceledAt / complete mine）
+                // 写在 try/catch 之后，而 `catch (e: Exception)` 接不住 Error
+                // （OOM、StackOverflow 在长文本正则/大字节数组上并非不可能）——
+                // 一旦抛 Error，这三行全跳过：
+                //   ① `inFlightSyntheses` 残留 ⇒ 该段被永久排除在预下载之外，缓存永不生成；
+                //   ② `mine` 永不 complete ⇒ 所有 `mine.await()` 的持有者永久挂住。
+                // 两条都比「这一笔合成失败」严重得多。finally 无条件收尾。
+                var result: File? = null
+                // 取消标记：取消路径要**留着** canceledAt 做 1.2s 冷却（11-14 方案 A），
+                // 其它路径才清。finally 无条件删会把冷却立刻抹掉 ⇒ 回到「掐掉→重提→再掐」空转。
+                var isCancelled = false
+                try {
+                    result = try {
+                        doSynthesizeText(text, utteranceId, index, chapterTitle, rawText)
+                    } catch (e: CancellationException) {
+                        // 11-14（方案 A）：取消不立即销账——留一个冷却记录，让紧接着的
+                        // 同 key 调用方先复查缓存再决定，避免「掐掉→重提→再掐」空转。
+                        // 只登记时间，不保留 CompletableDeferred（那个已完成，留着会误导等待方）。
+                        canceledAt[cacheKey] = System.currentTimeMillis()
+                        isCancelled = true
+                        mine.completeExceptionally(e)
+                        throw e
+                    } catch (e: Exception) {
+                        AppLog.put("TTS合成异常\n${e.localizedMessage}", e)
+                        null
+                    }
+                } finally {
+                    // 无条件收尾：账簿清干净 + 等待方一定被放行。
+                    if (!mine.isCompleted) mine.complete(result)
                     inFlightSyntheses.remove(cacheKey)
-                    mine.completeExceptionally(e)
-                    throw e
-                } catch (e: Exception) {
-                    AppLog.put("TTS合成异常\n${e.localizedMessage}", e)
-                    null
+                    // 正常出结果（成功或失败）才清冷却；取消路径要留着它做冷却窗口。
+                    if (!isCancelled) canceledAt.remove(cacheKey)
                 }
-                inFlightSyntheses.remove(cacheKey)
-                // 正常出结果（成功或失败）就清掉冷却，免得 1.2 秒内重播被误挡
-                canceledAt.remove(cacheKey)
-                mine.complete(result)
             }
         }
         // 持有者（即提交这一笔的人）可被取消，发给引擎的那笔请求照旧跑完并落缓存
@@ -1893,10 +1949,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             // 不传的话数字会卡在旧值上，而 UTTS 是拿它往**新播放位置**上画的，
                             // 越听越偏（长段更明显，只靠 15s touch() 续命时整段纹丝不动）。
                             // 算不出来时 countBufferedAhead 返回 -1 = 保持旧值不动。
-                            countBufferedAhead(
-                                nowSpeak,
-                                textChapter?.chapter?.title ?: textChapter?.title ?: "",
-                            ),
+                            //
+                            // 12-04 复核补：**这里传 -1，数字改由 IO 线程异步算完再单刷**。
+                            // 原先在这里直接调 countBufferedAhead()——而本循环跑在
+                            // lifecycleScope.launch{} 的**主线程**上，那函数要扫 400+ 次
+                            // stat（/sdcard 是 FUSE）+ 跨章读正文跑正则，「预下载备满后面几章」
+                            // 时单次能卡主线程 0.5~2 秒，极端 ANR。
+                            // 见 refreshBufferedAheadAsync() 的注释。
+                            -1,
+                        )
+                        refreshBufferedAheadAsync(
+                            nowSpeak,
+                            textChapter?.chapter?.title ?: textChapter?.title ?: "",
                         )
                         lastNowSpeak = nowSpeak
                         lastProgressHeartbeatMs = System.currentTimeMillis()
@@ -1927,6 +1991,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         subtitleSyncJob = null
         effectCalcJob?.cancel()
         effectCalcJob = null
+        // 12-04 复核补：异步刷缓冲数的任务也要一起停——否则停止朗读后它算完
+        // 还会调 reportBufferedAhead()，把 bufferedAheadSegs 写回一个「刚清空」
+        // 的进度文件里，日志页那条「正在朗读」可能因此复活成幽灵行。
+        bufferedRefreshJob?.cancel()
+        bufferedRefreshJob = null
         lastNowSpeak = -1
         currentSubtitles = emptyList()
         currentSubtitleCharRanges = emptyList()
