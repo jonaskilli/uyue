@@ -86,14 +86,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private const val PRELOAD_TRIGGER_REMAIN = 5
 
         /**
-         * 批量预热每批段数（11-15，路 C）。
-         *
-         * 为什么是 4：取消粒度＝整批。用户跳段时这一批的预热成果全部作废
-         * （系统 TTS 的 PCM 流无段边界，UTTS 侧也只能整批丢），
-         * 4 段 × 约 3.4s 的最坏损失可接受；再大就会「跳一下损失十几秒算力」。
-         */
-        private const val PRELOAD_BATCH_SIZE = 4
-        /**
          * 11-16：播放请求的「首回调看门狗」（毫秒）。
          *
          * 引擎提交返回 SUCCESS 却连 onStart 都不回调时，旧逻辑要等满

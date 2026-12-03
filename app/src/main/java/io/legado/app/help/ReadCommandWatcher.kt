@@ -38,16 +38,6 @@ import java.io.File
  *    也会直接命中旧 wav，重新合成白做），再调 `ReadAloud.play(singleParagraph=true)`
  *    重新请求合成并播放这一段。
  *
- * ## 与 UTTS 侧合成缓存的关系
- * UTTS 还有一层它自己的 synth_cache（按最终文本 + 音色参数哈希）。U阅 这里删的是
- * **自己的 wav**，光删它不够——UTTS 命中自己缓存会秒回旧音频。所以命令里带
- * `purgeCache=true` 时，本对象同时向 UTTS 的旁路名单登记（见下方 `armSynthBypass`）。
- * 旁路名单走的是 UTTS 的 `SynthCacheBypass`——但那是 UTTS 进程内的内存状态，
- * 本 App 改不到。故实际做法：U阅 删共享缓存目录里对应条目是做不到键的，
- * 只能靠 UTTS 收到**新的重合成请求**时自己按文本放行。
- * ⇒ 因此本命令携带 `purgeCache` 语义，由 UTTS 侧在收到该请求前已 arm 好；
- *   本对象只负责「删 U阅 自己的 wav + 触发一次单段重新请求」。
- *
  * ## 时序
  * UTTS 写命令 → FileObserver（盯目录，因写入用 tmp+rename）→ 读文件 → 校验 →
  * 切主线程执行。失败全程静默（只留 AppLog），绝不影响正常阅读。
