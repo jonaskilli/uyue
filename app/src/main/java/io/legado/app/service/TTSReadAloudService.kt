@@ -478,7 +478,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         bufferedRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
                 val n = countBufferedAhead(fromSeg, chapterTitle)
-                if (n >= 0) io.legado.app.help.ReadProgressFile.reportBufferedAhead(n)
+                if (n < 0) return@runCatching
+                // 12-04 复核备注：cancel 是 best-effort——正在跑的 countBufferedAhead 是
+                // 阻塞式（File.exists 链），取消信号中途不会打断它，它算完仍会走到这里。
+                // stopSubtitleSync 里 cancel 之后 ReadProgressFile.clear() 已经把进度文件清空，
+                // 若这笔恰好在清空后才 reportBufferedAhead，就会把 bufferedAheadSegs 写回去
+                // ⇒ 日志页那条「正在朗读」幽灵行偶发复活（纯显示、自愈、不崩）。
+                // 自查一次 isActive 挡掉绝大多数窗口；剩下的窄窗口靠 reportBufferedAhead
+                // 内部的「文件不存在就 return」兜底（clear() 会把文件内容清掉）。
+                if (!isActive) return@runCatching
+                io.legado.app.help.ReadProgressFile.reportBufferedAhead(n)
             }
         }
     }
