@@ -40,9 +40,9 @@ object HttpTtsAudioCache {
         baseDir.absolutePath + File.separator + "httpTTS" + File.separator
     }
 
-    /** 系统TTS缓存目录（与 TTSReadAloudService.ttsFolderPath 保持一致） */
+    /** 系统TTS缓存目录（11-28：解析收敛到 TtsAudioCacheDir，与播放侧同源） */
     private val sysTtsCacheDir: File by lazy {
-        File(appCtx.externalCacheDir, "systemTTS").apply { if (!exists()) mkdirs() }
+        io.legado.app.help.TtsAudioCacheDir.dir().apply { if (!exists()) mkdirs() }
     }
 
     private fun speechRate(): Int {

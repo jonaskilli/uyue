@@ -31,6 +31,7 @@ import io.legado.app.data.appDb
 import io.legado.app.help.MediaHelp
 import io.legado.app.help.book.BookHelp
 import io.legado.app.help.book.ContentProcessor
+import io.legado.app.help.TtsAudioCacheDir
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.tts.TtsEngineActivator
@@ -75,7 +76,8 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * 系统TTS仅负责把文本 synthesizeToFile 合成到本地缓存文件，
  * 播放调度、ExoPlayer 管理、字级进度、缓存清理全部复用 HttpReadAloudService 模式。
- * 音频缓存目录：externalCacheDir/systemTTS/
+ * 音频缓存目录：Download/chajian/uyue-utts/audio-cache/（11-28 起与日志、synth-cache
+ * 同住共享根，文件管理器可见；无「所有文件访问」权限时自动回落 externalCacheDir/systemTTS/）。
  */
 class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener, Player.Listener {
 
@@ -264,10 +266,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     // ====== 缓存目录 ======
     private val ttsFolderPath: String by lazy {
-        val baseDir = externalCacheDir ?: cacheDir
-        val dir = File(baseDir, "systemTTS")
-        if (!dir.exists()) dir.mkdirs()
-        dir.absolutePath + File.separator
+        // 11-28：目录解析收敛到 TtsAudioCacheDir（唯一权威）——共享目录
+        // Download/chajian/uyue-utts/audio-cache，与日志/synth-cache 同根、
+        // 文件管理器可见；无「所有文件访问」权限时自动回落到旧 externalCacheDir/systemTTS。
+        TtsAudioCacheDir.path()
     }
 
     // ====== 合成核心 ======

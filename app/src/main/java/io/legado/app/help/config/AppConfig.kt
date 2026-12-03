@@ -1208,8 +1208,8 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
         val baseDir = appCtx.getExternalFilesDir(null) ?: appCtx.filesDir
         FileUtils.delete(baseDir.absolutePath + File.separator + "httpTTS")
         FileUtils.delete(baseDir.absolutePath + File.separator + "httpTTS_cache")
-        // 清理系统TTS缓存（与 TTSReadAloudService 的 ttsFolderPath 保持一致）
-        val sysTtsCacheDir = File(appCtx.externalCacheDir, "systemTTS")
+        // 清理系统TTS缓存（11-28：目录解析收敛到 TtsAudioCacheDir，与播放侧同源）
+        val sysTtsCacheDir = io.legado.app.help.TtsAudioCacheDir.dir()
         if (sysTtsCacheDir.exists()) {
             FileUtils.listDirsAndFiles(sysTtsCacheDir.absolutePath)?.forEach {
                 FileUtils.delete(it.absolutePath)

@@ -26,8 +26,9 @@ object AudioCacheIndicatorManager {
     }
 
     private val sysTtsFolderPath: String by lazy {
-        val baseDir = appCtx.externalCacheDir ?: appCtx.cacheDir
-        baseDir.absolutePath + File.separator + "systemTTS" + File.separator
+        // 11-28：与播放写入侧同源解析（TtsAudioCacheDir），否则改版后
+        // 扫描侧还在看旧目录 → 阅读页缓存标记全部消失。
+        io.legado.app.help.TtsAudioCacheDir.path()
     }
 
     /** 判断当前是否使用 HttpTTS */
