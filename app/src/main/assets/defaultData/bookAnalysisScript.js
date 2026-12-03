@@ -18,6 +18,56 @@ function _readText(path) {
     try { return String(java.readExternalFile(path) || ""); } catch (e) { return ""; }
 }
 function _log(msg) { try { java.log("[全书分析] " + msg); } catch (e) {} }
+
+// ===================== 12-04：建卡结构对齐朗读规则 =====================
+//
+// 目标（用户令）：「全书分析出来角色都能无缝承接咱们的朗读规则」。
+// 全书分析先跑完建一批卡，朗读时规则再接手这张表——两边字段语义必须一致，
+// 否则规则会把分析产的卡当成「外来卡 / app 手动固定卡」而绕开它。
+//
+// 三个必改项（对照朗读规则 v1.7.79）：
+//
+// ① usageCount 必须 99，不能 100
+//    规则 `characterRecords` 载入时有一条归一判据（见规则 line ~2548）：
+//      「usageCount===100 且 age!=='主角' 且 **无** genderAgeHistory ⇒ app 手动固定卡，保持不动」
+//    本脚本旧版恰好同时命中「100 + 无 genderAgeHistory」⇒ 判成固定卡 ⇒
+//    规则主流程 `usageCount === 100` 早退分支命中 ⇒ 计数与性别年龄历史永不累积、
+//    声龄重估（reEvaluateCharacter）永不触发 ⇒ **整个声龄账本对这批卡失效**。
+//    规则的 resetUsageCount 就是 99（100/50 是 app「固定音色/收藏」哨兵，不可占用）。
+//
+// ② 必须带 genderAgeHistory
+//    规则的声龄账本就是靠它累积「同一个人的性别年龄变化史」，并在 reEvaluateThreshold
+//    次后触发重估。没有这个字段 = 规则认为这张卡没有历史可复用，只能每次重判。
+//    格式与规则完全一致：`[{gender: <男/女/特殊>, age: <年龄段>}]`。
+//
+// ③ 必须带 tempVoice（空串）
+//    规则的 `tempVoice` 字段管「附身/夺舍/假扮/易容/变身」等声音临时改变的状态。
+//    全书分析阶段判不出这种状态（prompt 里也没有该输出），但**字段必须在**——
+//    规则读 `record.tempVoice === undefined` 与读空串是两种语义：前者会当成缺字段处理。
+//    这里给空串 = 「本阶段未观测到换声」，规则后续可正常写入。
+//
+// fixedVoice 保持 false：规则不用这个字段（它换声走换声面板/声龄账本，直接清 voice 即可
+// 重新分配），但留着与 app 手动建卡的结构一致，无害。
+function _newRecord(name, gender, age, aliases) {
+    var g = String(gender || "男").trim();
+    if (g !== "男" && g !== "女" && g !== "特殊") g = "男";
+    var a = String(age || "").trim();
+    if (!a) a = "青年";
+    return {
+        name: String(name || "").trim(),
+        aliases: String(aliases || name || "").trim(),
+        gender: g,
+        age: a,
+        voice: "",
+        // ① 99 而非 100：见上方注释。100 会被规则当成 app 固定卡而绕开计数。
+        usageCount: 99,
+        // ② 声龄账本的累积基础（格式与规则逐字一致）
+        genderAgeHistory: [{ gender: g, age: a }],
+        // ③ 换声状态字段（本阶段未观测到，给空串而非缺字段）
+        tempVoice: "",
+        fixedVoice: false
+    };
+}
 function padZero(num, len) {
     var s = String(num);
     while (s.length < len) s = "0" + s;
@@ -305,7 +355,14 @@ function parseNameResponse(taskJson, body) {
             if (!it || typeof it.name !== "string" || typeof it.gender !== "string" || typeof it.age !== "string") continue;
             var name = it.name.trim();
             if (name === "") continue;
-            var outItem = { name: name, gender: it.gender.trim(), age: it.age.trim() };
+            // 12-04：tempVoice 透传（附身/假扮/变身等临时换声状态）。
+            // 与朗读规则同名字段；判不出时 AI 会输出空串，这里原样带过去。
+            var outItem = {
+                name: name,
+                gender: it.gender.trim(),
+                age: it.age.trim(),
+                tempVoice: (it.tempVoice === undefined || it.tempVoice === null) ? "" : String(it.tempVoice).trim()
+            };
             if (typeof it.alias === "string" && it.alias.trim() !== "") outItem.alias = it.alias.trim();
             items[padZero(parseInt(key, 10), 2)] = outItem;
         }
@@ -724,15 +781,18 @@ function parseAliasResponse(taskJson, body, recordsJson, nameResultJson, aliasMe
                 if (pa && merged.indexOf(pa) === -1) merged.push(pa);
                 target.aliases = merged.join("|");
             } else {
-                records.unshift({
-                    name: String(pr.main || "").trim(),
-                    aliases: String(pr.main || "").trim() + "|" + String(pr.alias || "").trim(),
-                    gender: String(pr.gender || "男"),
-                    age: String(pr.age || "青年"),
-                    voice: "",
-                    usageCount: 100,
-                    fixedVoice: false
-                });
+                // 12-04：走统一建卡（usageCount=99 / genderAgeHistory / tempVoice，
+                // 详见 _newRecord 注释），保证规则能无缝接手。
+                var _n1 = _newRecord(
+                    String(pr.main || "").trim(),
+                    pr.gender,
+                    pr.age,
+                    String(pr.main || "").trim() + "|" + String(pr.alias || "").trim()
+                );
+                // 换声状态：取主名那一侧的结果（rx/ry 里哪个是主名就用哪个）
+                if (rx && rx.tempVoice) _n1.tempVoice = String(rx.tempVoice);
+                else if (ry && ry.tempVoice) _n1.tempVoice = String(ry.tempVoice);
+                records.unshift(_n1);
             }
         }
         for (var i = 0; i < unknown.length; i++) {
@@ -767,15 +827,10 @@ function parseAliasResponse(taskJson, body, recordsJson, nameResultJson, aliasMe
                 if (!found) aliases.push(name);
                 target.aliases = aliases.filter(function (s) { return String(s || "").trim() !== ""; }).join("|");
             } else {
-                records.unshift({
-                    name: name,
-                    aliases: name,
-                    gender: String(u.gender || "男"),
-                    age: String(u.age || "青年"),
-                    voice: "",
-                    usageCount: 100,
-                    fixedVoice: false
-                });
+                // 12-04：同上，走统一建卡。
+                var _n2 = _newRecord(name, u.gender, u.age, name);
+                if (u.tempVoice) _n2.tempVoice = String(u.tempVoice);
+                records.unshift(_n2);
             }
         }
         // 本批姓名AI识别出来的角色统一置顶：
@@ -817,13 +872,22 @@ function buildAnalyzePrompt() {
         "**【输出要求】**\n" +
         "1. 分析文本中所有带【01】【02】...【9999】序号标记的对话，每个序号对应一个结果，序号和对话一一对应，不能错位；\n" +
         "2. 返回严格的JSON格式，key为对话的序号（如'01'、'02'，必须和文本里的序号完全一致），value为对应角色信息；\n" +
-        "3. 如果无法确定说话人姓名，就用前后对这个人的描述作为名字，如果连描述也没有，就根据性别年龄填写“群众男青年”“群众男中年”“群众男老年”“群众男童”“群众少女”“群众女青年”“群众女中年”“群众女老年”“群众女童”“系统”其中的一个；\n" +
-        "   - 【群众互相对话必须区分】当多个群众（无法确定身份的角色）之间互相对话、且性别年龄相同时，必须在名字后追加“甲/乙/丙/丁…”加以区分（例如“群众男青年甲”“群众男青年乙”），确保对话交替中的每个群众都是不同的具体人物；严禁把互相对话的多个群众识别成同一个名字；\n" +
+        "3. name 的取值优先级（**必须按此顺序**，与朗读规则完全一致）：\n" +
+        "   ① 上下文出现过的角色本名（含代称/关系称谓）；\n" +
+        "   ② 说不清真名时，用能**区分此人**的特征称呼——如“年轻管家”“黑衣高个男子”“老太太”\n" +
+        "      （这类特征称呼**优先于**群众标准名，不要图省事直接落到群众）；\n" +
+        "   ③ 连特征都给不出时，才用群众/系统标准名：“群众男青年”“群众男中年”“群众男老年”\n" +
+        "      “群众男童”“群众少女”“群众女青年”“群众女中年”“群众女老年”“群众女童”“系统”其中之一；\n" +
+        "   **「群众」前缀只能加在上述标准年龄段词上**，严禁拼成“群众女佣”“群众侍卫”这类（那不是标准名）；\n" +
+        "   - 【群众互相对话必须区分】当多个群众（无法确定身份的角色）之间互相对话、且性别年龄相同时，必须在名字后追加**甲/乙/丙/丁**加以区分（例如“群众男青年甲”“群众男青年乙”），确保对话交替中的每个群众都是不同的具体人物；**槽位只有甲乙丙丁四个**，超过四个时循环复用（第5个起回到甲），**严禁使用戊/己/庚及之后的天干地支**；严禁把互相对话的多个群众识别成同一个名字；\n" +
         "4. 必须包含文本中所有序号的对话结果，不能遗漏、不能多返回、不能少返回。\n" +
         "5. 输出前，请仔细核对每个序号对应的对话内容与上下文，确保说话人归属无误；如遇歧义，优先选择上下文中最合理的角色，并避免因序号相邻而误判。\n" +
+        "6. **tempVoice**（与朗读规则同名字段）：仅当说话人处于**附身/夺舍/假扮/易容/变身/伪装**等声音临时改变的状态时，\n" +
+        "   输出对应声音分组（女：女童/少女/女青年/女中年/女老年；男：男童/少年/男青年/男中年/男老年）；\n" +
+        "   状态持续时每句都输出同一分组，平时与状态结束时输出空串。判不出时一律输出空串，不要省略该字段。\n" +
         "**【上文标注说明】**\n" +
         "【上文历史内容】里每句对话左引号前的「[某某]」是之前分析得到的说话人，不是小说原文，也不是对话序号。\n" +
         "如果方括号里的某个角色在本次【当前待分析对话内容】里继续说话，而这次正文给出了他的真实姓名，就在该序号的 name 里写真名，并额外返回 alias，值为上文方括号里那个名字；\n" +
         "否则照旧只返回 name/gender/age，不要返回 alias。输出仍只覆盖本次的【NN】序号。\n" +
-        "输出格式示例：\n{\n  \"01\": {\n    \"name\": \"分析出的说话人姓名\",\n    \"gender\": \"性别（男/女/特殊）\",\n    \"age\": \"年龄分类（女性：女童/少女/女青年/女中年/女老年）；（男性：男童/少年/男青年/男中年/男老年）；（特殊：系统/旁白）\"\n  },\n  \"02\": { ... }\n}\n";
+        "输出格式示例：\n{\n  \"01\": {\n    \"name\": \"分析出的说话人姓名\",\n    \"gender\": \"性别（男/女/特殊）\",\n    \"age\": \"年龄分类（女性：女童/少女/女青年/女中年/女老年）；（男性：男童/少年/男青年/男中年/男老年）；（特殊：系统/旁白）\",\n    \"tempVoice\": \"仅附身/假扮/变身等临时状态时输出分组，平时输出空串\",\n    \"alias\": \"仅当 name 是上文某称呼的真名时填该称呼，否则省略此行\"\n  },\n  \"02\": { ... }\n}\n";
 }
