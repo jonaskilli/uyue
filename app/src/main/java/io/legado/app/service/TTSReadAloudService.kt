@@ -1987,6 +1987,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
                     val cacheFile = getCacheFileForText(rawText, i, segmentTitle)
                     if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) continue
+                    // 12-04（X2 修）：**在途/冷却中的段不重提**。
+                    // 现场（12-04 04:02:19–51，用户连点 6 次播放）：同一段
+                    // 「村子最后边的牛棚…」被预下载提交 6 次，UTTS 每次都真去合成，
+                    // 前 5 次全部回「已取消」——纯白烧合成时间。
+                    //
+                    // 根因不是去重表缺失（inFlightSyntheses 早就盖住这个 key），
+                    // 而是**每次 play() 都 preloadJob.cancel() 再从头重扫**，
+                    // 上一笔被 -3 掐掉后进 canceledAt 冷却，但冷却只有 1.2s，
+                    // 而重扫从头走到这一段要几秒 ⇒ 冷却早已过期 ⇒ 判「没在合」重提。
+                    // 结果：每点一次播放，就把已提交过的段重新烧一遍。
+                    //
+                    // 修法：预下载这一侧不看时间窗，直接看「这笔到底有没有在飞」。
+                    // 在途登记仍在 ⇒ 跳过（有人正在合，等它落盘即可）；
+                    // 冷却记录仍在 ⇒ 也跳过（刚被掐、马上会落盘或已落盘）。
+                    // 两者都不在 ⇒ 正常提交。这不会永久卡住：登记/冷却都会被
+                    // synthScope 那笔在完成或取消时清掉（见 synthesizeText ③）。
+                    if (inFlightSyntheses.containsKey(cacheFile.absolutePath)) continue
+                    if (canceledAt.containsKey(cacheFile.absolutePath)) continue
 
                     val utteranceId = "PRELOAD_${AppConst.APP_TAG}_${System.currentTimeMillis()}_${offset}_$i"
                     // 11-14：预加载跨章，显式报自己的章序/总段数——不传的话
