@@ -670,6 +670,23 @@ function _findMergeableRecord(records, aliasName, strict) {
 
 // mainInfo = 本批姓名 AI 返回的 {name, gender, age}：
 // 性别年龄一律以最终主名这次返回的值为准，voice 保持已分配的不动。
+/**
+ * 12-04：是否「用户手工设的主角卡」——与朗读规则 rectIsProtagonistRecord 同判据。
+ *
+ * 主角在角色管理里写入的是 age="主角"（CharacterManagerDialog.setMainCharacter）。
+ * 真名扶正时必须**保留它原本的性别年龄**，不被本批 AI 识别的主名值覆盖：
+ * 用户是手动指定的主角，AI 一次判断不该把它改掉。
+ * （朗读规则第 4092 行就是这条保护；本脚本原先缺这层，会把主角卡的
+ *   性别/年龄覆盖成 AI 这次判的值。）
+ *
+ * 注：本脚本不分配发音人（voice 恒为空串），所以规则里配套的
+ * 「性别变了就清空 voice」这一条对本脚本无意义，不需要一并移植。
+ */
+function _isProtagonistRecord(rec) {
+    if (!rec) return false;
+    return String(rec.age || "").trim().indexOf("主角") >= 0;
+}
+
 function _mergeIntoMainRecord(records, aliasName, mainInfo) {
     var alias = String(aliasName || "").trim();
     var info = mainInfo || {};
@@ -677,6 +694,7 @@ function _mergeIntoMainRecord(records, aliasName, mainInfo) {
     var mainGender = String(info.gender || "").trim();
     var mainAge = String(info.age || "").trim();
     if (!alias || !main || alias === main) return records;
+
     // 真名已在原名单 → 严谨；真名是全新的 → 宽松，允许旧称呼带着它的别名一起改名
     var mainRec = _findMainRecord(records, main);
     var strict = !!mainRec;
@@ -692,8 +710,14 @@ function _mergeIntoMainRecord(records, aliasName, mainInfo) {
             if (extra[i] && merged.indexOf(extra[i]) === -1) merged.push(extra[i]);
         }
         mainRec.aliases = merged.join("|");
-        if (mainGender) mainRec.gender = mainGender;
-        if (mainAge) mainRec.age = mainAge;
+        // 12-04：主角卡保护——用户手工设的主角（age="主角"）保留原性别年龄，
+        // 不被本批 AI 识别值覆盖（同朗读规则 line ~4092 的判定）。
+        if (_isProtagonistRecord(mainRec)) {
+            _log("【真名扶正】" + alias + " → " + main + "：原记录已设为主角，保留原性别年龄");
+        } else {
+            if (mainGender) mainRec.gender = mainGender;
+            if (mainAge) mainRec.age = mainAge;
+        }
         var out = [];
         for (var j = 0; j < records.length; j++) {
             var r = records[j];
@@ -709,8 +733,14 @@ function _mergeIntoMainRecord(records, aliasName, mainInfo) {
     if (names.indexOf(main) === -1) names.push(main);
     pure.aliases = names.join("|");
     pure.name = main;
-    if (mainGender) pure.gender = mainGender;
-    if (mainAge) pure.age = mainAge;
+    // 12-04：主角卡保护（同第一路）。注意这里仍要改名（name=main），
+    // 但性别年龄保留——用户手工设的主角身份优先于 AI 本次判断。
+    if (_isProtagonistRecord(pure)) {
+        _log("【真名扶正】" + alias + " → " + main + "：原记录已设为主角，保留原性别年龄");
+    } else {
+        if (mainGender) pure.gender = mainGender;
+        if (mainAge) pure.age = mainAge;
+    }
     return records.slice();
 }
 
