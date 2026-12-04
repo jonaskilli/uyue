@@ -864,7 +864,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 var isCancelled = false
                 try {
                     result = try {
-                        doSynthesizeText(text, utteranceId, index, chapterTitle, rawText)
+                        doSynthesizeText(text, utteranceId, index, chapterTitle, rawText, synthTotalSegs)
                     } catch (e: CancellationException) {
                         // 11-14（方案 A）：取消不立即销账——留一个冷却记录，让紧接着的
                         // 同 key 调用方先复查缓存再决定，避免「掐掉→重提→再掐」空转。
@@ -905,7 +905,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         utteranceId: String,
         index: Int = -1,
         chapterTitle: String = "",
-        rawText: String = text
+        rawText: String = text,
+        // 12-04 修：该笔所属章的段总数。null=调用方没报，退 contentList.size（播放章）。
+        // 跨章预加载必须显式传目标章的段数——此前这里漏传，导致预加载第N章时
+        // para_total 被写成"当前播放章"的段数，UTTS 日志的 N/M 分母张冠李戴。
+        synthTotalSegs: Int? = null
     ): File? {
         val cacheFile = getCacheFileForText(rawText, index, chapterTitle)
         if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
@@ -969,7 +973,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // index<0（无段上下文的调用方）不写，UTTS 侧落盘该两段为空，渲染跳过。
                 if (index >= 0) {
                     putInt("para_index", index)
-                    putInt("para_total", contentList.size)
+                    putInt("para_total", synthTotalSegs ?: contentList.size)
                 }
                 putString("book_name", ReadBook.book?.name ?: "")
                 putString("chapter_title", chapterTitle)
