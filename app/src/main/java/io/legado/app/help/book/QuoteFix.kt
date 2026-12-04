@@ -19,7 +19,7 @@ import java.util.regex.Pattern
  */
 object QuoteFix {
 
-    private const val RULES_SIZE = 16
+    private const val RULES_SIZE = 18
 
     /** 标题专用：中文全角双引号一律去掉，不参与正文引号配对规则。 */
     private val titleQuotePattern = Pattern.compile("[“”]")
@@ -49,7 +49,7 @@ object QuoteFix {
             add(plain("」", "”"))
             // 2. 「 归一为起引号
             add(plain("「", "“"))
-            // 3. 去无用双引号：汉字间的短引用（1-15 字）去引号
+            // 3a. 去无用双引号（左侧锚点）：左侧为汉字或空白，引号内为汉字/数字/字母（1-15 字）
             add(
                 FixRule(
                     "去无用双引号(左)",
@@ -147,6 +147,14 @@ object QuoteFix {
                     "修复12",
                     Pattern.compile("(^|”)([^\\n“”]*\\n)([^\\n“”]*”)"),
                     "\$1\$2“\$3"
+                )
+            )
+            // 17. 去双引号内双引号：匹配「“A“B”C”」嵌套，删掉内层引号
+            add(
+                FixRule(
+                    "去双引号内双引号",
+                    Pattern.compile("(“[^“”\\n]*)“([^“”\\n]*)”([^“”\\n]*”)"),
+                    "\$1\$2\$3"
                 )
             )
         }.also {
