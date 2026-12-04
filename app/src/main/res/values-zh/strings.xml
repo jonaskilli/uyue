@@ -580,6 +580,7 @@
     <string name="indent_2">二字符缩进</string>
     <string name="indent_3">三字符缩进</string>
     <string name="indent_4">四字符缩进</string>
+    <string name="indent_disabled_for_tts">兼容听书，不能设置无缩进</string>
     <string name="select_folder">选择文件夹</string>
     <string name="select_file">选择文件</string>
     <string name="no_find">没有发现，可以在书源里添加。</string>

@@ -541,7 +541,7 @@ class BookScriptAnalysisService : BaseService() {
                 pos += text.length
                 val end = pos
                 val titleLine = text.substringBefore(nl)
-                val title = titleLine.trim().ifBlank { ch.title }
+                val title = titleLine.trimEnd().ifBlank { ch.title }
                 val bodyStartInText = (titleLine.length + nl.length).coerceAtMost(text.length)
                 val bodyText = if (bodyStartInText < text.length) {
                     text.substring(bodyStartInText)

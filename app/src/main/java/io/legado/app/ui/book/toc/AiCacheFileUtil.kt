@@ -17,7 +17,7 @@ object AiCacheFileUtil {
 
     /** 与朗读脚本 isChapterTitleLine 同源：标题行不参与正文对话序号。 */
     private val chapterTitleLineRegex =
-        Regex("^\\s*第\\s*[0-9一二三四五六七八九十百千零〇两]+\\s*章")
+        Regex("^第\\s*[0-9一二三四五六七八九十百千零〇两]+\\s*章")
 
     fun isChapterTitleLine(line: String): Boolean = chapterTitleLineRegex.containsMatchIn(line)
 
@@ -33,7 +33,8 @@ object AiCacheFileUtil {
      * 注意：这里用的是全角「？」与全角「＿」，且与书名规则不同。
      */
     fun sanitizeChapterFileName(name: String): String {
-        return name.replace("?", "？")
+        return name.trim { it.code <= 0x20 || it == '　' }
+            .replace("?", "？")
             .replace(Regex("[\\\\/:*?\"<>|]"), "＿")
     }
 
@@ -81,9 +82,8 @@ object AiCacheFileUtil {
             ContentProcessor.get(book).getTitleReplaceRules(),
             book.getUseReplaceRule()
         )
-        // 标题里的全角双引号要去掉：它与正文引号同形，会干扰「按左引号数序号」的
-        // 全部逻辑（阅读端标注、脚本给对话编号同理）。
-        return if (book.getFixQuote()) QuoteFix.fixTitle(title) else title
+        return (if (book.getFixQuote()) QuoteFix.fixTitle(title) else title)
+            .trim { it.code <= 0x20 || it == '　' }
     }
 
     /**

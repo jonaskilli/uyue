@@ -30,6 +30,7 @@ import io.legado.app.utils.dpToPx
 import io.legado.app.utils.getIndexById
 import io.legado.app.utils.postEvent
 import io.legado.app.utils.showDialogFragment
+import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.viewbindingdelegate.viewBinding
 import splitties.views.onLongClick
 
@@ -122,8 +123,12 @@ class ReadStyleDialog : BaseDialogFragment(R.layout.dialog_read_book_style),
                 title = getString(R.string.text_indent),
                 items = resources.getStringArray(R.array.indent).toList()
             ) { _, index ->
-                ReadBookConfig.paragraphIndent = "　".repeat(index)
-                postEvent(EventBus.UP_CONFIG, arrayListOf(8, 5))
+                if (index == 0) {
+                    toastOnUi(R.string.indent_disabled_for_tts)
+                } else {
+                    ReadBookConfig.paragraphIndent = "　".repeat(index)
+                    postEvent(EventBus.UP_CONFIG, arrayListOf(8, 5))
+                }
             }
         }
         tvPadding.setOnClickListener {

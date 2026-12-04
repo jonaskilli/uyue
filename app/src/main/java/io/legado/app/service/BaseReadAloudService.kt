@@ -1266,7 +1266,7 @@ abstract class BaseReadAloudService : BaseService(),
     }
 
     private fun isLikelyChapterTitleLine(line: String, title: String): Boolean {
-        val s = line.trim()
+        val s = line.trimEnd()
         if (s.isEmpty()) return false
         if (title.isNotBlank() && s == title.trim()) return true
         return Regex("""^第\s*[0-9一二三四五六七八九十百千零〇两]+\s*章""").containsMatchIn(s)

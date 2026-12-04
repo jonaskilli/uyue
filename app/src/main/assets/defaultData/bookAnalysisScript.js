@@ -205,7 +205,7 @@ function _items(nameResultJson) {
 }
 function _isChapterTitleLine(line) {
     var s = String(line || "");
-    return /^\s*第\s*[0-9一二三四五六七八九十百千零〇两]+\s*章/.test(s);
+    return /^第\s*[0-9一二三四五六七八九十百千零〇两]+\s*章/.test(s);
 }
 /**
  * 与内置朗读脚本 Z3.3 的 scanBelowDialogs 同口径，额外保留左引号在下文里的偏移，

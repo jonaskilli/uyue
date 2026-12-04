@@ -158,7 +158,7 @@ data class BookChapter(
                 }
             }
         }
-        return displayTitle
+        return displayTitle.trim { it.code <= 0x20 || it == '　' }
     }
 
     fun getAbsoluteURL(): String {

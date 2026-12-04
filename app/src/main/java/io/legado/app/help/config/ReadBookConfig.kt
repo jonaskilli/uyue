@@ -344,9 +344,9 @@ object ReadBookConfig {
         }
 
     var paragraphIndent: String
-        get() = config.paragraphIndent
+        get() = config.paragraphIndent.ifEmpty { "　　" }
         set(value) {
-            config.paragraphIndent = value
+            config.paragraphIndent = value.ifEmpty { "　　" }
         }
 
     var underlineMode: Int
