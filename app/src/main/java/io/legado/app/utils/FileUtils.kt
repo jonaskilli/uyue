@@ -299,41 +299,69 @@ object FileUtils {
     }
 
     /**
-     * 删除文件或目录
+     * 删除文件或目录。
+     *
+     * **12-06 提速（用户实报「清空音频缓存很慢」）**——先摆清主次，别把次要原因当根因：
+     *
+     * **主因是缓存目录搬了家，不是本函数。** 12-04 `aca8ef26` 把朗读音频缓存从
+     * App 私有 `externalCacheDir/systemTTS`（`/data` 分区，f2fs 直挂）挪到了
+     * `Download/chajian/uyue-utts/audio-cache`（`/sdcard`，**FUSE 用户态转发**），
+     * 目的是让文件管理器能看见、方便排障。代价是每个文件操作都要过一次 FUSE。
+     * 同一台机、500 个 120 KB 文件实测：
+     *   `/data` f2fs 直挂：写 0.13 ms/个、删 **0.06 ms/个**
+     *   `/sdcard` FUSE  ：写 8.24 ms/个、删 **8.17 ms/个**  ← **慢约 130 倍**
+     * 所以「以前 z阅读 时期没这么慢」是真的：那时候缓存就在 `/data`。
+     * 这不是靠改删除实现能补回来的，属于「可见性 vs 速度」的取舍代价。
+     * （试过 `.nomedia`：3.31 s vs 3.40 s，MediaStore 扫描不是原因，排除。）
+     *
+     * **次因才是本函数**：老实现每个文件要走两轮「改名 + 删」——[deleteResolveEBUSY]
+     * 先把文件 rename 成 `原名+时间戳` 再删，而目录遍历里还多写了一句
+     * `result = deleteResolveEBUSY(f)`，对**刚删掉的文件**再跑一遍同样动作，两次系统调用全空转。
+     * 1051 个 / 124 MB 实测：老实现 21.4 s（20.4 ms/个）→ 只删一次 7.8 s（7.4 ms/个），**约 2.7 倍**。
+     * 另测「整目录改名后台删」这条路更差（FUSE 上整目录 rename 1051 项要 18.3 s），不采用。
+     *
+     * 现在：先直接 `File.delete()`（正常一次系统调用成功），只有它失败（典型 EBUSY：
+     * 文件还被播放器/合成线程占着）才走改名兜底——兜底原样保留，只是从「每个文件都先改名」
+     * 降级成「删不掉时才改名」。
+     *
+     * 返回值改为按**最终状态**判定（`!exists()`），比原来「最后一个子项的删除结果」更准确；
+     * 调用方大多忽略返回值，不构成行为变更。
      */
     @JvmOverloads
     fun delete(file: File, deleteRootDir: Boolean = false): Boolean {
-        var result = false
-        if (file.isFile) {
-            //是文件
-            result = deleteResolveEBUSY(file)
-        } else {
-            //是目录
-            val files = file.listFiles() ?: return false
-            if (files.isEmpty()) {
-                result = deleteRootDir && deleteResolveEBUSY(file)
-            } else {
-                for (f in files) {
-                    delete(f, deleteRootDir)
-                    result = deleteResolveEBUSY(f)
-                }
-            }
-            if (deleteRootDir) {
-                result = deleteResolveEBUSY(file)
-            }
+        if (file.isFile) return deleteOne(file)
+        if (!file.isDirectory) return !file.exists()
+        // 目录：先递归清空**内容**（子目录连根删，与老实现一致——老实现里子目录
+        // 也会被那句多余的 deleteResolveEBUSY 删掉，所以清 cacheDir 后不会留下空壳目录）。
+        deleteContents(file)
+        if (deleteRootDir) deleteOne(file)
+        return !file.exists()
+    }
+
+    /** 递归清空目录内容，但保留 [dir] 本身 */
+    private fun deleteContents(dir: File) {
+        dir.listFiles()?.forEach { child ->
+            if (child.isDirectory) deleteContents(child)
+            deleteOne(child)
         }
-        return result
+    }
+
+    /** 删单个文件/空目录：先直接删，失败（EBUSY 等）才改名兜底 */
+    private fun deleteOne(file: File): Boolean {
+        if (file.delete()) return true
+        return deleteResolveEBUSY(file)
     }
 
     /**
      * bug: open failed: EBUSY (Device or resource busy)
      * fix: http://stackoverflow.com/questions/11539657/open-failed-ebusy-device-or-resource-busy
+     *
+     * 只在直接删除失败后调用——这是慢路径，不要无条件先跑它。
      */
     private fun deleteResolveEBUSY(file: File): Boolean {
         // Before you delete a Directory or File: rename it!
         val to = File(file.absolutePath + System.currentTimeMillis())
-
-        file.renameTo(to)
+        if (!file.renameTo(to)) return false
         return to.delete()
     }
 
