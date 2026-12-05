@@ -419,15 +419,30 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     private val BUFFERED_COUNT_TTL_MS = 500L
 
     /**
-     * 从 [fromSeg] 之后起算，**连续不断档**能连听多少段（本章 → 后续章接着数）。
+     * 从 [fromSeg] 之后起算，**往后已经备好多少段**（本章 → 预加载范围内的后续章）。
      *
-     * 口径（12-04 沿生产线定稿，12-05 按用户令修一处，勿再改）：
-     *   · 从 fromSeg+1 起逐段判定，遇到第一个未备段立即停；
-     *   · 本章数到章末都不断档，才继续下一章、从第 0 段接着连续数；
-     *   · 12-05（用户令「纯符号段也得计入，你都给它单独的段数位置了」）：纯符号段 / 空段
-     *     **计入、且不算缺口**——它们不需要引擎、本地静音文件随时可得，却占着一个段位。
-     *     旧口径跳过不计数 ⇒ 数字比"播放段之后已成功的卡数"小，看着像少算。
-     *   · 只扫到最后一个**真实段**（末尾章末占位段不在真实段数里，不上报不计入）。
+     * ===== 口径：按「当前架构」推导，不是照搬预热时代的代码 =====
+     *
+     * 12-05 用户令：「缓冲段数得根据咱们现在的做法再去推断」——因为 12-04 已把预热整链
+     * 删掉（路C `e2128a93`），现在是**一条单链顺序补货**：本章备完接着备后面 N 章
+     * （[preloadSubsequentChapters]，只落缓存不进播放列表）。预热时代那些记账表、
+     * 让路窗口、跨章段表缓存都已不存在，历史实现不能直接当依据。
+     *
+     * 本架构下「空洞」的性质变了，这是定口径的唯一依据：
+     *   · 顺序链条 ⇒ 正常情况下**不存在空洞**：要么连续备到某个位置，要么那一段失败了；
+     *   · 因此「往后所有已备段数」与「从下一段起不断档的长度」在正常运行时**数值相同**，
+     *     两者只在「中间有一段失败/被掐」时分开；
+     *   · 那种情况下用「连续口径」会把整条链的成绩一笔抹掉（显示 0~2 段），
+     *     而这一行是**诊断缓存进度**用的，不是"还能不能无缝听"的承诺——
+     *     所以取「往后所有已备段数」：偶发失败不至于让数字归零，一眼能看出链条推进到哪。
+     *   · 单段失败本身另有表达（那一段会重试并在日志里留下自己的卡），不需要这一行兼任报警。
+     *
+     * 三条边界（都由本架构决定）：
+     *   · 上界＝本章末 + 用户设的预下载章数（`audioPreDownloadNum`）——链条本来就只备到这里；
+     *   · 纯符号/空白段**计入**：它们不需要引擎、本地静音文件随时可得，却实实在在占一个段位
+     *     （卡片序号与分母都算它）；
+     *   · 只扫到最后一个**真实段**：`contentList` 末位是章末占位段（`add(" ")`），
+     *     不在真实段数里，不上报不计入。
      *
      * 任何异常或算不出（段表章号与当前章不一致、入参无效）返回 -1，
      * UTTS 侧对 -1 的处理是「不显示这个数字」，宁可少一个数字不显示假数据。
@@ -488,19 +503,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             } else {
                 contentList.lastIndex
             }
+            // 往后逐段累加（遇空洞继续扫，不 break）——理由见本函数 KDoc「口径」一节：
+            // 单链顺序补货下空洞=异常，不该让整条链的成绩归零。
             var localN = 0
-            var gap = false
             for (i in start..lastRealIdx) {
-                val raw = runCatching { getRawText(i) }.getOrNull()
-                if (raw == null) { gap = true; break }
-                if (!segDone(raw, i, chapterTitle)) { gap = true; break }  // 第一个未备 ⇒ 立即停
-                localN++
+                val raw = runCatching { getRawText(i) }.getOrNull() ?: continue
+                if (segDone(raw, i, chapterTitle)) localN++
             }
-            if (gap) {
-                bufferedCountCache = BufferedCountCache(cacheKey, SystemClock.elapsedRealtime(), localN)
-                return localN
-            }
-            // 本章一路无断档 ⇒ 继续后续章接着数（上界=用户设的预下载章数）
+            // 后续章接着数（上界=用户设的预下载章数）：口径同上，逐章把所有已备段计入
             var crossN = 0
             runCatching {
                 val book = ReadBook.book ?: return@runCatching
@@ -513,15 +523,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         ?: break
                     val segTitle = AiCacheFileUtil.chapterCacheTitle(book, chapter)
                     val segs = buildPreloadSegments(book, chapter, segTitle, offset) ?: break
-                    var chapterConsecutive = 0
-                    var gapHere = false
                     for (si in segs.indices) {
-                        // 12-05：与本章同口径——纯符号/空白段计入且不算缺口
-                        if (!segDone(segs[si], si, segTitle)) { gapHere = true; break }
-                        chapterConsecutive++
+                        if (segDone(segs[si], si, segTitle)) crossN++
                     }
-                    crossN += chapterConsecutive
-                    if (gapHere) break      // 下一章一旦遇缺口立即停
                 }
             }
             val total = localN + crossN
