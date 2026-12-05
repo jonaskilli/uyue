@@ -58,6 +58,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -83,7 +84,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     companion object {
         private const val TAG = "TTSReadAloudService"
-        private const val PRELOAD_TRIGGER_REMAIN = 5
+        // 12-05：`PRELOAD_TRIGGER_REMAIN`（本章剩 N 段才开跑跨章备货）已随
+        // 「跨章备货并入主合成协程」删除——现在本章备完立刻接着往下备，
+        // 不再靠「剩几段」这个阈值另起一条链。
 
         /**
          * 11-16：播放请求的「首回调看门狗」（毫秒）。
@@ -347,8 +350,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     private val forwardSynthQuietMs = 500L    /** 主合成协程 */
 /** 主合成协程 */
     private var synthesisTask: Job? = null
-    /** 跨章预加载协程 */
-    private var preloadJob: Job? = null
+
+    /** 12-05：显示章名的两格缓存（见 [displayTitleOfCurrentChapter]，避免每段重算替换规则） */
+    private var logChapterRawCache: String = ""
+    private var logChapterDisplayCache: String = ""
+    /**
+     * 12-05（用户令「缓存从当前朗读段一直不停到预加载章末尾」）：本章是否已备完。
+     *
+     * 跨章补货已**并入主合成协程**（[preloadSubsequentChapters]），不再有第二条链，
+     * 于是「合成协程还活着」不再等于「本章还没备完」——`STATE_ENDED` 的自愈守卫
+     * （队列播空但段未合成 ⇒ 重新拉起一轮）必须靠本标志区分，
+     * 否则跨章补货期间会被误判成「有人在填本章」而不再自愈。
+     */
+    @Volatile
+    private var chapterFillDone = true
 
     // ====== 12-04 补回：缓冲段数（吸顶进度条「缓冲 N 段」的数据源）======
     //
@@ -579,7 +594,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         BgmManager.release()
         synthesisTask?.cancel()
         playIndexJob?.cancel()
-        preloadJob?.cancel()
         silentPlayCheckJob?.cancel()
         // 合成专用作用域：与 service 同生命周期（10-12 在途去重配套）
         synthScope.cancel()
@@ -764,7 +778,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 上报时退回 ReadBook.durChapterIndex/contentList.size（主播放路径恒正确；
         // 跨章预加载路径必须显式传自己的章序与段数，否则前沿章/段全是播放章的值）。
         synthChapterIdx: Int? = null,
-        synthTotalSegs: Int? = null,    ): File? {
+        synthTotalSegs: Int? = null,
+        // 12-05：日志归属用的**显示章名**；默认同 chapterTitle（跨章备货链传的本就是显示章名）。
+        // 缓存键仍用 chapterTitle，与它无关。见 doSynthesizeText 的同名参数注释。
+        logChapterTitle: String = chapterTitle,
+    ): File? {
         val cacheFile = getCacheFileForText(rawText, index, chapterTitle)
         if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
             // B 方案 + 判定以文字为准（11-16 用户定稿）：**段里有文字**（汉字/英文字母/
@@ -832,7 +850,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             synthChapterIdx ?: ReadBook.durChapterIndex,
             index,
             chapterTitle,
-            synthTotalSegs ?: contentList.size,
+            // 12-05：分母同 Bundle 口径（真实段数，不含末尾章末占位段）。
+            synthTotalSegs ?: (contentList.size - 1).coerceAtLeast(0),
         )
         // 登记后跑的**局部协程**：用服务级 scope（不挂在任何调用方的 job 下），
         // 这样某一方被 cancel 不会掐断这一笔——否则 mine 永不 complete，等它的人会永久挂住。
@@ -864,7 +883,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 var isCancelled = false
                 try {
                     result = try {
-                        doSynthesizeText(text, utteranceId, index, chapterTitle, rawText, synthTotalSegs)
+                        doSynthesizeText(
+                            text, utteranceId, index, chapterTitle, rawText, synthTotalSegs,
+                            // 12-05：日志归属的显示章名一路透传给 Bundle（见同名参数注释）
+                            logChapterTitle = logChapterTitle,
+                        )
                     } catch (e: CancellationException) {
                         // 11-14（方案 A）：取消不立即销账——留一个冷却记录，让紧接着的
                         // 同 key 调用方先复查缓存再决定，避免「掐掉→重提→再掐」空转。
@@ -909,7 +932,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 12-04 修：该笔所属章的段总数。null=调用方没报，退 contentList.size（播放章）。
         // 跨章预加载必须显式传目标章的段数——此前这里漏传，导致预加载第N章时
         // para_total 被写成"当前播放章"的段数，UTTS 日志的 N/M 分母张冠李戴。
-        synthTotalSegs: Int? = null
+        synthTotalSegs: Int? = null,
+        // 12-05：给 UTTS **日志归属**用的章名。与 [chapterTitle] 分开的原因：
+        // 缓存键那条（chapterTitle）恒用**原始章名**（`synthesizeSingle` 注释：改它全量缓存失效），
+        // 而日志另一侧写章名的是朗读规则——它从 U阅 处理后的正文取章名，
+        // 拿到的是**显示章名**（替换规则+引号修复之后的那份）。两者若各写一种拼法，
+        // 同一章会在日志里被拆成两组。默认取 chapterTitle：跨章备货链传的本就是显示章名。
+        logChapterTitle: String = chapterTitle
     ): File? {
         val cacheFile = getCacheFileForText(rawText, index, chapterTitle)
         if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
@@ -967,16 +996,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             val params = Bundle().apply {
                 putInt("stream", AudioManager.STREAM_MUSIC)
                 // 11-14：段落位置（用户令「每个请求音频日志都标 1/5 这种段落标记」）。
-                // UTTS 日志页按这个给每张请求卡标 N/M；paraIndex 0-based，
-                // paraTotal 口径与 readProgress.json 的 totalSegs 一致（contentList.size，
-                // 含末尾章末占位段——UTTS 进度行分母就是它，两处必须同源）。
+                // UTTS 日志页按这个给每张请求卡标 N/M；paraIndex 0-based。
+                // 12-05：分母口径统一为**真实段数**（不含末尾章末占位段）——
+                // 旧口径 `contentList.size` 含那个「 」占位段，用户看到的是
+                // 「79/80 收尾」（最后一张卡永远到不了 80/80）；跨章备货链本来
+                // 传的 segments.size 就不含占位，两链各拍一个数 ⇒ 同一章 96/95 交替。
+                // 现在两条链都传真实段数，UTTS 日志、readProgress 的 totalSegs
+                //（见 startSubtitleSync 处同步改）三处同源。
                 // index<0（无段上下文的调用方）不写，UTTS 侧落盘该两段为空，渲染跳过。
                 if (index >= 0) {
                     putInt("para_index", index)
-                    putInt("para_total", synthTotalSegs ?: contentList.size)
+                    putInt("para_total", synthTotalSegs ?: (contentList.size - 1).coerceAtLeast(0))
                 }
+                // 12-05：书/章随 Bundle 显式传给 UTTS（此前只读 para_index/para_total，
+                // 书/章全靠朗读规则解析——规则对「章名段」会沿用上一章，导致
+                // 026 的章名卡被记到 025 名下、每章列表从 2/M 开始）。
+                // UTTS 侧有值即优先用（SystemTtsService.PARAM_BOOK_NAME/CHAPTER_TITLE）。
                 putString("book_name", ReadBook.book?.name ?: "")
-                putString("chapter_title", chapterTitle)
+                putString("chapter_title", logChapterTitle.ifBlank { chapterTitle })
             }
 
             val result = tts.runCatching {
@@ -1117,6 +1154,42 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      *   传 null 则本函数自己跑。11-14 晚：合成主循环改为「命中缓存不跑脚本」后，
      *   未命中的段由调用方算好再传进来，避免同一段脚本跑两遍。
      */
+    /**
+     * 12-05：当前章的**显示章名**（替换规则 + 引号修复之后的那一份），只供 UTTS 日志归属用。
+     *
+     * ## 为什么要跟缓存键的章名分开
+     * `synthesizeSingle` 里缓存键恒用**原始章名**（`textChapter?.chapter?.title`）——
+     * 那是 11-2x 定的，改了会让全量缓存失效，不能动。
+     * 但日志里**另一侧**写章名的是朗读规则：它从 U阅 处理后的正文里取章名，
+     * 拿到的就是显示章名。若请求行用原始、规则行用显示，碰上章名带替换/引号的书，
+     * 同一章在日志页会被拆成两组（本会话 12-05 修的就是这类「同名不同写法」的坑）。
+     * 故日志这一路统一到显示章名：请求行、子行（都从 RequestPayload 取）口径一致，
+     * 跨章备货链本来就传 [AiCacheFileUtil.chapterCacheTitle]，三处同源。
+     *
+     * 失败/取不到时返回空串：调用方（Bundle 写入处）会退回原始章名，UTTS 侧再退回规则值。
+     */
+    private fun displayTitleOfCurrentChapter(): String {
+        val raw = textChapter?.chapter?.title ?: ""
+        // 同章内多次调用（每段一次）不必重算：显示章名在同一章里是常量
+        if (raw.isNotEmpty() && raw == logChapterRawCache && logChapterDisplayCache.isNotEmpty()) {
+            return logChapterDisplayCache
+        }
+        val display = runCatching {
+            val book = ReadBook.book
+            val chapter = textChapter?.chapter
+            if (book != null && chapter != null) {
+                AiCacheFileUtil.chapterCacheTitle(book, chapter)
+            } else {
+                ""
+            }
+        }.getOrDefault("")
+        if (display.isNotBlank()) {
+            logChapterRawCache = raw
+            logChapterDisplayCache = display
+        }
+        return display
+    }
+
     private suspend fun synthesizeSingle(index: Int, precomputedText: String? = null): File? {
         val rawText = getRawText(index)
         val text = precomputedText ?: applyTtsScripts(rawText, paragraphIndex = index)
@@ -1132,8 +1205,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         }
         val utteranceId = "${AppConst.APP_TAG}$index"
         // 音频缓存哈希统一按原始章节名，替换/修复后的显示标题不参与。
-        val chapterTitle = textChapter?.chapter?.title ?: ""
-        // 11-18 六调：整段预算从**进入本段**就起算（快重试也计入），这样「设 60 秒」
+        val chapterTitle = textChapter?.chapter?.title ?: ""        // 11-18 六调：整段预算从**进入本段**就起算（快重试也计入），这样「设 60 秒」
         // 就是真的 60 秒见分晓，而不是「快重试 3 次 + 慢重试再 60 秒」。
         val segmentDeadline = SystemClock.elapsedRealtime() + slowRetryBudgetMs
         // 11-17 用户红线「绝对不能接受跳句」+ 用户二修「但也不能一直等一个合不出来的段」：
@@ -1157,7 +1229,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 证据链仍是「开始 + 每轮 + 结局」三处，只是开始行不再预告不存在的事。
         var slowRetryAnnounced = false
         while (true) {
-            val result = synthesizeText(text, utteranceId, index, chapterTitle, rawText)
+            val result = synthesizeText(
+                text, utteranceId, index, chapterTitle, rawText,
+                // 12-05：只给日志归属换用**显示章名**（缓存键保持上面的原始章名不动）。
+                // 为什么日志必须用显示章名：日志里另一侧写章名的是朗读规则，
+                // 它从 U阅 处理后的正文取章名 ⇒ 拿到的是显示章名；两处各写一种拼法
+                // 就会把同一章拆成两组（见 displayTitleOfCurrentChapter 注释）。
+                logChapterTitle = displayTitleOfCurrentChapter(),
+            )
             if (result != null) {
                 if (attemptRound > 0) {
                     AppLog.put("[阅读→引擎] 慢重试成功：第 $attemptRound 轮后拿到音频（第 ${index + 1} 段）")
@@ -1250,10 +1329,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
         synthesisTask?.cancel()
         playIndexJob?.cancel()
-        // 取消预加载协程，不再继续提交新请求。
+        // 12-05：跨章备货已并入上面这条合成协程（见 preloadSubsequentChapters），
+        // 取消它即可，不再有独立的预加载协程需要单独 cancel。
         // 已提交到TTS引擎的请求继续完成并写入缓存，
         // 新章节合成时检查缓存命中则直接复用。
-        preloadJob?.cancel()
         // 11-13：翻页/重新定位时同步掐掉引擎在途请求。
         // 此前只 cancel 协程，撤不掉已提交给 TTS 引擎的那笔——UTTS 的
         // onSynthesizeText 是 runBlocking 串行队列，旧段网络耗时（2~8s）期间
@@ -1300,8 +1379,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         pendingPre.forEach { d -> runCatching { d.complete(null) } }
         synthesisCompleters.clear()
 
+        // 12-05：本章「已备完」标志——跨章备货与本章补货现在同在这条协程里，
+        // STATE_ENDED 的自愈守卫靠它区分「本章还在填」与「本章填完了、正在备后面几章」
+        //（见 onPlaybackStateChanged）。
+        //
+        // ⚠️ 必须**同步**置 false（放在 launch 之外）：协程体要等 IO 线程调度才跑，
+        // 而切章时 updateNextPos() → newReadAloud() → play() 是同一次调用栈里同步发生的，
+        // 若把这个标志留在协程体里改，中间那个窗口里标志还是上一章留下的 true
+        // ⇒ 紧随其后的自愈守卫会再拉一次 play()，把新章第 0 段提交两遍
+        //（11-18 修过的「章首被合成两遍」正是这种重入）。
+        chapterFillDone = false
         synthesisTask = lifecycleScope.launch(Dispatchers.IO) {
-            var needPreload = false
             // 11-19：正常开播（段表已重建）时清零「只有章名」的重播计数，
             // 否则计数会跨章累积，遇到下一章偶发未就绪就直接判死不再自愈。
             titleOnlyRetryCount = 0
@@ -1407,15 +1495,29 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
 
                 firstIteration = false
-
-                if (!singleParagraphMode && contentList.size - i <= PRELOAD_TRIGGER_REMAIN) {
-                    needPreload = true
-                }
             }
-            // 当前章节全部合成并加入播放列表后，再启动预加载，
-            // 避免与当前章节末尾争夺同一个 TTS 实例的 FIFO 队列。
-            if (needPreload) {
-                preloadNextChapter()
+            // ===== 12-05（用户令「缓存从当前朗读段一直不停到预加载章末尾」）=====
+            //
+            // 本章已备完（=段表里每一段都已进播放列表），跨章备货**接着同一条协程**往下走。
+            //
+            // ## 为什么要并入这一条链
+            // 旧结构是两条链：本章补货（本协程 `for (i in nowSpeak until endIndex)`）+
+            // 独立的 `preloadNextChapter()` 协程（本章剩 5 段时另起，备后面 N 章）。
+            // 两者共用 UTTS 那一口全局合成队列，于是**抢同一段**：真机 12-05 21:18
+            // 实录 026 章第 31 段被重复提交 5 次（每次间隔 3~9 秒，全是白烧的 API），
+            // 同一章还出现 96/95 两种分母（两条链传的分母不同）。
+            // 合成不是瓶颈，串着走即可；只要不空转，缓存就是连续往后长。
+            chapterFillDone = true
+            if (!singleParagraphMode) {
+                // 备货阶段的异常只记账，不让它掀掉整条合成协程；
+                // 但取消信号必须原样抛（否则 play()/playStop() 撤不掉这条链）。
+                try {
+                    preloadSubsequentChapters()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AppLog.putDebug("跨章备货异常: ${e.localizedMessage}")
+                }
             }
         }
     }
@@ -1429,7 +1531,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         exoPlayer.stop()
         synthesisTask?.cancel()
         playIndexJob?.cancel()
-        preloadJob?.cancel()
         silentPlayCheckJob?.cancel()
         stopSubtitleSync()
         // 11-13 S1/S2 实锤：nextP() 先走 playStop() 再进 play()，代次自增却只挂在
@@ -1531,9 +1632,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 修法：推进段号后，若还有后续段落而合成循环已结束，就**重新拉起一轮**
                 // （复用 play() 这条已验证的主路径，它从当前 nowSpeak 起合成到章末）。
                 // 守卫避免递归：仅在「确实还有段 + 无循环在跑」时触发，且清空标志防重入。
+                //
+                // 12-05：判据补 `chapterFillDone`。跨章备货并入合成协程后，
+                // 「协程还活着」不再等于「本章还在填」——本章填完、正在备后面几章时
+                // 协程照样活着，若沿用旧判据（只看 isActive）就**永远不会自愈**，
+                // 于是回到 06:20 那个「队列播空、整段死等」的老毛病。
+                // 现口径：协程已死 ⇒ 自愈；协程活着但本章已填完 ⇒ 也自愈
+                //（这一轮 play() 会取消跨章备货、先把本章剩下该进队列的段补上，
+                //  备货随后自然重来）。
                 if (!singleParagraphMode &&
                     nowSpeak < contentList.lastIndex &&
-                    synthesisTask?.isActive != true &&
+                    (synthesisTask?.isActive != true || chapterFillDone) &&
                     !resumeGuardAfterEnded
                 ) {
                     resumeGuardAfterEnded = true
@@ -1950,7 +2059,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         // 与算合成进度）。只在段切换时写一次，不是定时写；失败静默。
                         // segText=本段正文前 60 字，UTTS 靠它匹配日志卡片（日志无段号字段）。
                         io.legado.app.help.ReadProgressFile.report(
-                            ReadBook.durChapterIndex, nowSpeak, contentList.size,
+                            ReadBook.durChapterIndex, nowSpeak,
+                            // 12-05：与 UTTS 日志分母同源（真实段数，不含末尾章末占位段）。
+                            // 旧口径 contentList.size 把那个「 」占位段也算进总段数，
+                            // UTTS 进度行的分母因此比日志卡上的分母大 1，两个数各拍一个。
+                            (contentList.size - 1).coerceAtLeast(0),
                             contentList.getOrNull(nowSpeak).orEmpty(),
                             // 11-23 21:5x：书名/章名与段表同源（黄条指错书的根治）。
                             // bookName 来自 readAloudBookName（与 textChapter 同一次快照，
@@ -2162,82 +2275,95 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         }
     }
 
-    // ====== 跨章节预加载 ======
+    // ====== 跨章节备货（12-05 并入主合成协程）======
 
-    private fun preloadNextChapter() {
-        if (preloadJob?.isActive == true) return
-        preloadJob = lifecycleScope.launch(Dispatchers.IO) {
-            val book = ReadBook.book ?: return@launch
-            val currentIdx = ReadBook.durChapterIndex
-            val limitChapter = AppConfig.audioPreDownloadNum
+    /**
+     * 12-05（用户令「缓存从当前朗读段一直不停到预加载章末尾」）：
+     * 从下一章起逐章备货，**只落缓存、不进播放列表**。
+     *
+     * 由 [play] 的合成协程在本章备完后**直接调用**（不再是独立协程），
+     * 因此：
+     *   · 与本章补货天然串行，永远不会再与播放链抢同一段（12-05 21:18 实录
+     *     026 第 31 段被双链重复提交 5 次的问题就此消失）；
+     *   · 每次 play() 都会取消重建这条协程——与旧行为一致（旧 preloadJob 同样
+     *     被取消），但**不再有「第二段链从章末才开跑」的时序问题**：本章内它
+     *     也在跑，翻页重建后从当前位置继续往后备即可。
+     *
+     * 其余口径（12-04 X2 在途去重、显式报章序/分母）原样保留。
+     */
+    private suspend fun preloadSubsequentChapters() {
+        val book = ReadBook.book ?: return
+        val currentIdx = ReadBook.durChapterIndex
+        val limitChapter = AppConfig.audioPreDownloadNum
 
-            for (offset in 1..limitChapter) {
-                ensureActive()
-                val nextIdx = currentIdx + offset
-                val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, nextIdx)
-                    ?: continue
+        for (offset in 1..limitChapter) {
+            // 12-05：本函数现在是没有 CoroutineScope 接收者的 suspend 函数，
+            // `ensureActive()` 取不到接收者 ⇒ 显式用当前协程上下文。
+            currentCoroutineContext().ensureActive()
+            val nextIdx = currentIdx + offset
+            val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, nextIdx)
+                ?: continue
 
-                // 标题统一取 data.json 首行同口径：替换规则 + 双引号修复。
-                // 后续章节可能没有 TextChapter，不能依赖当前页排版或原始 chapter.title。
-                val segmentTitle = AiCacheFileUtil.chapterCacheTitle(book, chapter)
-                // 12-04：段表构建抽到 buildPreloadSegments()，与缓冲计数共用同一口径
-                //（口径分叉会让缓存键 index 对不上，预加载白合成、缓冲数数不准）。
-                val segments: List<String> = buildPreloadSegments(book, chapter, segmentTitle, offset)
-                    ?: continue
+            // 标题统一取 data.json 首行同口径：替换规则 + 双引号修复。
+            // 后续章节可能没有 TextChapter，不能依赖当前页排版或原始 chapter.title。
+            val segmentTitle = AiCacheFileUtil.chapterCacheTitle(book, chapter)
+            // 12-04：段表构建抽到 buildPreloadSegments()，与缓冲计数共用同一口径
+            //（口径分叉会让缓存键 index 对不上，预加载白合成、缓冲数数不准）。
+            val segments: List<String> = buildPreloadSegments(book, chapter, segmentTitle, offset)
+                ?: continue
 
-                if (segments.isEmpty()) continue
+            if (segments.isEmpty()) continue
 
-                for (i in segments.indices) {
-                    ensureActive()
-                    val rawText = segments[i]
-                    val text = applyTtsScripts(
-                        rawText,
-                        paragraphIndex = i,
-                        chapterTitle = segmentTitle,
-                        chapterParagraphs = segments
-                    )
-                    if (text.matches(AppPattern.notReadAloudRegex)) continue
+            for (i in segments.indices) {
+                currentCoroutineContext().ensureActive()
+                val rawText = segments[i]
+                val text = applyTtsScripts(
+                    rawText,
+                    paragraphIndex = i,
+                    chapterTitle = segmentTitle,
+                    chapterParagraphs = segments
+                )
+                if (text.matches(AppPattern.notReadAloudRegex)) continue
 
-                    val cacheFile = getCacheFileForText(rawText, i, segmentTitle)
-                    if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) continue
-                    // 12-04（X2 修）：**在途/冷却中的段不重提**。
-                    // 现场（12-04 04:02:19–51，用户连点 6 次播放）：同一段
-                    // 「村子最后边的牛棚…」被预下载提交 6 次，UTTS 每次都真去合成，
-                    // 前 5 次全部回「已取消」——纯白烧合成时间。
-                    //
-                    // 根因不是去重表缺失（inFlightSyntheses 早就盖住这个 key），
-                    // 而是**每次 play() 都 preloadJob.cancel() 再从头重扫**，
-                    // 上一笔被 -3 掐掉后进 canceledAt 冷却，但冷却只有 1.2s，
-                    // 而重扫从头走到这一段要几秒 ⇒ 冷却早已过期 ⇒ 判「没在合」重提。
-                    // 结果：每点一次播放，就把已提交过的段重新烧一遍。
-                    //
-                    // 修法：预下载这一侧不看时间窗，直接看「这笔到底有没有在飞」。
-                    // 在途登记仍在 ⇒ 跳过（有人正在合，等它落盘即可）。
-                    // 两者都不在 ⇒ 正常提交。
-                    //
-                    // ⚠️ 12-04 复核修正：**不能**用 canceledAt 做跳过判据。
-                    // 起初我写了 `if (canceledAt.containsKey(path)) continue`，
-                    // 以为冷却记录「会被清掉」——查证后是错的：
-                    //   · 取消分支（catch CancellationException）写 canceledAt 后**直接 throw**，
-                    //     跳过下面的 inFlightSyntheses.remove / canceledAt.remove；
-                    //   · canceledAt 唯一的清理点是 `synthesizeText()` 开头的惰性复查，
-                    //     **只有该段再次被播放请求时才会走到**。
-                    // 于是：某段在预下载途中被 play() 掐掉后，若用户再没读到这里
-                    // （跨章预下载的段经常如此），canceledAt 永久残留 ⇒ 我这条判据
-                    // 会把它**永久排除**在预下载之外 ⇒ 该段缓存永远不再生成。
-                    // 冷却窗口本身只有 1.2s，拿它挡预下载既不必要（时间窗已过期）
-                    // 又有残留风险，故只保留「在途」这一条。
-                    if (inFlightSyntheses.containsKey(cacheFile.absolutePath)) continue
+                val cacheFile = getCacheFileForText(rawText, i, segmentTitle)
+                if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) continue
+                // 12-04（X2 修）：**在途/冷却中的段不重提**。
+                // 现场（12-04 04:02:19–51，用户连点 6 次播放）：同一段
+                // 「村子最后边的牛棚…」被预下载提交 6 次，UTTS 每次都真去合成，
+                // 前 5 次全部回「已取消」——纯白烧合成时间。
+                //
+                // 根因不是去重表缺失（inFlightSyntheses 早就盖住这个 key），
+                // 而是**每次 play() 都 preloadJob.cancel() 再从头重扫**，
+                // 上一笔被 -3 掐掉后进 canceledAt 冷却，但冷却只有 1.2s，
+                // 而重扫从头走到这一段要几秒 ⇒ 冷却早已过期 ⇒ 判「没在合」重提。
+                // 结果：每点一次播放，就把已提交过的段重新烧一遍。
+                //
+                // 修法：预下载这一侧不看时间窗，直接看「这笔到底有没有在飞」。
+                // 在途登记仍在 ⇒ 跳过（有人正在合，等它落盘即可）。
+                // 两者都不在 ⇒ 正常提交。
+                //
+                // ⚠️ 12-04 复核修正：**不能**用 canceledAt 做跳过判据。
+                // 起初我写了 `if (canceledAt.containsKey(path)) continue`，
+                // 以为冷却记录「会被清掉」——查证后是错的：
+                //   · 取消分支（catch CancellationException）写 canceledAt 后**直接 throw**，
+                //     跳过下面的 inFlightSyntheses.remove / canceledAt.remove；
+                //   · canceledAt 唯一的清理点是 `synthesizeText()` 开头的惰性复查，
+                //     **只有该段再次被播放请求时才会走到**。
+                // 于是：某段在预下载途中被 play() 掐掉后，若用户再没读到这里
+                // （跨章预下载的段经常如此），canceledAt 永久残留 ⇒ 我这条判据
+                // 会把它**永久排除**在预下载之外 ⇒ 该段缓存永远不再生成。
+                // 冷却窗口本身只有 1.2s，拿它挡预下载既不必要（时间窗已过期）
+                // 又有残留风险，故只保留「在途」这一条。
+                if (inFlightSyntheses.containsKey(cacheFile.absolutePath)) continue
 
-                    val utteranceId = "PRELOAD_${AppConst.APP_TAG}_${System.currentTimeMillis()}_${offset}_$i"
-                    // 11-14：预加载跨章，显式报自己的章序/总段数——不传的话
-                    // 上报会退回播放章的值，进度行「第六章 3/25」会张冠李戴。
-                    synthesizeText(
-                        text, utteranceId, i, segmentTitle, rawText,
-                        synthChapterIdx = currentIdx + offset,
-                        synthTotalSegs = segments.size,
-                    )
-                }
+                val utteranceId = "PRELOAD_${AppConst.APP_TAG}_${System.currentTimeMillis()}_${offset}_$i"
+                // 11-14：预加载跨章，显式报自己的章序/总段数——不传的话
+                // 上报会退回播放章的值，进度行「第六章 3/25」会张冠李戴。
+                synthesizeText(
+                    text, utteranceId, i, segmentTitle, rawText,
+                    synthChapterIdx = currentIdx + offset,
+                    synthTotalSegs = segments.size,
+                )
             }
         }
     }
