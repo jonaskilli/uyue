@@ -351,6 +351,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 /** 主合成协程 */
     private var synthesisTask: Job? = null
 
+    /**
+     * 12-05（翻页收窄）：位置没变的 play() 不再掐在途合成。
+     *
+     * lastPlaySegIndex：上一次 play() 进来时的 nowSpeak；现在这次若位置没变 →
+     * 大概率只是同一段的重入（翻页却没翻段），掐掉在途合成只会白烧一笔。
+     * engineRebuildToken / lastPlayRebuildToken：引擎实例/通道被换掉的唯一信号源是
+     * clearTTS() 与 initTts() 两处 ++。若 token 没变 ⇒ 通道大概率还活着，
+     * 在途请求跑完就能落缓存。三个字段都 @Volatile，play() 与合成协程不同线程。
+     */
+    @Volatile
+    private var lastPlaySegIndex: Int = -1
+    @Volatile
+    private var engineRebuildToken: Int = 0
+    @Volatile
+    private var lastPlayRebuildToken: Int = -1
+
     /** 12-05：显示章名的两格缓存（见 [displayTitleOfCurrentChapter]，避免每段重算替换规则） */
     private var logChapterRawCache: String = ""
     private var logChapterDisplayCache: String = ""
@@ -381,20 +397,42 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     // 而播放主链（段切换/合成完成）调得不算稀，500ms 内同起点直接返回上次结果。
     private class BufferedCountCache(val key: String, val at: Long, val value: Int)
     private var bufferedCountCache: BufferedCountCache? = null
+
+    /**
+     * 12-05：缓存代次——每「确知有一段音频落盘」就 +1，拼进 [countBufferedAhead] 的缓存键。
+     *
+     * ## 治的是什么（用户 12-05 实报「卡片已成功、缓冲数不涨」，两张截图都少 1）
+     * 缓存键原来只有 `fromSeg|chapterTitle`，不含「哪些段刚刚备好」。于是
+     * 「合成完成」触发的重算一旦落在上一笔重算的 500ms 窗口内，就会把**旧值**
+     * 当新值写进 readProgress.json：卡片显示成功（音频一到就显示），数字却停在旧值。
+     *
+     * ## 与 12-03 的关系（同一个 bug，那次修在预热线、这条分支没带上）
+     * 12-03 的 `52ce3e48`（只存在于 tag 3.26.1203015x/0202xx/0523，未进 master）
+     * 已用 `preloadPreparedStore` 的 `preparedEpoch` 治过同一件事。12-04 把预热整链
+     * 删掉后，这条减法分支里没有那张记账表——所以这里用更朴素的信号源：
+     * 「onDone 落地」与「缓存被清」两处自增，等价于"已备集合变了"。
+     *
+     * 只在**确知集合变动**时自增（不是每次重算都自增），否则等于把缓存废掉。
+     */
+    @Volatile
+    private var bufferedGenToken: Long = 0L
     private val BUFFERED_COUNT_TTL_MS = 500L
 
     /**
      * 从 [fromSeg] 之后起算，**连续不断档**能连听多少段（本章 → 后续章接着数）。
      *
-     * 口径（12-04 沿生产线定稿，勿改）：
+     * 口径（12-04 沿生产线定稿，12-05 按用户令修一处，勿再改）：
      *   · 从 fromSeg+1 起逐段判定，遇到第一个未备段立即停；
      *   · 本章数到章末都不断档，才继续下一章、从第 0 段接着连续数；
-     *   · 纯符号段 / 空段不算缺口：播放侧本来就不念它们，跳过并继续往后数。
+     *   · 12-05（用户令「纯符号段也得计入，你都给它单独的段数位置了」）：纯符号段 / 空段
+     *     **计入、且不算缺口**——它们不需要引擎、本地静音文件随时可得，却占着一个段位。
+     *     旧口径跳过不计数 ⇒ 数字比"播放段之后已成功的卡数"小，看着像少算。
+     *   · 只扫到最后一个**真实段**（末尾章末占位段不在真实段数里，不上报不计入）。
      *
      * 任何异常或算不出（段表章号与当前章不一致、入参无效）返回 -1，
      * UTTS 侧对 -1 的处理是「不显示这个数字」，宁可少一个数字不显示假数据。
      */
-    private fun countBufferedAhead(fromSeg: Int, chapterTitle: String): Int {
+    private fun countBufferedAhead(fromSeg: Int, chapterTitle: String, force: Boolean = false): Int {
         return runCatching {
             if (fromSeg < 0 || contentList.isEmpty()) return -1
             // 切章窗口保护：contentList 未必属于当前章（切章瞬间段表还是旧章的），
@@ -402,28 +440,60 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             if (contentListChapterIndex >= 0 &&
                 contentListChapterIndex != ReadBook.durChapterIndex
             ) return -1
-            val cacheKey = "$fromSeg|$chapterTitle"
-            bufferedCountCache?.let { c ->
-                if (c.key == cacheKey &&
-                    SystemClock.elapsedRealtime() - c.at < BUFFERED_COUNT_TTL_MS
-                ) return c.value
+            // ===== 12-05：缓存键必须带**缓存代次**，否则会把旧值当新值写回去 =====
+            //
+            // ## 现场（用户 12-05 截图：卡片已显示"成功"，缓冲数却不涨）
+            // 图一 60/80 那一刻，最新成功卡是 62/80，其音频 21:13:25.949 才落地
+            // ⇒ 该时刻"往后连续已备"应为 **2 段**，吸顶却显示 **1 段**；
+            // 图二同理应为 3 段、显示 2 段。两张图都少 1。
+            //
+            // ## 为什么（与 12-03 同一条教训，那次修在预热线上、这条减法分支没带上）
+            // 缓存键只有 `fromSeg|chapterTitle`——不含「哪些段刚刚备好」。
+            // 「合成完成」触发重算时，若正好撞在上一笔重算的 500ms 内，
+            // 就直接返回**上一笔的旧值**并写进 readProgress.json：
+            // 卡片显示成功（音频一到就显示），缓冲数却停在旧值上。
+            //
+            // ## 修法
+            // 键里拼上 `bufferedGenToken`（每有一段落盘就 +1）：
+            //   · 新音频落地 ⇒ token 变 ⇒ 键变 ⇒ **立刻重算**，不再返回旧值；
+            //   · 没有新段落地时仍命中缓存，保留原性能优化（跨章累加要 400+ 次 stat）。
+            // 另外「合成完成」这条调用点直接 force=true 绕过缓存——它本身就是
+            // 「刚刚确知有段落盘」的最强信号，没理由再被 500ms 窗口挡一次。
+            val cacheKey = "$fromSeg|$chapterTitle|$bufferedGenToken"
+            if (!force) {
+                bufferedCountCache?.let { c ->
+                    if (c.key == cacheKey &&
+                        SystemClock.elapsedRealtime() - c.at < BUFFERED_COUNT_TTL_MS
+                    ) return c.value
+                }
             }
-            // 某段算不算「已备」：空段/纯符号返回 null（跳过，既不断档也不计数）
-            fun segDoneOrSkip(raw: String, i: Int, title: String): Boolean? {
-                if (raw.isBlank()) return null
-                if (raw.matches(AppPattern.notReadAloudRegex)) return null
+            // 12-05（用户令「纯符号段也得计入，你都给它单独的段数位置了」）：
+            // 「已备」只回答一件事——**播到这里会不会断**。纯符号/空白段不需要引擎，
+            // 本地一个静音文件即可（随时可得、零成本），可它实实在在占着一个段位
+            //（卡片序号里也有它、段号分母也算它），所以**计入、且不算缺口**。
+            //
+            // 旧口径把它们 `return null` 直接跳过 ⇒ 「缓冲 N 段」比"播放段之后已成功的卡数"小，
+            // 用户看到的就是「成功卡比缓冲数多」（12-05 截图实报）。
+            fun segDone(raw: String, i: Int, title: String): Boolean {
+                if (raw.isBlank() || raw.matches(AppPattern.notReadAloudRegex)) return true
                 val f = runCatching { getCacheFileForText(raw, i, title) }.getOrNull() ?: return false
                 return f.exists() && f.length() > 0
             }
             val start = (fromSeg + 1).coerceAtLeast(0)
+            // 只扫到**最后一个真实段**：contentList 末位是章末占位段（newReadAloud 里 `add(" ")`），
+            // 它不属于真实段数（卡片分母、段号范围都已按真实段数算，见 para_total 口径），
+            // 故不上报、不计入。判据：末尾为空 ⇒ 去掉那一位。
+            val lastRealIdx = if (contentList.isNotEmpty() && contentList.last().isBlank()) {
+                contentList.size - 2
+            } else {
+                contentList.lastIndex
+            }
             var localN = 0
             var gap = false
-            for (i in start..contentList.lastIndex) {
+            for (i in start..lastRealIdx) {
                 val raw = runCatching { getRawText(i) }.getOrNull()
                 if (raw == null) { gap = true; break }
-                val done = segDoneOrSkip(raw, i, chapterTitle)
-                if (done == null) continue           // 空段/纯符号：跳过，不算断档
-                if (!done) { gap = true; break }     // 第一个未备 ⇒ 立即停
+                if (!segDone(raw, i, chapterTitle)) { gap = true; break }  // 第一个未备 ⇒ 立即停
                 localN++
             }
             if (gap) {
@@ -446,9 +516,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     var chapterConsecutive = 0
                     var gapHere = false
                     for (si in segs.indices) {
-                        val done = segDoneOrSkip(segs[si], si, segTitle)
-                        if (done == null) continue
-                        if (!done) { gapHere = true; break }
+                        // 12-05：与本章同口径——纯符号/空白段计入且不算缺口
+                        if (!segDone(segs[si], si, segTitle)) { gapHere = true; break }
                         chapterConsecutive++
                     }
                     crossN += chapterConsecutive
@@ -607,6 +676,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     @Synchronized
     private fun initTts() {
+        // 12-05：引擎实例/通道即将重建，翻页收窄的「通道还活着」判据必须失效。
+        engineRebuildToken++
         ttsInitFinish = false
         val ttsEngineStr = ReadAloud.ttsEngine
         val engine = when {
@@ -628,6 +699,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     @Synchronized
     fun clearTTS() {
+        // 12-05：引擎实例/通道即将关闭，翻页收窄的「通道还活着」判据必须失效。
+        engineRebuildToken++
         textToSpeech?.runCatching {
             stop()
             shutdown()
@@ -719,10 +792,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 为什么丢到 IO 线程：countBufferedAhead 要扫剩余段、最多 400+ 次 stat，
             // 而 onDone 是**引擎回调线程**，在上面做全扫会拖慢回调、连带影响下一段。
             // 500ms 结果缓存也在，连续完成时不会重复全扫。
+            //
+            // 12-05：**先 +1 缓存代次再重算**。这一步是「卡片已成功、缓冲数不涨」的根治点：
+            // onDone 是"刚刚确知有段落盘"的最强信号，代次一变，任何在飞的旧重算
+            // 与 500ms 旧缓存都立刻失效（见 countBufferedAhead 的 cacheKey 注释）。
+            // 同时 force=true 绕过缓存读——这一步不需要再省。
+            bufferedGenToken++
             synthScope.launch {
                 runCatching {
                     val title = textChapter?.chapter?.title ?: textChapter?.title ?: ""
-                    val n = countBufferedAhead(nowSpeak, title)
+                    val n = countBufferedAhead(nowSpeak, title, force = true)
                     if (n >= 0) io.legado.app.help.ReadProgressFile.reportBufferedAhead(n)
                 }
             }
@@ -1308,6 +1387,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         }
         pendingPlay = false
         pageChanged = false
+        // 12-05（翻页收窄）：位置没变的 play() 掐在途合成是纯浪费
+        val sameSegRestart = (nowSpeak == lastPlaySegIndex) && synthesisTask?.isActive == true
+        val engineAlive = engineRebuildToken == lastPlayRebuildToken
+        lastPlaySegIndex = nowSpeak
+        lastPlayRebuildToken = engineRebuildToken
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         if (!requestFocus()) {
@@ -1353,9 +1437,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 否则（首次播放/resume 等直接调 play 的路径）照旧执行。
         val skipRedundantStop = lastActionWasStop
         lastActionWasStop = false
-        if (!skipRedundantStop) {
+        // 12-05（翻页收窄）：sameSegRestart 且引擎通道还活着 ⇒ 在途那笔是马上要播的，
+        // 掐掉纯浪费。abortInFlight=false 时跳过 abortGeneration++ 与 textToSpeech.stop()，
+        // 让在途合成继续跑完落缓存。lastActionWasStop 已在上面无条件置 false（语义见上方注释）。
+        val abortInFlight = !(sameSegRestart && engineAlive)
+        if (!skipRedundantStop && abortInFlight) {
             abortGeneration++
             textToSpeech?.runCatching { stop() }
+        }
+        if (sameSegRestart && engineAlive) {
+            AppLog.putDebug("翻页重入位置未变，不掐在途合成: nowSpeak=$nowSpeak")
         }
         playErrorNo = 0
         itemRetryPending = false
@@ -1375,9 +1466,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 全部 complete(null)：通道若已被重建、这些请求本就收不到回调，主动了结让失败路径
         // 立刻走「失败→重试」，不再白等看门狗。安全性同 clearTTS()：只有「引擎实例要换」才走
         // play() 重建路径，正常排队（通道未断）不影响；误了结也只触发一次无害重试。
+        // 只有 abortInFlight（需要掐/通道可能已死）时才了结在途请求；sameSegRestart &&
+        // engineAlive 时留着，那一笔正常跑完、等待方拿真结果。
         val pendingPre = synthesisCompleters.values.toList()
-        pendingPre.forEach { d -> runCatching { d.complete(null) } }
-        synthesisCompleters.clear()
+        if (abortInFlight) {
+            pendingPre.forEach { d -> runCatching { d.complete(null) } }
+            synthesisCompleters.clear()
+        }
 
         // 12-05：本章「已备完」标志——跨章备货与本章补货现在同在这条协程里，
         // STATE_ENDED 的自愈守卫靠它区分「本章还在填」与「本章填完了、正在备后面几章」
@@ -2461,6 +2556,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
         }
         val tail = if (stoppedByLimit) "，已达单次限额或时间预算，剩余下次继续" else "，本轮扫描完毕"
+        // 12-05：缓存被删同样改变「已备集合」——不递增代次的话，500ms 内的旧值
+        // 会把已删掉的段仍算成"已备"（缓冲数虚高）。删了才递增，没删不动。
+        if (deleted > 0) bufferedGenToken++
         AppLog.put(
             "音频缓存清理: 共 $total 个、超出水位 $excess 个，" +
                     "本次删除 $deleted 个、失败 $failed 个，" +
