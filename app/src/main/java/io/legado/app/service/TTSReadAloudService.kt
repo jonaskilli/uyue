@@ -440,7 +440,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 返回 -1 = 算不出（段表章号与当前章不一致、缺中间章段数、入参无效），
      * UTTS 侧对 -1 的处理是「不显示这个数字」。
      */
-    private fun countBufferedAhead(fromSeg: Int, chapterTitle: String): Int {
+    // 12-07 复核清：原第二个形参 `chapterTitle` 函数体内**一次都没用到**（旧扫文件实现
+    // 的遗留），删掉。缓存键含章名那套顾虑早已随口径重定消失。
+    private fun countBufferedAhead(fromSeg: Int): Int {
         return runCatching {
             if (fromSeg < 0 || contentList.isEmpty()) return -1
             // 切章窗口保护：contentList 未必属于当前章，拿新章段号索引旧段表会全错位。
@@ -597,17 +599,25 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 读方按段差精确换算 `余量 = n − (当前段 − 算数段)`，推进几段就扣几段。
      * 见 [ReadProgressFile.reportBufferedAhead]。
      *
-     * ## 去重
-     * 连续记账（同一段内多笔、或连续几段）时会连进来好几次：cancel 上一笔，
-     * 最后一笔用最新账本算。中途被 cancel 的那笔不会写盘，因此不会把旧值盖回去。
+     * ## 去重（12-07 复核修正：原注释「cancel 上一笔即可」是错的）
+     *
+     * 旧注释说「cancel 上一笔，中途被 cancel 的那笔不会写盘」。**这后半句不成立**：
+     * 协程体里**没有任何挂起点**（`countBufferedAhead` 与 `reportBufferedAhead` 都是阻塞调用），
+     * `cancel()` 只能拦住「还没被调度执行」的那笔，**一旦开始跑就会一路跑完并写盘**。
+     * 于是并发落盘时（播放并发 3 路，几毫秒内连进 3 笔）会出现：
+     *   A 先读到账本 L、B 后读到 L+1；若 A 的写盘排在 B 之后 ⇒ 文件被写回 n(L)
+     *   ⇒ 显示比真值小 1~2 段，**直到下一次段切换才自愈** —— 正是用户报的「总有误差」。
+     *
+     * 修法：每笔带一个**单调递增的序号**，写盘前比对文件里已落的序号，
+     * 旧序号不覆盖新序号。序号判定在 `ReadProgressFile` 内与写盘同锁完成，天然原子。
      */
     private fun refreshBufferedAheadAsync() {
+        val seq = ++bufferedRefreshSeq
         bufferedRefreshJob?.cancel()
         bufferedRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
                 val fromSeg = nowSpeak
-                val chapterTitle = textChapter?.chapter?.title ?: textChapter?.title ?: ""
-                val n = countBufferedAhead(fromSeg, chapterTitle)
+                val n = countBufferedAhead(fromSeg)
                 if (n < 0) return@runCatching
                 // 12-04 复核备注：cancel 是 best-effort——正在跑的 countBufferedAhead 是
                 // 阻塞式（旧实现 File.exists 链），取消信号中途不会打断它，算完仍会走到这里。
@@ -617,14 +627,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 自查一次 isActive 挡掉绝大多数窗口；剩下的窄窗口靠 reportBufferedAhead
                 // 内部的「文件不存在就 return」兜底（clear() 会把文件内容清掉）。
                 if (!isActive) return@runCatching
-                // 12-06 修：把「算这个 n 时的段号」一起落盘，读方据此校验是否过期。
-                io.legado.app.help.ReadProgressFile.reportBufferedAhead(n, fromSeg)
+                // 12-06：把「算这个 n 时的段号」一起落盘，读方据此校验是否过期。
+                // 12-07：seq 用来挡「旧序号覆盖新值」（见上方注释）。
+                io.legado.app.help.ReadProgressFile.reportBufferedAhead(n, fromSeg, seq)
                 // 【12-06 诊断，验完可删】核对口径用：写进 appLog 的
                 // `缓冲刷新 n=.. nowSpeak=..` 应与同一时刻日志页「最后成功卡号 − 播放卡号」相等。
-                AppLog.putDebug("缓冲刷新 n=$n nowSpeak=$fromSeg")
+                AppLog.putDebug("缓冲刷新 n=$n nowSpeak=$fromSeg seq=$seq")
             }
         }
     }
+
+    /** 缓冲刷新序号：挡「旧序号覆盖新值」，见 [refreshBufferedAheadAsync] 的「去重」段。 */
+    private val bufferedRefreshSeq = java.util.concurrent.atomic.AtomicInteger(0)
 
     /**
      * 12-04 补回：构建某一章的朗读段列表（预下载与缓冲计数共用同一口径）。
@@ -1570,18 +1584,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 val rawText = getRawText(i)
                 val speakText = applyTtsScripts(rawText, paragraphIndex = i)
                 val isEndMarker = i == contentList.lastIndex
-                // 11-14 晚（修「连点下一段顿一下才出声」，原因经日志量化）：
-                // **缓存命中时直接排队播放，不再跑规则脚本、不再走静音判定**。
+                // ⚠️ **12-07 复核修正：下面这段 11-14 的注释与代码不符，如实改掉。**
                 //
-                // 依据：规则脚本结果只服务两件事——判断这段该不该念、以及送引擎的
-                // 文本。两者在「命中缓存」时都不需要：该不该念在当初合成时已判过，
-                // 送引擎则根本不发生。而 applyTtsScripts 是 Rhino **同步**执行
-                // （脚本里还可能触发 AI 姓名分析），在 IO 线程里每次几十~几百 ms。
-                // 真机日志（44 次跳段）实测 `play→提交引擎` 中位 327ms、最大 3.2s，
-                // 连点时这段空窗就是「顿一下」的来源。
+                // 旧注释声称「**缓存命中时直接排队播放，不再跑规则脚本**」。
+                // 实际代码是：`applyTtsScripts()` 在上面就**无条件执行**了（Rhino 同步，
+                // 每次几十~几百 ms，脚本里还可能触发 AI 姓名分析），**然后**才去判缓存。
+                // 也就是说这个优化**并没有落地**，注释写的是一个不存在的现状。
                 //
-                // 安全性：缓存键由 getCacheFileForText(rawText, i, chapterTitle) 决定，
-                // **不含规则脚本结果**，故跳过脚本不会影响命中/漏判。
+                // 为什么先不动代码：真要落地得把「脚本结果」与「静音判定」一起挪到
+                // 缓存判定之后，而 `isEndMarker` 分支与 `notReadAloudRegex` 都依赖它，
+                // 牵动播放顺序，属独立改动、需单独验证。本轮只做缓冲数，不夹带。
+                //
+                // 现状（如实的）：每段都先跑规则脚本 → 再判缓存 → 命中则直接排队。
+                // 安全性仍然成立：缓存键由 getCacheFileForText(rawText, i, chapterTitle)
+                // 决定，**不含规则脚本结果**，故先跑脚本不会影响命中/漏判。
                 val file = if (isEndMarker) {
                     // 章末占位段**优先于缓存判定**（与改造前顺序一致）：它永远走静音文件，
                     // 不能因为磁盘上恰好有同名缓存就去播它。
@@ -2235,18 +2251,27 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         subtitleSyncJob = lifecycleScope.launch {
             while (isActive) {
                 if (!pause && exoPlayer.isPlaying) {
-                    if (nowSpeak != lastNowSpeak) {
+                    // ===== 12-07 复核修（must-fix ②）：段号只读一次 =====
+                    //
+                    // `nowSpeak` 不是常量：`newReadAloud()` 在 IO 线程（`execute(Dispatchers.IO)`）
+                    // 里会重设它。而下面 `report(...)` 与 `countBufferedAhead(...)` 原本
+                    // **各自独立读一次** `nowSpeak` —— 两次读之间若被切章改掉，
+                    // 就会拿「新段号 + 按旧段号算的缓冲数」写盘，正是要治的那个错位。
+                    // 读一次存局部变量，两处都用它，顺带保证 report 内部 segIndex 与
+                    // bufferedAhead 出自同一个段号。
+                    val segNow = nowSpeak
+                    if (segNow != lastNowSpeak) {
                         prepareSubtitles()
                         // 11-14：段落切换即上报播放进度（供 UTTS 日志页定位「正在朗读」
                         // 与算合成进度）。只在段切换时写一次，不是定时写；失败静默。
                         // segText=本段正文前 60 字，UTTS 靠它匹配日志卡片（日志无段号字段）。
                         io.legado.app.help.ReadProgressFile.report(
-                            ReadBook.durChapterIndex, nowSpeak,
+                            ReadBook.durChapterIndex, segNow,
                             // 12-05：与 UTTS 日志分母同源（真实段数，不含末尾章末占位段）。
                             // 旧口径 contentList.size 把那个「 」占位段也算进总段数，
                             // UTTS 进度行的分母因此比日志卡上的分母大 1，两个数各拍一个。
                             (contentList.size - 1).coerceAtLeast(0),
-                            contentList.getOrNull(nowSpeak).orEmpty(),
+                            contentList.getOrNull(segNow).orEmpty(),
                             // 11-23 21:5x：书名/章名与段表同源（黄条指错书的根治）。
                             // bookName 来自 readAloudBookName（与 textChapter 同一次快照，
                             // bookUrl 对不上时为空串=UTTS 不显示黄条）；chapterTitle 就是
@@ -2270,12 +2295,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             // 「扫 400+ 次 stat 会卡主线程 0.5~2 秒」的前提已不存在，
                             // 直接算完随 report 一起落盘，两字段天然同一时刻。
                             // 返回 -1（算不出）时 report 内部仍按「本笔没算」处理，保持旧值。
-                            countBufferedAhead(
-                                nowSpeak,
-                                textChapter?.chapter?.title ?: textChapter?.title ?: "",
-                            ),
+                            countBufferedAhead(segNow),
                         )
-                        lastNowSpeak = nowSpeak
+                        lastNowSpeak = segNow
                         lastProgressHeartbeatMs = System.currentTimeMillis()
                     } else if (isPlay()) {
                         // 11-15 心跳：长段播超过 STALE_MS(15s) 时，[report] 不会再写
@@ -2513,10 +2535,27 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     chapterTitle = segmentTitle,
                     chapterParagraphs = segments
                 )
-                if (text.matches(AppPattern.notReadAloudRegex)) continue
+                if (text.matches(AppPattern.notReadAloudRegex)) {
+                    // 12-07 复核补：纯符号段**已备**（静音文件本地随时可得），占一个段位。
+                    // 这里原来直接 `continue`，跨章预下载碰到纯符号段就不记账 ⇒
+                    // 缓冲数少算。与主循环/`synthesizeSingle` 两处同口径。
+                    markSegmentPrepared(currentIdx + offset, i)
+                    continue
+                }
 
                 val cacheFile = getCacheFileForText(rawText, i, segmentTitle)
-                if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) continue
+                if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
+                    // ===== 12-07 复核补：**跨章预下载的缓存命中必须记账** =====
+                    //
+                    // 原来这行直接 `continue`。而这条分支**根本不进 `synthesizeText`**
+                    //（记账入口），于是「重听一本已缓存的书」时跨章预下载一段都不记账
+                    // ⇒ 缓冲数明显偏小。这是本轮复核揪出的第三、四处漏记账点
+                    //（前两处在主合成循环，12-06 那轮 `grep return cacheFile` 抓不到）。
+                    //
+                    // 章序用 `currentIdx + offset`（预下载章），不是播放章。
+                    markSegmentPrepared(currentIdx + offset, i)
+                    continue
+                }
                 // 12-04（X2 修）：**在途/冷却中的段不重提**。
                 // 现场（12-04 04:02:19–51，用户连点 6 次播放）：同一段
                 // 「村子最后边的牛棚…」被预下载提交 6 次，UTTS 每次都真去合成，

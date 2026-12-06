@@ -139,6 +139,10 @@ object ReadProgressFile {
                     json.put("bufferedAheadSegs", bufferedAhead)
                     // 12-06：与段号同笔写，读方可校验新鲜度（见 reportBufferedAhead）
                     json.put("bufferedAheadAtSeg", segIndex)
+                    // 12-07 复核补：**章也必须写**。段号是章内下标，换章后从 0 重数；
+                    // 只比段号会把「上一章第 99 段算的 n」当成「本章第 0 段的 n」。
+                    // 读方要求两章相等才采信（见 UTTS 的 bufferedAheadAtChapter）。
+                    json.put("bufferedAheadAtChapter", chapterIndex)
                 }
                 json.put("at", System.currentTimeMillis())
                 f.writeText(json.toString())
@@ -229,7 +233,7 @@ object ReadProgressFile {
      *
      * @param bufferedAhead -1 = 本次没算（调用方未提供），直接跳过
      */
-    fun reportBufferedAhead(bufferedAhead: Int, atSeg: Int = -1) {
+    fun reportBufferedAhead(bufferedAhead: Int, atSeg: Int = -1, seq: Int = -1) {
         if (bufferedAhead < 0) return
         runCatching {
             val dir = File(EngineDataDir.baseDir())
@@ -239,63 +243,39 @@ object ReadProgressFile {
                 if (!f.exists()) return@runCatching
                 val json = runCatching { JSONObject(f.readText()) }
                     .getOrElse { return@runCatching }
+                // ===== 12-07 复核修（must-fix ①）：先校验自洽，不自洽一个字节都不写 =====
+                //
+                // 复审实锤：本函数只写 `bufferedAheadSegs` + `bufferedAheadAtSeg`，
+                // **从不写 `segIndex`**。而 `atSeg` 是刷新协程**独立**读的 `nowSpeak`。
+                // 只要「nowSpeak 已推进、主线程 `report()` 还没跑到」（循环 200ms 一跳），
+                // 文件里就会变成 `segIndex` 旧、`atSeg = segIndex + 1`
+                // ⇒ UTTS 侧算出 `aheadDelta = -1`、又不满足 `> 0` ⇒ 回退用 raw n
+                // （而那个 n 是按**更靠后**的位置算的）⇒ **显示正好少 1**。
+                // 每次段切换后 ≤200ms 的窗口，命中概率不低 —— 必须写侧先自洽。
+                //
+                // 与 UTTS 读侧同一套「自洽才采信」判据，写侧此前漏了这半。
+                // 不等 ⇒ 直接放弃这次写，旧值留着（不会更差）。
+                //
+                // 注：`atSeg < 0`（旧调用方没传）跳过校验，退回旧行为。
+                if (atSeg >= 0 && json.optInt("segIndex", -1) != atSeg) return@runCatching
+                // ===== 12-07 复核修（must-fix ②）：序号单调，旧值不许覆盖新值 =====
+                //
+                // 刷新协程体内**没有挂起点**，`cancel()` 只能拦住未调度的那些；
+                // 已开跑的一律跑完并写盘。并发落盘（3 路几毫秒内连进）时可能出现
+                // A 先读到账本 L、B 读到 L+1，而 A 的写盘排在 B 之后 ⇒ 文件被写回 n(L)
+                // ⇒ 少 1~2 段，直到下一次段切换才自愈。
+                // 用单调序号挡：文件里已有更大序号就放弃本次写。
+                if (seq >= 0 && seq < json.optInt("bufferedAheadSeq", -1)) return@runCatching
                 json.put("bufferedAheadSegs", bufferedAhead)
-                // ===== 12-06 修：差值必须与「算数时的段号」同笔落盘 =====
-                //
-                // `bufferedAheadSegs` 是「账本段 − **算数那一刻**的播放段」的差值。
-                // 本函数跑在 IO 线程上，写盘时播放往往又往后走了 1~3 段（段长 1.8~8.6s
-                // 不等，短段连播时排队窗口内能过去好几段），而 `segIndex` 早已是新的
-                // ⇒ 读方拿「新段号 + 按旧段号算的差值」画，把差值套到更靠后的位置上
-                // ⇒ **偏大**（多算了推进的段）。
-                //
-                // ⚠️ 方向别搞反：用户报的是**偏小**，那是另一个来源——「有段已成功但账本
-                // 还没记上」（见 `TTSReadAloudService.refreshBufferedAheadAsync` 注释的 A/B）。
-                // 旧代码两种效应同时存在、互相抵消；这里修的是 B（偏大那半边）。
-                //
-                // 注：**不是并发造成的**（用户纠正后核实）——播放并发只发生在同一段内
-                // （一段被拆成旁白/对话两笔，段号相同、相隔几毫秒），段号本身逐段单调推进。
-                //
-                // 故把「算这个数时的段号」一并落盘。读方按段差精确换算
-                // `余量 = n − (当前段 − 算数段)`：推进几段就扣几段，是精确解不是估计
-                //（账本段不动、当前段前移 k，差值正好少 k）。
                 json.put("bufferedAheadAtSeg", atSeg)
+                // 12-07：章也要写（段号是章内下标，换章后从 0 重数）
+                json.put("bufferedAheadAtChapter", json.optInt("chapterIndex", -1))
+                if (seq >= 0) json.put("bufferedAheadSeq", seq)
                 json.put("at", System.currentTimeMillis())
                 f.writeText(json.toString())
             }
         }.onFailure {
             AppLog.putDebug("缓冲数刷新写入失败: ${it.localizedMessage}")
-        }
-    }
-
-    /**
-     * 12-04 补回：**换书瞬间把缓冲段数清零**。
-     *
-     * ## 为什么清账本不够
-     * `bufferedAheadSegs` 是**落盘字段**，只有段切换 [report]、
-     * 合成提交 [reportSynthFront]、合成完成 [reportBufferedAhead] 三条路会改它。
-     * 换书时清的是内存记账表 `preloadPreparedStore`，落盘那个数字没人动
-     * ⇒ 它停在换书前最后一笔的值上，直到下一次合成完成才被重算覆盖。
-     * 心跳 [touch] 只刷 `at`（字幕同步 200ms 一跳，重算太贵），救不了。
-     *
-     * ## 口径
-     * 换书后「新书还没备任何段」⇒ 缓冲就是 0，这是**真值**不是占位；
-     * 清零比留着旧书的数字诚实。
-     */
-    fun clearBufferedAhead() {
-        runCatching {
-            val dir = File(EngineDataDir.baseDir())
-            if (!dir.exists()) return@runCatching
-            synchronized(ioLock) {
-                val f = File(dir, FILE_NAME)
-                if (!f.exists()) return@runCatching
-                val json = runCatching { JSONObject(f.readText()) }
-                    .getOrElse { return@runCatching }
-                json.put("bufferedAheadSegs", 0)
-                json.put("at", System.currentTimeMillis())
-                f.writeText(json.toString())
-            }
-        }.onFailure {
-            AppLog.putDebug("缓冲数清零写入失败: ${it.localizedMessage}")
         }
     }
 
