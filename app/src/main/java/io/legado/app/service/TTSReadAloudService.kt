@@ -452,18 +452,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             val mark = successFront ?: return 0
             // 换书：账本属于旧书，直接作废（章号换书后会重新从 1 数，不能比大小）。
             if (mark.bookUrl != (ReadBook.book?.bookUrl ?: "")) {
-                successFront = null
+                clearFrontIfStill(mark)
                 return 0
             }
             // 回跳：成功前沿在当前章之前 ⇒ 那章的段号不能拿来减，账本过期。
             if (mark.chapterIdx < curIdx) {
-                successFront = null
+                clearFrontIfStill(mark)
                 return 0
             }
             // 上界＝用户设的预下载章数；超出说明设置被调小或账本过期。
             val limit = AppConfig.audioPreDownloadNum.coerceAtLeast(0)
             if (mark.chapterIdx - curIdx > limit) {
-                successFront = null
+                clearFrontIfStill(mark)
                 return 0
             }
             // 本章最后一个真实段：contentList 末位是章末占位段（newReadAloud 里 add(" ")），
@@ -504,18 +504,43 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * [chapterIdx] 口径：播放路径 = `ReadBook.durChapterIndex`；
      * 跨章预下载路径 = 调用方显式传的 `synthChapterIdx`。
      */
+    /**
+     * 12-06 复核修：清账前先确认「当前账本还是我刚才判过期的那一份」。
+     *
+     * ## 为什么不能直接 `successFront = null`
+     * [countBufferedAhead] 是**读函数**，却在里面清共享状态；它被三处并发调用
+     * （段切换的 IO 线程、onDone 的 synthScope、主链）。直接置空会出现这个竞态：
+     *   ① A 线程判「账本属于旧书/上一章」→ 准备清；
+     *   ② B 线程刚为新书新章记下一笔账；
+     *   ③ A 执行 `successFront = null` ⇒ **把 B 刚记的账清掉** ⇒ 缓冲数无谓归零。
+     * 用引用比较（`===`）只在「仍是同一份过期账本」时清，就不会误伤新账。
+     */
+    private fun clearFrontIfStill(expected: SynthFrontMark) {
+        synchronized(bufferedLedgerLock) {
+            if (successFront === expected) successFront = null
+        }
+    }
+
     private fun markSegmentPrepared(chapterIdx: Int, segIdx: Int) {
         if (chapterIdx < 0 || segIdx < 0) return
         // 书身份必须进账本：换书后章序可能重新从 1 数起，
         // 光比章号会把「旧书第 5 章」当成「新书的第 5 章」。
         val bookUrl = ReadBook.book?.bookUrl ?: ""
-        val cur = successFront
-        if (cur == null || cur.bookUrl != bookUrl || chapterIdx > cur.chapterIdx ||
-            (chapterIdx == cur.chapterIdx && segIdx > cur.segIdx)
-        ) {
-            successFront = SynthFrontMark(bookUrl, chapterIdx, segIdx)
+        // 12-06 复核修：「读-比较-写」必须原子。`@Volatile` 只保证可见性、**不保证复合原子**：
+        // 两段几乎同时落盘时，后写的那笔可能拿着更旧的 `cur` 覆盖掉更靠后的值
+        // ⇒ 账本倒退 1 段 ⇒ 正是「数字往回跳」那个症状。故整段加锁。
+        synchronized(bufferedLedgerLock) {
+            val cur = successFront
+            if (cur == null || cur.bookUrl != bookUrl || chapterIdx > cur.chapterIdx ||
+                (chapterIdx == cur.chapterIdx && segIdx > cur.segIdx)
+            ) {
+                successFront = SynthFrontMark(bookUrl, chapterIdx, segIdx)
+            }
         }
     }
+
+    /** 缓冲账本的互斥锁：`markSegmentPrepared` 的读-比较-写 与 [countBufferedAhead] 的清账共用。 */
+    private val bufferedLedgerLock = Any()
 
     /**
      * 12-06：段切换时异步算一次缓冲段数并上报。
@@ -849,6 +874,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 AppLog.put("TTS缓存无效（有文字但空/超短/全静音），删除重新合成: ${cacheFile.name}")
                 cacheFile.delete()
             } else {
+                // 12-06 复核修：**这里必须记账**——`synthesizeText` 是全部合成请求的统一入口
+                // （播放路径 synthesizeSingle → 这里；跨章预下载 → 这里），命中就在此 return，
+                // 根本进不到 doSynthesizeText。漏了这一处，「播放命中缓存」这条最常见路径
+                // 完全不记账 ⇒「重启后靠命中建账本」不成立、数字长期偏小。
+                markSegmentPrepared(synthChapterIdx ?: ReadBook.durChapterIndex, index)
                 return cacheFile
             }
         }
@@ -1041,6 +1071,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
             if (reusableTmp != null && reusableTmp.renameTo(cacheFile)) {
                 AppLog.putDebug("TTS收编上次中断的临时音频: ${cacheFile.name}")
+                // 12-06 复核修：收编也等于「这段音频已落到正式缓存」，
+                // 不记账的话，中断/跳段后重读这一段时缓冲数会漏涨。
+                markSegmentPrepared(synthChapterIdx ?: ReadBook.durChapterIndex, index)
                 return cacheFile
             }
             FileUtils.listDirsAndFiles(ttsFolderPath)?.filter {
@@ -2544,13 +2577,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
         }
         val tail = if (stoppedByLimit) "，已达单次限额或时间预算，剩余下次继续" else "，本轮扫描完毕"
-        // 12-05：缓存被删同样改变「已备集合」——不递增代次的话，500ms 内的旧值
-        // 会把已删掉的段仍算成"已备"（缓冲数虚高）。删了才递增，没删不动。
+        // 12-06：缓存被删 = 账本过期（那段音频已经不在磁盘上），清空账本。
+        // 清空后从下一次成功落盘重新记账，数字从 0 重新涨——这是诚实的。
+        // 加锁：本函数跑在清理协程，与合成落盘/段切换并发；不加锁可能把
+        // 别的线程刚记下的新账一并抹掉（同 [clearFrontIfStill] 的竞态）。
         if (deleted > 0) {
-            // 12-06：缓存被删 = 账本过期（那段音频已经不在磁盘上）。
-            // 清空后从下一次成功落盘重新记账，数字从 0 重新涨——这是诚实的。
-            successFront = null
-            chapterSegCount.clear()
+            synchronized(bufferedLedgerLock) {
+                successFront = null
+                chapterSegCount.clear()
+            }
         }
         AppLog.put(
             "音频缓存清理: 共 $total 个、超出水位 $excess 个，" +
