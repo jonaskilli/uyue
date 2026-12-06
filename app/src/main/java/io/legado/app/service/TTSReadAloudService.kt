@@ -934,6 +934,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     result = try {
                         doSynthesizeText(
                             text, utteranceId, index, chapterTitle, rawText, synthTotalSegs,
+                            // 12-06：章序一并透传——缓冲段数账本按它记账（跨章备货时是目标章）。
+                            synthChapterIdx = synthChapterIdx,
                             // 12-05：日志归属的显示章名一路透传给 Bundle（见同名参数注释）
                             logChapterTitle = logChapterTitle,
                         )
@@ -982,6 +984,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 跨章预加载必须显式传目标章的段数——此前这里漏传，导致预加载第N章时
         // para_total 被写成"当前播放章"的段数，UTTS 日志的 N/M 分母张冠李戴。
         synthTotalSegs: Int? = null,
+        // 12-06：该笔所属**章序**。与 [synthTotalSegs] 同一个理由——跨章备货必须显式传目标章，
+        // 否则缓冲段数账本会把「预下载的第 N 章」记成「当前播放章」，
+        // 跨章累加立刻错位（数出的段数比真实值大或小一整章）。
+        synthChapterIdx: Int? = null,
         // 12-05：给 UTTS **日志归属**用的章名。与 [chapterTitle] 分开的原因：
         // 缓存键那条（chapterTitle）恒用**原始章名**（`synthesizeSingle` 注释：改它全量缓存失效），
         // 而日志另一侧写章名的是朗读规则——它从 U阅 处理后的正文取章名，
