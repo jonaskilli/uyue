@@ -576,20 +576,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * ## ⚠️ n−2 / n−3 的根因（12-06 复核补）
      * 本函数算数用的是**取 `nowSpeak` 那一刻**的播放位置，而写盘只写 `bufferedAheadSegs`、
      * **不动 `segIndex`**。可 `countBufferedAhead` 是「账本段 − 当前段」的**差值**：
-     *   ① 本函数在 IO 线程排队时，播放又推进了 1~2 段（段切换 2~4 秒一段，落盘瞬时）；
+     *   ① 本函数在 IO 线程排队时，播放又往后走了 1~3 段（段长 1.8~8.6s 不等，
+     *      短段连播时排队窗口内能过去好几段）；
      *   ② 等它算完写盘，UTTS 读到的却是「**新**播放段号 + **按旧段号**算出的差值」——
      *      差值是相对旧位置的，套到新位置上就**多减了推进的那几段** ⇒ n−1 / n−2 / n−3。
      *
-     * 这正是用户说的「n 减一比较常见，也有 n 减二、n 减三」：常见的是推进 1 段，
-     * 并发落盘（3 路）时可能一次推进 2~3 段。
+     * 这正是用户说的「n 减一比较常见，也有 n 减二、n 减三」。
      *
-     * **修法**：落盘时把「算这个数时的段号」一起写进去。UTTS 只认
-     * `bufferedAheadSegs` 对应 `bufferedAheadAtSeg` 那个位置；段号对不上就**不采信**
-     * （宁可不显示，也不显示错数）。见 [ReadProgressFile.reportBufferedAhead]。
+     * **不是并发造成的**（12-06 用户纠正后核实）：播放并发只发生在**同一段内**
+     * （一段被旁白/对话拆成两笔，段号相同、相隔几毫秒），段号本身是逐段单调推进的，
+     * 不会跳。误差大小只取决于「算完到落盘之间又走了几段」。
+     *
+     * **修法**：落盘时把「算这个数时的段号」一起写进去（`bufferedAheadAtSeg`），
+     * 读方按段差精确换算 `余量 = n − (当前段 − 算数段)`，推进几段就扣几段。
+     * 见 [ReadProgressFile.reportBufferedAhead]。
      *
      * ## 去重
-     * 连续落盘（并发 3 路）时会连进来好几次：cancel 上一笔，最后一笔用最新账本算。
-     * 中途被 cancel 的那笔不会写盘，因此不会把旧值盖回去。
+     * 连续记账（同一段内多笔、或连续几段）时会连进来好几次：cancel 上一笔，
+     * 最后一笔用最新账本算。中途被 cancel 的那笔不会写盘，因此不会把旧值盖回去。
      */
     private fun refreshBufferedAheadAsync() {
         bufferedRefreshJob?.cancel()
