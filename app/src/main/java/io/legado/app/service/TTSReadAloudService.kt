@@ -381,185 +381,158 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     @Volatile
     private var chapterFillDone = true
 
-    // ====== 12-04 补回：缓冲段数（吸顶进度条「缓冲 N 段」的数据源）======
+    // ====== 缓冲段数（吸顶进度条「缓冲 N 段」的数据源，12-06 口径重定）======
     //
-    // 背景：这个字段在生产线上（rollback/preload-base）一直有，12-04 的减法分支
-    // playback-reset 从更早的基线 cf750ad1 拉出来，整条链没带过来。
-    // 它**不属于预热机制**：口径是「从当前段往后连续还能连听多少段」，
-    // 判据纯缓存文件存在性，与预热有没有被删无关 —— 剪掉预热后这个数字照样该有。
+    // 这里先后有两代实现，都已被取代，别按它们排查：
+    //  · 12-04「逐段扫缓存文件存在性」——要 400+ 次 FUSE stat，且依赖段表重算，
+    //    而缓存键含 index，预下载与播放两套切分不同 ⇒ 键对不上 ⇒ 数字忽大忽小；
+    //  · 12-05「500ms 结果缓存 + 缓存代次」——只是给上面那套打补丁，没动口径。
     //
-    // 与生产线的简化差异（刻意）：生产线还并了 `preloadPreparedStore` 内存记账
-    // （预热落盘那一刻记的权威事实）。减法分支没有预热，自然也没有那张账本，
-    // 这里**只按缓存文件判**——判据与播放路径 `synthesizeText` 开头那条命中判据
-    // 同源（file.exists && length>0），保证「数成已备的，播放时一定真能秒播」。
-    //
-    // 短时缓存：countBufferedAhead 要扫剩余段、最多 400+ 次 stat，
-    // 而播放主链（段切换/合成完成）调得不算稀，500ms 内同起点直接返回上次结果。
-    private class BufferedCountCache(val key: String, val at: Long, val value: Int)
-    private var bufferedCountCache: BufferedCountCache? = null
-
+    // 12-06 现行口径（用户令「日志行某一段成功了，减去当前正在朗读的段数」）：
+    // **成功段记账 + 一次减法**，见 [countBufferedAhead]。
     /**
-     * 12-05：缓存代次——每「确知有一段音频落盘」就 +1，拼进 [countBufferedAhead] 的缓存键。
+     * 12-06 口径重定（用户令「先按正常的、不停地往后备货来算」）：
+     * **最近一次成功落盘的段** = 章序 + 章内段号。
      *
-     * ## 治的是什么（用户 12-05 实报「卡片已成功、缓冲数不涨」，两张截图都少 1）
-     * 缓存键原来只有 `fromSeg|chapterTitle`，不含「哪些段刚刚备好」。于是
-     * 「合成完成」触发的重算一旦落在上一笔重算的 500ms 窗口内，就会把**旧值**
-     * 当新值写进 readProgress.json：卡片显示成功（音频一到就显示），数字却停在旧值。
+     * 单链顺序补货下，段是逐段往后提交、逐段成功的，成功段号单调推进、**不存在空洞**
+     * ⇒「从当前播放段往后还能连着听多少」= 成功段号 − 当前段号，一次减法。
+     * 不扫文件（旧实现最多 400+ 次 FUSE stat）、不重算段表（那才是漂移的根）。
      *
-     * ## 与 12-03 的关系（同一个 bug，那次修在预热线、这条分支没带上）
-     * 12-03 的 `52ce3e48`（只存在于 tag 3.26.1203015x/0202xx/0523，未进 master）
-     * 已用 `preloadPreparedStore` 的 `preparedEpoch` 治过同一件事。12-04 把预热整链
-     * 删掉后，这条减法分支里没有那张记账表——所以这里用更朴素的信号源：
-     * 「onDone 落地」与「缓存被清」两处自增，等价于"已备集合变了"。
-     *
-     * 只在**确知集合变动**时自增（不是每次重算都自增），否则等于把缓存废掉。
+     * 并发完成（播放并发数 > 1）时取**更靠后者**，防止慢的那笔把账本拉回旧值。
      */
+    private class SynthFrontMark(val bookUrl: String, val chapterIdx: Int, val segIdx: Int)
+
     @Volatile
-    private var bufferedGenToken: Long = 0L
-    private val BUFFERED_COUNT_TTL_MS = 500L
+    private var successFront: SynthFrontMark? = null
 
     /**
-     * 从 [fromSeg] 之后起算，**往后已经备好多少段**（本章 → 预加载范围内的后续章）。
-     *
-     * ===== 口径：按「当前架构」推导，不是照搬预热时代的代码 =====
-     *
-     * 12-05 用户令：「缓冲段数得根据咱们现在的做法再去推断」——因为 12-04 已把预热整链
-     * 删掉（路C `e2128a93`），现在是**一条单链顺序补货**：本章备完接着备后面 N 章
-     * （[preloadSubsequentChapters]，只落缓存不进播放列表）。预热时代那些记账表、
-     * 让路窗口、跨章段表缓存都已不存在，历史实现不能直接当依据。
-     *
-     * 本架构下「空洞」的性质变了，这是定口径的唯一依据：
-     *   · 顺序链条 ⇒ 正常情况下**不存在空洞**：要么连续备到某个位置，要么那一段失败了；
-     *   · 因此「往后所有已备段数」与「从下一段起不断档的长度」在正常运行时**数值相同**，
-     *     两者只在「中间有一段失败/被掐」时分开；
-     *   · 那种情况下用「连续口径」会把整条链的成绩一笔抹掉（显示 0~2 段），
-     *     而这一行是**诊断缓存进度**用的，不是"还能不能无缝听"的承诺——
-     *     所以取「往后所有已备段数」：偶发失败不至于让数字归零，一眼能看出链条推进到哪。
-     *   · 单段失败本身另有表达（那一段会重试并在日志里留下自己的卡），不需要这一行兼任报警。
-     *
-     * 三条边界（都由本架构决定）：
-     *   · 上界＝本章末 + 用户设的预下载章数（`audioPreDownloadNum`）——链条本来就只备到这里；
-     *   · 纯符号/空白段**计入**：它们不需要引擎、本地静音文件随时可得，却实实在在占一个段位
-     *     （卡片序号与分母都算它）；
-     *   · 只扫到最后一个**真实段**：`contentList` 末位是章末占位段（`add(" ")`），
-     *     不在真实段数里，不上报不计入。
-     *
-     * 任何异常或算不出（段表章号与当前章不一致、入参无效）返回 -1，
-     * UTTS 侧对 -1 的处理是「不显示这个数字」，宁可少一个数字不显示假数据。
+     * 章序 → 该章**真实段数**（不含章末占位段）。合成时顺手记下，
+     * 跨章累加直接取，避免为了拿段数去重解析正文（`ContentProcessor` 正则，主线程杀手）。
      */
-    private fun countBufferedAhead(fromSeg: Int, chapterTitle: String, force: Boolean = false): Int {
+    private val chapterSegCount = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+
+    /**
+     * 从 [fromSeg] 之后起算，**往后连着还能听多少段**（本章 → 预加载范围内的后续章）。
+     *
+     * ===== 12-06 口径重定（用户令「先按正常的、不停地往后备货来算」）=====
+     *
+     * ## 旧实现错在哪
+     * 逐段 `stat` 缓存文件（一章 100 段、跨 3 章 = 400+ 次 FUSE stat，还要重跑
+     * `ContentProcessor` 正则），而且取的是「往后**所有**已备段数」——遇空洞继续扫。
+     * 于是两个问题：
+     *  ① 数字回答的是「缓存进度」而不是「还能连着听多久」；
+     *  ② 每次重算都要用**当前段表**重新算缓存键，而缓存键含 index（见
+     *     [TtsCacheFileName.sysTts]），预下载（`offset≥2` 退回正文重解析）与播放
+     *     （`contentList`）两套切分不同 ⇒ 键对不上 ⇒ 数不到已落盘的音频
+     *     ⇒ 数字忽大忽小。真机 1726 次请求里 262 次白合成就是这条链的后果。
+     *
+     * ## 新口径：成功段记账 + 一次减法
+     * 单链顺序补货下，段逐段往后提交、逐段成功，成功段号单调推进、**不存在空洞**。
+     * 所以「从当前播放段往后还能连着听多少」= 成功段号 − 当前段号。
+     *
+     * 只维护一个二元组 [successFront]（最近成功落盘的 章序 + 段号），由三处更新：
+     * 合成落盘、命中缓存、静音占位（纯符号段不需要引擎，但实实在在占一个段位）。
+     *
+     * ## 四种情况一律重置（不兼容、不补偿）
+     * 跳章回跳、换书、缓存被清、预下载章数调小 —— 记账过期就置空，数字从 0 重新涨。
+     * 宁可显示 0，也不拿过期账本拍一个假数。
+     *
+     * 返回 -1 = 算不出（段表章号与当前章不一致、缺中间章段数、入参无效），
+     * UTTS 侧对 -1 的处理是「不显示这个数字」。
+     */
+    private fun countBufferedAhead(fromSeg: Int, chapterTitle: String): Int {
         return runCatching {
             if (fromSeg < 0 || contentList.isEmpty()) return -1
-            // 切章窗口保护：contentList 未必属于当前章（切章瞬间段表还是旧章的），
-            // 拿新章段号去索引旧段表会全错位 ⇒ 直接不给数字。
+            // 切章窗口保护：contentList 未必属于当前章，拿新章段号索引旧段表会全错位。
             if (contentListChapterIndex >= 0 &&
                 contentListChapterIndex != ReadBook.durChapterIndex
             ) return -1
-            // ===== 12-05：缓存键必须带**缓存代次**，否则会把旧值当新值写回去 =====
-            //
-            // ## 现场（用户 12-05 截图：卡片已显示"成功"，缓冲数却不涨）
-            // 图一 60/80 那一刻，最新成功卡是 62/80，其音频 21:13:25.949 才落地
-            // ⇒ 该时刻"往后连续已备"应为 **2 段**，吸顶却显示 **1 段**；
-            // 图二同理应为 3 段、显示 2 段。两张图都少 1。
-            //
-            // ## 为什么（与 12-03 同一条教训，那次修在预热线上、这条减法分支没带上）
-            // 缓存键只有 `fromSeg|chapterTitle`——不含「哪些段刚刚备好」。
-            // 「合成完成」触发重算时，若正好撞在上一笔重算的 500ms 内，
-            // 就直接返回**上一笔的旧值**并写进 readProgress.json：
-            // 卡片显示成功（音频一到就显示），缓冲数却停在旧值上。
-            //
-            // ## 修法
-            // 键里拼上 `bufferedGenToken`（每有一段落盘就 +1）：
-            //   · 新音频落地 ⇒ token 变 ⇒ 键变 ⇒ **立刻重算**，不再返回旧值；
-            //   · 没有新段落地时仍命中缓存，保留原性能优化（跨章累加要 400+ 次 stat）。
-            // 另外「合成完成」这条调用点直接 force=true 绕过缓存——它本身就是
-            // 「刚刚确知有段落盘」的最强信号，没理由再被 500ms 窗口挡一次。
-            val cacheKey = "$fromSeg|$chapterTitle|$bufferedGenToken"
-            if (!force) {
-                bufferedCountCache?.let { c ->
-                    if (c.key == cacheKey &&
-                        SystemClock.elapsedRealtime() - c.at < BUFFERED_COUNT_TTL_MS
-                    ) return c.value
-                }
+            val curIdx = if (contentListChapterIndex >= 0) contentListChapterIndex
+            else ReadBook.durChapterIndex
+            val mark = successFront ?: return 0
+            // 换书：账本属于旧书，直接作废（章号换书后会重新从 1 数，不能比大小）。
+            if (mark.bookUrl != (ReadBook.book?.bookUrl ?: "")) {
+                successFront = null
+                return 0
             }
-            // 12-05（用户令「纯符号段也得计入，你都给它单独的段数位置了」）：
-            // 「已备」只回答一件事——**播到这里会不会断**。纯符号/空白段不需要引擎，
-            // 本地一个静音文件即可（随时可得、零成本），可它实实在在占着一个段位
-            //（卡片序号里也有它、段号分母也算它），所以**计入、且不算缺口**。
-            //
-            // 旧口径把它们 `return null` 直接跳过 ⇒ 「缓冲 N 段」比"播放段之后已成功的卡数"小，
-            // 用户看到的就是「成功卡比缓冲数多」（12-05 截图实报）。
-            fun segDone(raw: String, i: Int, title: String): Boolean {
-                if (raw.isBlank() || raw.matches(AppPattern.notReadAloudRegex)) return true
-                val f = runCatching { getCacheFileForText(raw, i, title) }.getOrNull() ?: return false
-                return f.exists() && f.length() > 0
+            // 回跳：成功前沿在当前章之前 ⇒ 那章的段号不能拿来减，账本过期。
+            if (mark.chapterIdx < curIdx) {
+                successFront = null
+                return 0
             }
-            val start = (fromSeg + 1).coerceAtLeast(0)
-            // 只扫到**最后一个真实段**：contentList 末位是章末占位段（newReadAloud 里 `add(" ")`），
-            // 它不属于真实段数（卡片分母、段号范围都已按真实段数算，见 para_total 口径），
-            // 故不上报、不计入。判据：末尾为空 ⇒ 去掉那一位。
+            // 上界＝用户设的预下载章数；超出说明设置被调小或账本过期。
+            val limit = AppConfig.audioPreDownloadNum.coerceAtLeast(0)
+            if (mark.chapterIdx - curIdx > limit) {
+                successFront = null
+                return 0
+            }
+            // 本章最后一个真实段：contentList 末位是章末占位段（newReadAloud 里 add(" ")），
+            // 不属于真实段数（卡片分母、段号范围都按真实段数算），故减掉。
             val lastRealIdx = if (contentList.isNotEmpty() && contentList.last().isBlank()) {
                 contentList.size - 2
             } else {
                 contentList.lastIndex
             }
-            // 往后逐段累加（遇空洞继续扫，不 break）——理由见本函数 KDoc「口径」一节：
-            // 单链顺序补货下空洞=异常，不该让整条链的成绩归零。
-            var localN = 0
-            for (i in start..lastRealIdx) {
-                val raw = runCatching { getRawText(i) }.getOrNull() ?: continue
-                if (segDone(raw, i, chapterTitle)) localN++
+            // 本章真实段数入账：本章推进成「中间章」时跨章累加要用。
+            chapterSegCount[curIdx] = lastRealIdx + 1
+            // 本章：fromSeg+1 到「成功段」为止（成功段还没到章末就以它为准）。
+            val chapterEnd = if (mark.chapterIdx == curIdx) {
+                minOf(mark.segIdx, lastRealIdx)
+            } else {
+                lastRealIdx
             }
-            // 后续章接着数（上界=用户设的预下载章数）：口径同上，逐章把所有已备段计入
-            var crossN = 0
-            runCatching {
-                val book = ReadBook.book ?: return@runCatching
-                val limit = AppConfig.audioPreDownloadNum.coerceAtLeast(0)
-                if (limit <= 0) return@runCatching
-                val curIdx = if (contentListChapterIndex >= 0) contentListChapterIndex
-                else ReadBook.durChapterIndex
-                for (offset in 1..limit) {
-                    val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, curIdx + offset)
-                        ?: break
-                    val segTitle = AiCacheFileUtil.chapterCacheTitle(book, chapter)
-                    val segs = buildPreloadSegments(book, chapter, segTitle, offset) ?: break
-                    for (si in segs.indices) {
-                        if (segDone(segs[si], si, segTitle)) crossN++
-                    }
+            var n = (chapterEnd - fromSeg).coerceAtLeast(0)
+            if (mark.chapterIdx > curIdx) {
+                // 中间章整章：段数取合成时记的账，绝不重解析正文。
+                // 缺账 = 算不出，宁可不显示也不拍假数。
+                for (ch in curIdx + 1 until mark.chapterIdx) {
+                    n += chapterSegCount[ch] ?: return -1
                 }
+                // 成功段所在章：第 0 段到第 mark.segIdx 段。
+                n += mark.segIdx + 1
             }
-            val total = localN + crossN
-            bufferedCountCache = BufferedCountCache(cacheKey, SystemClock.elapsedRealtime(), total)
-            total
+            n.coerceAtLeast(0)
         }.getOrElse { -1 }
     }
 
     /**
-     * 12-04 复核补：**在主线程之外**算缓冲段数并上报。
+     * 12-06：记一段「已备」——三个落点共用（合成落盘 / 命中缓存 / 静音占位）。
      *
-     * ## 为什么必须走这里
+     * 取**更靠后者**而不是盲目覆盖：播放并发数 > 1 时，第 11 段可能先于第 10 段完成，
+     * 盲覆盖会让账本从 11 退回 10，缓冲数跟着掉一格（用户看到的就是「数字往回跳」）。
      *
-     * `countBufferedAhead` 要扫剩余段、最多 400+ 次 `stat`（/sdcard 是 FUSE，
-     * 单次 stat 比内存慢一到两个数量级），跨章还要查 `appDb` + 读章节正文 +
-     * 跑 `ContentProcessor` 正则。它原本在 `startSubtitleSync()` 的
-     * `lifecycleScope.launch{}`（**默认 Main 调度器**）里同步调用 ⇒ 主线程停顿。
+     * [chapterIdx] 口径：播放路径 = `ReadBook.durChapterIndex`；
+     * 跨章预下载路径 = 调用方显式传的 `synthChapterIdx`。
+     */
+    private fun markSegmentPrepared(chapterIdx: Int, segIdx: Int) {
+        if (chapterIdx < 0 || segIdx < 0) return
+        // 书身份必须进账本：换书后章序可能重新从 1 数起，
+        // 光比章号会把「旧书第 5 章」当成「新书的第 5 章」。
+        val bookUrl = ReadBook.book?.bookUrl ?: ""
+        val cur = successFront
+        if (cur == null || cur.bookUrl != bookUrl || chapterIdx > cur.chapterIdx ||
+            (chapterIdx == cur.chapterIdx && segIdx > cur.segIdx)
+        ) {
+            successFront = SynthFrontMark(bookUrl, chapterIdx, segIdx)
+        }
+    }
+
+    /**
+     * 12-06：段切换时异步算一次缓冲段数并上报。
      *
-     * 单独算一次通常只有几十毫秒（`buildPreloadSegments` 遇第一个未备段就 break），
-     * 但**预下载把后面几章备满**时，它会数穿整章甚至后续几章 ⇒ 单次 0.5~2 秒
-     * 主线程停顿，极端情况 ANR。Room 开了 `allowMainThreadQueries` 所以不会崩，
-     * 只会卡——这种「不崩但卡」最难排查，所以从根上挪走。
+     * ## 为什么还留异步
+     * 口径重定后 [countBufferedAhead] 已是 **O(1) 减法**（成功段账本，不扫文件、不重算段表），
+     * 12-04 时代「400+ 次 FUSE stat、单次 0.5~2 秒主线程停顿、极端 ANR」的顾虑已不存在。
+     * 保留异步只为一件正事：结果要经 [ReadProgressFile.reportBufferedAhead] **写盘**，
+     * 写盘不该压在主链上。
      *
-     * ## 为什么不直接在 report() 里传 -1 就完事
-     *
-     * `report()` 的 `bufferedAhead` 参数是同步入参，传 -1 只表示「这笔没算」，
-     * 数字就永远不更新了。必须**异步算完再单独调 `reportBufferedAhead(n)`**
-     * （那个函数本来就是「只刷这一个字段」，不碰段号/正文/合成组）。
+     * ## 为什么不直接在 report() 里传值
+     * `report()` 的 `bufferedAhead` 是同步入参，传 -1 只表示「这笔没算」，数字就不更新了。
+     * 必须异步算完再单独调 `reportBufferedAhead(n)`（只刷这一个字段，不碰段号/正文/合成组）。
      *
      * ## 去重
-     *
-     * 段切换是 200ms 一跳，但只在 `nowSpeak != lastNowSpeak` 时才进来，本身不密。
-     * 前一笔没算完就再进来时，`bufferedRefreshJob` 直接 cancel 旧的——旧结果
-     * 对应旧段号，算出来也是过期的，不如不算。
+     * 段切换 200ms 一跳，但只在 `nowSpeak` 变化时才进来。前一笔没算完就再进来时
+     * cancel 旧的——旧结果对应旧段号，写进去就是过期值。
      */
     private fun refreshBufferedAheadAsync(fromSeg: Int, chapterTitle: String) {
         bufferedRefreshJob?.cancel()
@@ -787,25 +760,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     completer.complete(null)
                 }
             }
-            // ===== 12-04 补回：合成完成时刷新缓冲段数 =====
+            // ===== 12-06：合成完成时刷新缓冲段数 =====
             //
-            // 不补这一处的后果：bufferedAheadSegs 只在「提交」时写，而提交到落盘
-            // 之间有 2~4 秒——第 12 段已经合成好了，数字还停在提交时的 3，
-            // 用户看到的就是「明明合成好了，缓冲数不涨」。
+            // 账本已在**落盘那一刻**更新（[markSegmentPrepared]），这里只负责把新值算出来写盘：
+            // 段切换是 200ms 一跳、只在段号变化时进来，而「合成完成」才是数字该涨的那一刻——
+            // 不补这一步就得等下一段切换才涨。
             //
-            // 为什么丢到 IO 线程：countBufferedAhead 要扫剩余段、最多 400+ 次 stat，
-            // 而 onDone 是**引擎回调线程**，在上面做全扫会拖慢回调、连带影响下一段。
-            // 500ms 结果缓存也在，连续完成时不会重复全扫。
-            //
-            // 12-05：**先 +1 缓存代次再重算**。这一步是「卡片已成功、缓冲数不涨」的根治点：
-            // onDone 是"刚刚确知有段落盘"的最强信号，代次一变，任何在飞的旧重算
-            // 与 500ms 旧缓存都立刻失效（见 countBufferedAhead 的 cacheKey 注释）。
-            // 同时 force=true 绕过缓存读——这一步不需要再省。
-            bufferedGenToken++
+            // 12-06 之前这里写着「要扫 400+ 次 stat、别压引擎回调线程」——那套已不存在
+            //（现在是 O(1) 减法）。仍放 [synthScope]：写盘不该压在主链上。
             synthScope.launch {
                 runCatching {
                     val title = textChapter?.chapter?.title ?: textChapter?.title ?: ""
-                    val n = countBufferedAhead(nowSpeak, title, force = true)
+                    val n = countBufferedAhead(nowSpeak, title)
                     if (n >= 0) io.legado.app.help.ReadProgressFile.reportBufferedAhead(n)
                 }
             }
@@ -1025,6 +991,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     ): File? {
         val cacheFile = getCacheFileForText(rawText, index, chapterTitle)
         if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
+            // 12-06：命中也是「已备」——重启后第一次朗读靠它把账本建起来，
+            // 否则缓冲区会一直是 0（明明磁盘上有音频）。
+            markSegmentPrepared(synthChapterIdx ?: ReadBook.durChapterIndex, index)
             return cacheFile
         }
 
@@ -1174,6 +1143,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
             return if (synthesizedFile != null && isValidAudioFile(synthesizedFile)) {
                 if (synthesizedFile.renameTo(cacheFile)) {
+                    // 12-06：落盘那一刻的 (章序, 段号) 才权威——事后再按段表重算
+                    // 一遍 index 正是旧口径会漂移的根源。
+                    markSegmentPrepared(synthChapterIdx ?: ReadBook.durChapterIndex, index)
                     cacheFile
                 } else {
                     synthesizedFile.delete()
@@ -1284,6 +1256,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             AppLog.put("纯符号段静音跳过: index=$index text=${rawText.trim().take(12)}")
             val fileName = getFileNameHelper(textChapter?.chapter?.title ?: "", rawText, index)
             if (!hasSpeakFile(fileName)) createSilentSound(fileName)
+            // 12-06：纯符号/空白段不需要引擎（本地静音文件随时可得），但实实在在占一个
+            // 段位（卡片序号、段号分母都算它）——不记账的话，缓冲数会在这里断掉。
+            markSegmentPrepared(ReadBook.durChapterIndex, index)
             return getSpeakFileAsMd5(fileName)
         }
         val utteranceId = "${AppConst.APP_TAG}$index"
@@ -2412,6 +2387,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 ?: continue
 
             if (segments.isEmpty()) continue
+            // 12-06：跨章累加要用「中间章整章段数」，合成时顺手记下，
+            // 免得将来为了拿段数去重解析正文（ContentProcessor 正则，主线程杀手）。
+            chapterSegCount[nextIdx] = segments.size
 
             for (i in segments.indices) {
                 currentCoroutineContext().ensureActive()
@@ -2562,7 +2540,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         val tail = if (stoppedByLimit) "，已达单次限额或时间预算，剩余下次继续" else "，本轮扫描完毕"
         // 12-05：缓存被删同样改变「已备集合」——不递增代次的话，500ms 内的旧值
         // 会把已删掉的段仍算成"已备"（缓冲数虚高）。删了才递增，没删不动。
-        if (deleted > 0) bufferedGenToken++
+        if (deleted > 0) {
+            // 12-06：缓存被删 = 账本过期（那段音频已经不在磁盘上）。
+            // 清空后从下一次成功落盘重新记账，数字从 0 重新涨——这是诚实的。
+            successFront = null
+            chapterSegCount.clear()
+        }
         AppLog.put(
             "音频缓存清理: 共 $total 个、超出水位 $excess 个，" +
                     "本次删除 $deleted 个、失败 $failed 个，" +
