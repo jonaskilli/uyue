@@ -10,7 +10,6 @@ import io.legado.app.help.book.BookHelp
 import io.legado.app.help.book.ContentProcessor
 import io.legado.app.help.config.AppConfig
 import io.legado.app.model.AiImagePersistentCache
-import io.legado.app.model.ReadAloud
 import io.legado.app.ui.book.read.page.DialogRoleManager
 import io.legado.app.ui.book.toc.AiCacheFileUtil
 import io.legado.app.utils.AudioConcatUtil
@@ -67,23 +66,20 @@ object HttpTtsAudioCache {
     }
 
     /**
-     * 生成系统TTS缓存文件名（与 TTSReadAloudService.getCacheFileForText 保持一致）
+     * 生成系统TTS缓存文件名——**转发到唯一权威实现** [TtsCacheFileName.sysTts]。
+     *
+     * 12-06：此前这里是第三份独立实现（自带 `engine|voice|rate|index|text` 拼串、
+     * 且不对正文做归一化），与写入侧 [TTSReadAloudService.getCacheFileForText] 早已漂移：
+     *  · 写入侧对正文 trim()，这里原样用 ⇒ 尾部空白/行尾段评标签让两边算出不同名字；
+     *  · 写入侧 voice 优先取引擎实例 voice.name，这里只读设置项。
+     * 漂移的后果就是「明明合成了却找不到」——与 12-06 末章 084 预加载重复合成同源。
+     * 现在只留一个算法来源，读写两侧不会再分叉。
      */
     private fun getSysTtsFileName(
         chapterTitle: String,
         text: String,
         index: Int = -1
-    ): String {
-        val engine = ReadAloud.ttsEngine ?: "default"
-        val rate = (AppConfig.ttsSpeechRate + 5) / 10f
-        val voice = AppConfig.sysTtsVoiceName ?: "default"
-        val indexPart = if (index >= 0) "|$index" else ""
-        val key = MD5Utils.md5Encode16("$engine|$voice|$rate$indexPart|$text")
-        val titlePart = if (chapterTitle.isNotEmpty()) {
-            MD5Utils.md5Encode16(chapterTitle.trim()) + "_"
-        } else ""
-        return "$titlePart$key.wav"
-    }
+    ): String = "${TtsCacheFileName.sysTts(chapterTitle, text, index)}.wav"
 
     /**
      * 查找系统TTS缓存文件。

@@ -44,7 +44,9 @@ object TtsCacheFileName {
         ttsSpeechRate: Int = AppConfig.ttsSpeechRate,
     ): String {
         val t = title.trim()
-        val c = content.trim()
+        // 12-06：内容先做归一化再算键，见 [normalizeForKey] 的注释（两条取段路径的
+        // 段评标签/空白形态不一致，会让同一段算出两个键 ⇒ 预载白合成）。
+        val c = normalizeForKey(content)
         val eng = engine ?: ReadAloud.ttsEngine ?: "default"
         val v = voice ?: AppConfig.sysTtsVoiceName ?: "default"
         val rate = (ttsSpeechRate + 5) / 10f
@@ -72,5 +74,44 @@ object TtsCacheFileName {
         val indexPart = if (index >= 0) "|$index" else ""
         return MD5Utils.md5Encode16(t) + "_" +
             MD5Utils.md5Encode16("$speechRate-$fineRate-$indexPart-|$c")
+    }
+
+    /**
+     * 缓存键的内容归一化（12-06，只用于 [sysTts]）。
+     *
+     * ## 为什么需要
+     *
+     * 同一段正文会被**两条取段路径**产出不同形态：
+     *  · 优先走内存里的 TextChapter（页面已渲染，行尾段评/配图的 `<img …>` 标签保留）；
+     *  · 拿不到再回退 ContentProcessor 重新解析（标签已被 splitTrailingTags 清理，
+     *    段落切分也可能不同）。
+     *
+     * 真机实锤（12-06 14:33 与 14:42，书《强占男配肥村姑》末章 084）：
+     *  · 读 082 时按 offset=2 预载 084（第一轮），
+     *  · 读 083 时按 offset=1 又预载 084（第二轮）——末章是唯一「下一章」，两轮必然撞车；
+     *  · 第二轮 26 段里 21 段正是第一轮带 `<img …getDPSvg(…)>` 段评标签的那批，
+     *    剥掉标签后逐字相同、只差尾部空白 ⇒ 旧算法算出**两个不同键** ⇒ 判「没缓存」
+     *    ⇒ 重新合成 ⇒ 日志成批重复「请求音频」、音频缓存里同段两份文件。
+     *
+     * ## 为什么剥标签是安全的
+     *
+     * 标签与空白都不进入合成音频（实测同段带/不带标签均 91.9 KB），
+     * 音效是播放侧按标记另行触发、不在 TTS 音频里。
+     * 所以按「剥 HTML 标签 + 折叠空白」算键，两条路径必然落到同一个文件名。
+     *
+     * ## 口径说明（为什么不改 httpTts）
+     *
+     * 本次只复现并修复系统 TTS 这条链（UTTS）。`httpTts` 的内容在调用方已先经
+     * HttpReadAloudService.purifySpeakText 处理，标签本就不参与算键，也不存在
+     * 「两条取段路径」的分叉，故保持原样不动——改它只会白白作废 HTTP TTS 的全量缓存。
+     */
+    private fun normalizeForKey(content: String): String {
+        return content
+            .replace(Regex("<img[^>]*>"), "")
+            .replace(Regex("<[a-zA-Z][^>]*>|</[a-zA-Z][^>]*>"), "")
+            .replace(Regex("&[a-zA-Z#0-9]+;"), "")
+            // 半角空白与全角空格（U+3000，段落首行缩进）一起折叠成单个空格，再去掉首尾
+            .replace(Regex("[\\s\\u3000]+"), " ")
+            .trim()
     }
 }
