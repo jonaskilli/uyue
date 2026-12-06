@@ -612,7 +612,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 旧序号不覆盖新序号。序号判定在 `ReadProgressFile` 内与写盘同锁完成，天然原子。
      */
     private fun refreshBufferedAheadAsync() {
-        val seq = ++bufferedRefreshSeq
+        // AtomicInteger 不能用 ++：先自增再取值，保证序号单调唯一
+        val seq = bufferedRefreshSeq.incrementAndGet()
         bufferedRefreshJob?.cancel()
         bufferedRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
