@@ -537,36 +537,56 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 successFront = SynthFrontMark(bookUrl, chapterIdx, segIdx)
             }
         }
+        // ===== 12-06 修：刷新**必须**排在本笔记账之后 =====
+        //
+        // 用户症状：「缓冲段数总是有误差」（恒小 1，并发落两笔时小 2）、
+        // 「换新书开头几段显示 0」。
+        //
+        // 旧实现把刷新放在 `onDone` 回调里，而那个回调是**先** `completer.complete()`
+        // 唤醒等待方、**再** launch 刷新——记账（本节）却在等待方恢复后走完
+        // `renameTo(cacheFile)` 才发生。于是在 IO 线程上出现稳定竞态：
+        //   ① onDone: complete(targetFile) → 等待方被唤醒（尚未记账）
+        //   ② onDone: launch{ countBufferedAhead() } → 很可能先跑完（O(1) 减法）
+        //   ③ 等待方: renameTo → markSegmentPrepared()
+        // ⇒ 每次刷新都用**上一笔**的账本算，显示值系统性落后一个成功段；
+        // 新书开头账本本就在当前段附近，落后一段就等于**恒为 0**。
+        //
+        // 现在由记账处触发：落盘 → 记账 → 刷新，三步定序，算进去的必然是刚成功的这段。
+        // 刷新内部仍是异步（只为一件事：写盘别压在主链/引擎回调线程上）。
+        refreshBufferedAheadAsync()
     }
 
     /** 缓冲账本的互斥锁：`markSegmentPrepared` 的读-比较-写 与 [countBufferedAhead] 的清账共用。 */
     private val bufferedLedgerLock = Any()
 
     /**
-     * 12-06：段切换时异步算一次缓冲段数并上报。
+     * 12-06 修：**记账之后**异步算一次缓冲段数并上报（原来放在 onDone 里，见下）。
      *
      * ## 为什么还留异步
      * 口径重定后 [countBufferedAhead] 已是 **O(1) 减法**（成功段账本，不扫文件、不重算段表），
      * 12-04 时代「400+ 次 FUSE stat、单次 0.5~2 秒主线程停顿、极端 ANR」的顾虑已不存在。
      * 保留异步只为一件正事：结果要经 [ReadProgressFile.reportBufferedAhead] **写盘**，
-     * 写盘不该压在主链上。
+     * 写盘不该压在主链/引擎回调线程上。
      *
-     * ## 为什么不直接在 report() 里传值
-     * `report()` 的 `bufferedAhead` 是同步入参，传 -1 只表示「这笔没算」，数字就不更新了。
-     * 必须异步算完再单独调 `reportBufferedAhead(n)`（只刷这一个字段，不碰段号/正文/合成组）。
+     * ## 什么时候调（12-06 修后）
+     * 只有一处： [markSegmentPrepared] 记账之后。**不要**再放回 `onDone` 回调——
+     * 那里跑在记账之前，会稳定落后一个成功段（见该函数注释）。
+     * 播放段切换时由 `report()` 同笔写盘，不再走这里。
      *
      * ## 去重
-     * 段切换 200ms 一跳，但只在 `nowSpeak` 变化时才进来。前一笔没算完就再进来时
-     * cancel 旧的——旧结果对应旧段号，写进去就是过期值。
+     * 连续落盘（并发 3 路）时会连进来好几次：cancel 上一笔，最后一笔用最新账本算。
+     * 中途被 cancel 的那笔不会写盘，因此不会把旧值盖回去。
      */
-    private fun refreshBufferedAheadAsync(fromSeg: Int, chapterTitle: String) {
+    private fun refreshBufferedAheadAsync() {
         bufferedRefreshJob?.cancel()
         bufferedRefreshJob = lifecycleScope.launch(Dispatchers.IO) {
             runCatching {
+                val fromSeg = nowSpeak
+                val chapterTitle = textChapter?.chapter?.title ?: textChapter?.title ?: ""
                 val n = countBufferedAhead(fromSeg, chapterTitle)
                 if (n < 0) return@runCatching
                 // 12-04 复核备注：cancel 是 best-effort——正在跑的 countBufferedAhead 是
-                // 阻塞式（File.exists 链），取消信号中途不会打断它，它算完仍会走到这里。
+                // 阻塞式（旧实现 File.exists 链），取消信号中途不会打断它，算完仍会走到这里。
                 // stopSubtitleSync 里 cancel 之后 ReadProgressFile.clear() 已经把进度文件清空，
                 // 若这笔恰好在清空后才 reportBufferedAhead，就会把 bufferedAheadSegs 写回去
                 // ⇒ 日志页那条「正在朗读」幽灵行偶发复活（纯显示、自愈、不崩）。
@@ -574,6 +594,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 内部的「文件不存在就 return」兜底（clear() 会把文件内容清掉）。
                 if (!isActive) return@runCatching
                 io.legado.app.help.ReadProgressFile.reportBufferedAhead(n)
+                // 【12-06 诊断，验完可删】核对口径用：写进 appLog 的
+                // `缓冲刷新 n=.. nowSpeak=..` 应与同一时刻日志页「最后成功卡号 − 播放卡号」相等。
+                AppLog.putDebug("缓冲刷新 n=$n nowSpeak=$fromSeg")
             }
         }
     }
@@ -785,21 +808,23 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     completer.complete(null)
                 }
             }
-            // ===== 12-06：合成完成时刷新缓冲段数 =====
+            // ===== 12-06 修：这里**不再**刷新缓冲段数（竞态根因）=====
             //
-            // 账本已在**落盘那一刻**更新（[markSegmentPrepared]），这里只负责把新值算出来写盘：
-            // 段切换是 200ms 一跳、只在段号变化时进来，而「合成完成」才是数字该涨的那一刻——
-            // 不补这一步就得等下一段切换才涨。
+            // ## 用户症状
+            // 「吸顶区缓冲段数总是有误差」——实测总是比「最后成功卡号 − 正在播放卡号」
+            // 小 1（并发落两笔时小 2）；换新书开头几段因此恒为 0。
             //
-            // 12-06 之前这里写着「要扫 400+ 次 stat、别压引擎回调线程」——那套已不存在
-            //（现在是 O(1) 减法）。仍放 [synthScope]：写盘不该压在主链上。
-            synthScope.launch {
-                runCatching {
-                    val title = textChapter?.chapter?.title ?: textChapter?.title ?: ""
-                    val n = countBufferedAhead(nowSpeak, title)
-                    if (n >= 0) io.legado.app.help.ReadProgressFile.reportBufferedAhead(n)
-                }
-            }
+            // ## 根因：刷新跑在记账**之前**
+            // 旧代码在本回调里先 `completer.complete(targetFile)` 唤醒等待方，紧接着
+            // `synthScope.launch{ countBufferedAhead(...); reportBufferedAhead(n) }`。
+            // 但**账本不是在这里记的**：`markSegmentPrepared()` 在等待方协程恢复后、
+            // 走完 `renameTo(cacheFile)` 才执行。两条都在 IO 线程上抢跑，刷新那笔往往
+            // 先跑（它只做 O(1) 减法，对方要 rename + 校验文件）⇒ 每次刷新都用**上一笔**
+            // 的账本算 ⇒ 显示值系统性落后一个成功段，且这个值会一直撑到下一次段切换。
+            //
+            // ## 修法
+            // 刷新改由 [markSegmentPrepared] 在**记账之后**触发（见该函数尾部），
+            // 保证「已落盘的段」一定先进入账本、再被算进缓冲数。本回调只管交付结果。
         }
 
         override fun onError(utteranceId: String?, errorCode: Int) {
@@ -2189,17 +2214,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             // 越听越偏（长段更明显，只靠 15s touch() 续命时整段纹丝不动）。
                             // 算不出来时 countBufferedAhead 返回 -1 = 保持旧值不动。
                             //
-                            // 12-04 复核补：**这里传 -1，数字改由 IO 线程异步算完再单刷**。
-                            // 原先在这里直接调 countBufferedAhead()——而本循环跑在
-                            // lifecycleScope.launch{} 的**主线程**上，那函数要扫 400+ 次
-                            // stat（/sdcard 是 FUSE）+ 跨章读正文跑正则，「预下载备满后面几章」
-                            // 时单次能卡主线程 0.5~2 秒，极端 ANR。
-                            // 见 refreshBufferedAheadAsync() 的注释。
-                            -1,
-                        )
-                        refreshBufferedAheadAsync(
-                            nowSpeak,
-                            textChapter?.chapter?.title ?: textChapter?.title ?: "",
+                            // ===== 12-06 修：**同步算好，与播放位置同一次写盘** =====
+                            //
+                            // 旧写法这里传 -1（=本笔不动这个字段），数字靠另一笔异步
+                            // `reportBufferedAhead()` 补写。于是有一个必然的错位窗口：
+                            // 段号先跳到新段、缓冲数还停在上一个段号算出来的值 ⇒
+                            // UTTS 拿「新播放位置 + 旧缓冲数」画，**数字永远偏小一段**。
+                            // 用户报的「缓冲段数总是有误差」有一半来自这里。
+                            //
+                            // 口径重定后 countBufferedAhead 已是 O(1) 减法，12-04 时代
+                            // 「扫 400+ 次 stat 会卡主线程 0.5~2 秒」的前提已不存在，
+                            // 直接算完随 report 一起落盘，两字段天然同一时刻。
+                            // 返回 -1（算不出）时 report 内部仍按「本笔没算」处理，保持旧值。
+                            countBufferedAhead(
+                                nowSpeak,
+                                textChapter?.chapter?.title ?: textChapter?.title ?: "",
+                            ),
                         )
                         lastNowSpeak = nowSpeak
                         lastProgressHeartbeatMs = System.currentTimeMillis()
