@@ -135,7 +135,11 @@ object ReadProgressFile {
                 // 靠章名+正文前缀匹配——正文是两边唯一的公共键（请求音频行 <b>正文</b>=原文）
                 json.put("segText", segText.take(60))
                 // 12-04 补回：段切换时同步刷新缓冲数（-1=没算，保持旧值）
-                if (bufferedAhead >= 0) json.put("bufferedAheadSegs", bufferedAhead)
+                if (bufferedAhead >= 0) {
+                    json.put("bufferedAheadSegs", bufferedAhead)
+                    // 12-06：与段号同笔写，读方可校验新鲜度（见 reportBufferedAhead）
+                    json.put("bufferedAheadAtSeg", segIndex)
+                }
                 json.put("at", System.currentTimeMillis())
                 f.writeText(json.toString())
             }
@@ -225,7 +229,7 @@ object ReadProgressFile {
      *
      * @param bufferedAhead -1 = 本次没算（调用方未提供），直接跳过
      */
-    fun reportBufferedAhead(bufferedAhead: Int) {
+    fun reportBufferedAhead(bufferedAhead: Int, atSeg: Int = -1) {
         if (bufferedAhead < 0) return
         runCatching {
             val dir = File(EngineDataDir.baseDir())
@@ -236,6 +240,17 @@ object ReadProgressFile {
                 val json = runCatching { JSONObject(f.readText()) }
                     .getOrElse { return@runCatching }
                 json.put("bufferedAheadSegs", bufferedAhead)
+                // ===== 12-06 修（n−2 / n−3 的根因）=====
+                //
+                // `bufferedAheadSegs` 是「账本段 − **算数那一刻**的播放段」的差值。
+                // 本函数跑在 IO 线程上，写盘时播放往往又推进了 1~2 段，而 `segIndex`
+                // 早已是新的 ⇒ 读方拿「新段号 + 按旧段号算的差值」画，**多减了推进的段**
+                // ⇒ 表现为 n−1（常见）、n−2、n−3（并发落盘时）。
+                //
+                // 故把「算这个数时的段号」一并落盘。读方只在这两个字段自洽时才采信；
+                // 对不上就当作「这个数过期了」不显示，等下一次段切换重算——
+                // 宁可少一个数字，也不显示错数（与 bufferedAheadSegs=-1 的既有约定同源）。
+                json.put("bufferedAheadAtSeg", atSeg)
                 json.put("at", System.currentTimeMillis())
                 f.writeText(json.toString())
             }

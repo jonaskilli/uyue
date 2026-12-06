@@ -573,6 +573,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 那里跑在记账之前，会稳定落后一个成功段（见该函数注释）。
      * 播放段切换时由 `report()` 同笔写盘，不再走这里。
      *
+     * ## ⚠️ n−2 / n−3 的根因（12-06 复核补）
+     * 本函数算数用的是**取 `nowSpeak` 那一刻**的播放位置，而写盘只写 `bufferedAheadSegs`、
+     * **不动 `segIndex`**。可 `countBufferedAhead` 是「账本段 − 当前段」的**差值**：
+     *   ① 本函数在 IO 线程排队时，播放又推进了 1~2 段（段切换 2~4 秒一段，落盘瞬时）；
+     *   ② 等它算完写盘，UTTS 读到的却是「**新**播放段号 + **按旧段号**算出的差值」——
+     *      差值是相对旧位置的，套到新位置上就**多减了推进的那几段** ⇒ n−1 / n−2 / n−3。
+     *
+     * 这正是用户说的「n 减一比较常见，也有 n 减二、n 减三」：常见的是推进 1 段，
+     * 并发落盘（3 路）时可能一次推进 2~3 段。
+     *
+     * **修法**：落盘时把「算这个数时的段号」一起写进去。UTTS 只认
+     * `bufferedAheadSegs` 对应 `bufferedAheadAtSeg` 那个位置；段号对不上就**不采信**
+     * （宁可不显示，也不显示错数）。见 [ReadProgressFile.reportBufferedAhead]。
+     *
      * ## 去重
      * 连续落盘（并发 3 路）时会连进来好几次：cancel 上一笔，最后一笔用最新账本算。
      * 中途被 cancel 的那笔不会写盘，因此不会把旧值盖回去。
@@ -593,7 +607,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 自查一次 isActive 挡掉绝大多数窗口；剩下的窄窗口靠 reportBufferedAhead
                 // 内部的「文件不存在就 return」兜底（clear() 会把文件内容清掉）。
                 if (!isActive) return@runCatching
-                io.legado.app.help.ReadProgressFile.reportBufferedAhead(n)
+                // 12-06 修：把「算这个 n 时的段号」一起落盘，读方据此校验是否过期。
+                io.legado.app.help.ReadProgressFile.reportBufferedAhead(n, fromSeg)
                 // 【12-06 诊断，验完可删】核对口径用：写进 appLog 的
                 // `缓冲刷新 n=.. nowSpeak=..` 应与同一时刻日志页「最后成功卡号 − 播放卡号」相等。
                 AppLog.putDebug("缓冲刷新 n=$n nowSpeak=$fromSeg")
@@ -931,6 +946,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 if (recheck.exists() && recheck.length() > 0 && isValidAudioFile(recheck)) {
                     AppLog.putDebug("TTS冷却期内缓存已就绪，直接复用: ${recheck.name}")
                     canceledAt.remove(cacheKey)
+                    // 12-06 复核补：**这是第五处「拿到已备文件」的返回点，原漏记账**。
+                    // 连续点跳段时最常见的就是这条路径（上一笔已合成完、只差交付就被
+                    // stop() 掐掉，冷却窗口内复查直接复用）——漏了它，跳段后重读的段
+                    // 不涨账本，缓冲数会连着少 2~3 段，正是用户报的「n 减二、n 减三」。
+                    markSegmentPrepared(synthChapterIdx ?: ReadBook.durChapterIndex, index)
                     return recheck
                 }
                 // 缓存仍没出来（或窗口已过）→ 放行，交给下面的正常提交
@@ -1569,6 +1589,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         // 只能靠文件名 hash 反推，等于查不了。补 index 后才能直接对账：
                         // 缺号数 == 命中数即可判定「不是缺失，是秒回」。
                         AppLog.putDebug("TTS缓存命中: index=$i ${cachedFile.name}")
+                        // ===== 12-06 复核补：**主循环的缓存命中也要记账** =====
+                        //
+                        // 这条分支**直接拿文件、根本不进 `synthesizeText`**（那才是记账
+                        // 入口），于是重听已缓存的书时账本一段都不涨 ⇒ 缓冲数恒为 0，
+                        // 要等碰到第一个未缓存的段才跳起来。
+                        // 用户报的「换新书刚开始前几段缓冲都是零」正是这种：开头几段
+                        // 命中上次留下的缓存，账本空着，UTTS 就画 0。
+                        //
+                        // 口径与 synthesizeText 主命中点完全一致（同一段 = 同一账），
+                        // 不是新增字段、不是另算一份。
+                        markSegmentPrepared(ReadBook.durChapterIndex, i)
                         cachedFile
                     } else {
                         // ===== 11-15：往后备货前等一次静默期（只等一次）=====
@@ -1588,6 +1619,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             AppLog.put("纯符号段静音跳过: index=$i text=${rawText.trim().take(12)}")
                             val fileName = getFileNameHelper(chapterTitle, rawText, i)
                             if (!hasSpeakFile(fileName)) createSilentSound(fileName)
+                            // 12-06 复核补：静音占位也实实在在占一个段位（卡片序号与分母
+                            // 都算它），主循环这处与 synthesizeSingle 那处口径一致，两处都要记。
+                            markSegmentPrepared(ReadBook.durChapterIndex, i)
                             getSpeakFileAsMd5(fileName)
                         } else {
                             try {
