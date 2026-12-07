@@ -523,6 +523,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         }
     }
 
+    /**
+     * 12-07 独立复核补：**磁盘缓存被整批删掉时必须清账本**，否则会出现
+     * 「磁盘空了、吸顶还显示缓冲 30 段」——方向与本次要治的「偏小」相反，会直接误导排障。
+     *
+     * 与 [clearFrontIfStill] 的分工：那个是「判过期后清同一份账本」（读函数里顺手清，要引用比较防误伤）；
+     * 这个是「已知整批缓存作废」的显式重置，无条件清——因为调用点本身就代表磁盘状态已变。
+     * 加锁口径与 [countBufferedAhead] 的清账一致，避免把并发刚记下的新账一并抹掉。
+     */
+    private fun clearBufferedLedger(reason: String) {
+        synchronized(bufferedLedgerLock) {
+            successFront = null
+            chapterSegCount.clear()
+        }
+        AppLog.put("缓冲账本: 已清空（$reason）")
+    }
+
     private fun markSegmentPrepared(chapterIdx: Int, segIdx: Int) {
         if (chapterIdx < 0 || segIdx < 0) return
         // 书身份必须进账本：换书后章序可能重新从 1 数起，
@@ -1424,6 +1440,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             if (AppConfig.ttsRetrySkipOnFail) {
                 AppLog.put("[阅读→引擎] 慢重试第 $attemptRound 轮耗尽，走静音占位跳过（第 ${index + 1} 段）")
                 val fileName = silentPlaceholderName(rawText, chapterTitle, index)
+                // 12-07 独立复核：这处漏记账。开关「失败后跳过继续朗读」打开时，这里返回的
+                // 静音占位**真的会被播**、实实在在占一个段位，与上面 :1370 纯符号静音同性质。
+                // 不记账的话，连续失败段期间缓冲数会偏小；补上与 :1370 一致的记账。
+                markSegmentPrepared(ReadBook.durChapterIndex, index)
                 return getSpeakFileAsMd5(fileName)
             }
             if (overBudget) {
@@ -2814,6 +2834,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
             }
             AppLog.put("gengxin: 已删除所有 系统TTS 缓存，共 $deleted 个文件")
+            // 12-07 复核：整批缓存已删，账本必须跟着清（否则吸顶仍显示「缓冲 N 段」）
+            if (deleted > 0) clearBufferedLedger("gengxin 删除全部缓存 $deleted 个")
             return
         }
         // 正在朗读：以当前朗读音频的生成时间为基准，删除所有生成时间晚于它的缓存（跨章节）
@@ -2839,6 +2861,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 if (wav.exists()) { wav.delete(); deleted++ }
             }
             AppLog.put("gengxin: 基准时间缺失，已删除本章段落 $deleteFrom..${contentList.lastIndex} 的 系统TTS 缓存，共 $deleted 个文件")
+            if (deleted > 0) clearBufferedLedger("gengxin 按段删除 $deleted 个（基准时间缺失）")
             return
         }
         // 按生成时间删除：遍历整个缓存目录，删除所有 lastModified() 晚于基准时间的文件
@@ -2853,6 +2876,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
         }
         AppLog.put("gengxin: 已按时间删除 baseTime=$baseTime 之后的 系统TTS 缓存，共 $deleted 个文件")
+        if (deleted > 0) clearBufferedLedger("gengxin 按时间删除 $deleted 个")
     }
 
     private fun getCacheFileForText(text: String, index: Int = -1, chapterTitle: String = ""): File {
