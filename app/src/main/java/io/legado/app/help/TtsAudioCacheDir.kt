@@ -1,60 +1,79 @@
 package io.legado.app.help
 
-import android.os.Environment
 import io.legado.app.constant.AppLog
-import io.legado.app.help.config.AppConfig
 import splitties.init.appCtx
 import java.io.File
 
 /**
  * 系统 TTS 音频缓存目录——**唯一权威解析器**（11-28 抽取）。
  *
- * ## 为什么要抽这一个 object
+ * ## 为什么要有这一个 object
  *
- * 缓存目录此前有三份独立写法，全部写死 `externalCacheDir/systemTTS`：
+ * 缓存目录此前有多份独立写法，全部写死 `externalCacheDir/systemTTS`：
  *   · [io.legado.app.service.TTSReadAloudService.ttsFolderPath]（写入侧）
  *   · [io.legado.app.ui.book.read.page.AudioCacheIndicatorManager]（阅读页缓存标记扫描侧）
  *   · [io.legado.app.help.config.AppConfig]（清空缓存侧）
  *   · [io.legado.app.service.HttpTtsAudioCache]（音频拼接读取侧）
  *
- * 11-23 那次「日志与 TTS 缓存归拢 chajian/uyue-utts」只搬了日志与 UTTS 的
- * synth-cache，**漏了音频缓存**——于是四类排障数据里三类在共享根、唯独音频
- * 藏在 `Android/data/<包名>/cache/`，文件管理器与数据线都看不到，每次排查都要
- * 用户手动复制。这次把路径收成一个函数，四处同源，不会再漏。
+ * 收成一个函数，四处同源，改落点只改这里。
  *
- * ## 落点选择：Download/chajian/uyue-utts/audio-cache/
+ * ## 落点：`externalCacheDir/systemTTS`（私有，f2fs 直挂）
  *
- * `Download` 是一级共享目录（与日志、synth-cache 同一共享根），文件管理器
- * 直接可见。**代价与保险**：
- *   ① Android 11+ 分区存储下写 `Download` 需要「所有文件访问」权限，
- *      拿不到就**自动回落**到原来的 `externalCacheDir/systemTTS`——绝不因为
- *      没权限就停止缓存（缓存是朗读能不能连听的前提）。
- *   ② 启动时把旧目录里的缓存**一次性迁移**过来，用户已缓存的章节不用重合成。
- *   ③ 保留水位仍是 [io.legado.app.service.BaseReadAloudService.AUDIO_CACHE_KEEP_FLOOR]
- *      个文件，超出照旧自动清理，不会无限涨。
+ * **12-07 用户拍板搬回这里**，起因是「清空音频缓存太慢」。
  *
- * ## 为什么不用 getExternalFilesDir()
+ * 12-04~12-07 之间缓存放在 `Download/chajian/uyue-utts/audio-cache`（共享根，
+ * 文件管理器可见、方便排障），代价是那个位置在 `/storage/emulated` 上，走 **FUSE
+ * 用户态转发**：每次 unlink 是一次往返，实测 **约 5 ms/个**，且**并发撬不动**
+ * （本机实测 8 线程只省 10%、16 线程反而更慢、`.nomedia` 与拆子目录均无效）。
+ * 保留水位是 2000 个文件 ⇒ 清一次约 10 秒。
  *
- * `Android/data/<包名>/files/` 不需要额外权限，但**文件管理器同样看不到**——
- * 那就只是为了不报错而改，排障体验一点没变，等于白改。
+ * 而 `Android/data/<包名>` 在系统里是 **f2fs 直挂**（`/proc/mounts` 可见
+ * `dm-59 /mnt/installer/0/emulated/0/Android/data f2fs`），不走 FUSE ⇒
+ * 12-06 实测 **约 0.06 ms/个**，2000 个约 0.1 秒，**快约 80 倍**。
+ *
+ * 代价：目录不再被文件管理器看到。需要一段具体音频取证时，用「导出当前章音频」
+ * （见挂起清单）而不是直接翻目录。
+ *
+ * ⚠️ **不要再用 `cacheDir`（内部私有）当落点**：App 自己的「清理缓存」
+ * （[io.legado.app.help.book.BookHelp.clearInternalCache]）会清空整个 cacheDir，
+ * 朗读缓存会被顺手清掉、下次全书重合成。`externalCacheDir` 不在那条清理路径上。
+ *
+ * ⚠️ 兜底状态**粘到进程结束**：一旦某次解析落到内部 `cacheDir`（externalCacheDir 不可用），
+ * [resolved] 会一直指着它，[invalidate] 目前全仓无调用点，只有重启进程才恢复。
+ * 这是刻意留的简单做法——那种状态本身就意味着外部存储整个不可用，重算也大概率还是不可用；
+ * 但落兜底时会打一条 AppLog，排障时能确认不是别的原因。
  */
 object TtsAudioCacheDir {
 
-    /** 共享根下的子目录名（与 logs/、synth-cache/ 同级） */
+    /** 私有缓存子目录名（externalCacheDir 下）：/data 侧 f2fs 直挂 */
+    private const val PRIVATE_SUB_DIR = "systemTTS"
+
+    /** 12-04~12-07 的共享落点（/sdcard FUSE）。现在**只用于反向迁移**，不再写入。 */
     private const val SHARED_SUB_DIR = "chajian/uyue-utts/audio-cache"
 
-    /** 旧位置（分区存储时代）：externalCacheDir/systemTTS */
-    private const val LEGACY_SUB_DIR = "systemTTS"
+    /** 反向迁移完成标记，放在私有目录里，避免每次启动重扫共享目录 */
+    private const val MIGRATED_MARKER = ".migrated_out_of_shared"
+
+    /**
+     * 反向迁移的中间文件后缀：先写 `名.migrating`，写完再原子改名到正式名。
+     *
+     * 不用 `.tmp`：播放侧与坏缓存清理会扫 `.tmp` 并直接删掉，那正好会踩到本文件要避开的坑。
+     */
+    private const val MIGRATING_SUFFIX = ".migrating"
 
     /** 「本进程内解析过一次」——解析含 IO 探测，不宜每笔都跑 */
     @Volatile
     private var resolved: File? = null
 
+    /** 反向迁移只起一个线程，防止并发解析时重复触发 */
+    @Volatile
+    private var migrateStarted = false
+
     /**
      * 解析当前应使用的缓存目录（带末尾分隔符的绝对路径，可直接字符串拼接文件名）。
      *
-     * 优先级：共享目录（可写）> 旧缓存目录（可写）> 私有 cache 兜底。
-     * 结果按进程缓存；[refresh] = true 强制重算（权限刚授予后用）。
+     * 优先级：外部私有目录（f2fs 直挂）> 内部 cache 兜底。
+     * 结果按进程缓存；[refresh] = true 强制重算。
      */
     fun path(refresh: Boolean = false): String {
         if (!refresh) resolved?.let { return it.absolutePath + File.separator }
@@ -66,88 +85,134 @@ object TtsAudioCacheDir {
     /** 当前实际使用的目录对象（诊断/清空缓存用） */
     fun dir(): File = resolved?.takeIf { it.exists() } ?: resolve().also { resolved = it }
 
-    private fun resolve(): File {
-        sharedDir()?.let { return it }
-        legacyDir()?.let { return it }
-        // 最后的兜底：私有 cache（一定可写）。正常走不到这里。
-        val base = appCtx.externalCacheDir ?: appCtx.cacheDir
-        return File(base, LEGACY_SUB_DIR)
+    private fun resolve(): File = privateDir() ?: internalFallbackDir()
+
+    /**
+     * 外部私有目录：`externalCacheDir/systemTTS`。
+     *
+     * 不需要「所有文件访问」权限，也不需要写探针——分区存储下 App 对自己的
+     * `Android/data/<包名>/cache` 恒有读写权。实在拿不到 externalCacheDir
+     * 才退到内部 cacheDir。
+     */
+    private fun privateDir(): File? = runCatching {
+        val base = appCtx.externalCacheDir
+        if (base == null) {
+            // 12-07 复核：兜底路径会被 App 自己的「清理缓存」整目录删掉，必须留痕，
+            // 否则出现过「朗读缓存莫名全 MISS」时无法从日志判断是不是落到了兜底。
+            AppLog.put("音频缓存: externalCacheDir 不可用，临时落到内部 cacheDir（该目录会被「清理缓存」清掉）")
+            return@runCatching null
+        }
+        val folder = File(base, PRIVATE_SUB_DIR)
+        if (!folder.isDirectory && !folder.mkdirs()) return@runCatching null
+        migrateBackFromShared(folder)
+        folder
+    }.getOrNull()
+
+    /** 兜底：内部私有缓存（一定可写）。正常情况下走不到这里。 */
+    private fun internalFallbackDir(): File {
+        val folder = File(appCtx.cacheDir, PRIVATE_SUB_DIR)
+        if (!folder.isDirectory) folder.mkdirs()
+        return folder
     }
 
     /**
-     * 共享目录：Download/chajian/uyue-utts/audio-cache。
+     * 把 12-04~12-07 期间落在共享目录里的音频**搬回私有目录**（12-07）。
      *
-     * 判据不能只看「文件能不能建」——分区存储下无权限时 `mkdirs()` 也可能
-     * 返回 false 却悄悄建出只读目录。所以用**真实写探针**：写一个小文件再删。
-     * 与 `LogUtils.sharedLogFolder()` 同一套路（那边已经验证过在真机上可靠）。
+     * 为什么必须搬：用户已经缓存的章节如果留在共享目录，改版后播放会全部 MISS、
+     * 白烧一整本书的合成。搬完在私有目录留标记，之后不再重扫。
+     *
+     * **必须异步**：共享目录走 FUSE，2000 个文件约 10 秒；在 [path] 的调用线程里
+     * 同步搬会直接卡住朗读。所以只起一个 daemon 线程，搬的过程中新缓存照旧写私有目录
+     * （文件名是 MD5，不会与新写入撞名；目标已存在就跳过，不覆盖）。
      */
-    private fun sharedDir(): File? = runCatching {
-        // Android 11+ 需要「所有文件访问」权限才能写 Download
-        if (!Environment.isExternalStorageManager()) return@runCatching null
-        val base = Environment.getExternalStoragePublicDirectory(
-            Environment.DIRECTORY_DOWNLOADS
-        )
-        if (base == null || !base.isDirectory) return@runCatching null
-        val folder = File(base, SHARED_SUB_DIR)
-        if (!folder.isDirectory && !folder.mkdirs()) return@runCatching null
-        val probe = File(folder, ".write_probe")
-        try {
-            probe.writeText("")
-            migrateLegacy(folder)
-            folder
-        } finally {
-            runCatching { probe.delete() }
-        }
-    }.getOrNull()
+    private fun migrateBackFromShared(target: File) {
+        if (migrateStarted) return
+        if (File(target, MIGRATED_MARKER).exists()) return
+        migrateStarted = true
+        val thread = Thread(Runnable { doMigrateBackFromShared(target) }, "uyue-cache-migrate")
+        thread.isDaemon = true
+        runCatching { thread.start() }.onFailure { migrateStarted = false }
+    }
 
-    private fun legacyDir(): File? = runCatching {
-        val base = appCtx.externalCacheDir ?: appCtx.cacheDir
-        val folder = File(base, LEGACY_SUB_DIR)
-        if (!folder.isDirectory) folder.mkdirs()
-        if (folder.isDirectory) folder else null
-    }.getOrNull()
-
-    /**
-     * 把旧目录（externalCacheDir/systemTTS）里的音频一次性搬到共享目录。
-     *
-     * 为什么必须做：用户已经缓存的章节如果留在旧目录，改版后播放会全部 MISS、
-     * 白烧一整本书的合成。搬完在旧目录留一个标记，之后不再重复扫描。
-     *
-     * 只搬 `.wav` / `.mp3`（正式缓存就是这两种），`.tmp` 半截文件直接丢弃——
-     * 搬过去也不能用，留着还会让 `isValidAudioFile` 白判。
-     */
-    private fun migrateLegacy(target: File) {
-        val marker = File(target, ".migrated_from_legacy")
-        if (marker.exists()) return
-        val legacy = runCatching {
-            File(appCtx.externalCacheDir ?: appCtx.cacheDir, LEGACY_SUB_DIR)
-        }.getOrNull() ?: return
-        if (!legacy.isDirectory) {
-            runCatching { marker.writeText("") }
+    private fun doMigrateBackFromShared(target: File) {
+        val marker = File(target, MIGRATED_MARKER)
+        val shared = runCatching {
+            File(
+                android.os.Environment.getExternalStoragePublicDirectory(
+                    android.os.Environment.DIRECTORY_DOWNLOADS
+                ),
+                SHARED_SUB_DIR
+            )
+        }.getOrNull()
+        if (shared == null || !shared.isDirectory) {
+            runCatching { marker.writeText("no-shared-dir") }
             return
         }
         var moved = 0
         var failed = 0
         runCatching {
-            legacy.listFiles()?.forEach { f ->
+            shared.listFiles()?.forEach { f ->
                 if (!f.isFile) return@forEach
                 val name = f.name
-                if (!name.endsWith(".wav") && !name.endsWith(".mp3")) return@forEach
+                // 只搬正式缓存；.tmp 半截文件、探针、旧标记一律不动
+                if (!name.endsWith(".wav") && !name.endsWith(".mp3") &&
+                    !name.endsWith(".seginfo")
+                ) return@forEach
                 val dest = File(target, name)
-                if (dest.exists()) return@forEach          // 目标已有：不覆盖
-                val ok = runCatching { f.renameTo(dest) }.getOrDefault(false) ||
-                    runCatching { f.copyTo(dest, overwrite = false); f.delete(); true }
-                        .getOrDefault(false)
-                if (ok) moved++ else failed++
+                if (dest.exists()) {
+                    // 目标已有（上次搬过）：源留着只会占 FUSE 空间，删掉
+                    runCatching { f.delete() }
+                    return@forEach
+                }
+                // ⚠️ 12-07 复核：`/sdcard`(FUSE) → `/data` 是**跨文件系统**，
+                // renameTo 必抛 EXDEV，生产上永远走复制。而直接往最终文件名写，
+                // 若此刻播放侧或坏缓存清理扫到这个半截文件，会把它删掉——
+                // 于是 copyTo 写的是已 unlink 的 inode，接着源文件也被删 ⇒ 两边都没了。
+                // 所以先写 `名.migrating`，写完再原子改名到正式名（同目录 rename 是原子的）。
+                val tmp = File(target, "$name$MIGRATING_SUFFIX")
+                val copied = runCatching { f.copyTo(tmp, overwrite = true) }.isSuccess
+                val renamed = copied && runCatching { tmp.renameTo(dest) }.getOrDefault(false)
+                if (renamed) {
+                    runCatching { f.delete() }
+                    moved++
+                } else {
+                    runCatching { tmp.delete() }
+                    failed++
+                }
             }
         }
-        runCatching { marker.writeText("moved=$moved failed=$failed") }
+        // ⚠️ 12-07 复核：原来**无条件**写完成标记 —— 部分失败也会标成「搬完了」，
+        // 没搬成的那几段永久搁在共享目录、播放永远 MISS，且再也不会重试。
+        // 只有全部成功才写标记；有失败就留给下次启动重试。
+        if (failed == 0) {
+            runCatching { marker.writeText("moved=$moved failed=0") }
+        }
+        // 搬空了就把共享目录本身也删掉（非空则静默失败，下次启动还会试着删）
+        runCatching { if (shared.listFiles()?.isEmpty() != false) shared.delete() }
         if (moved > 0 || failed > 0) {
-            AppLog.put("音频缓存迁移: 旧目录 → 共享目录，成功 $moved 个、失败 $failed 个")
+            AppLog.put("音频缓存迁移: 共享目录 → 私有目录，成功 $moved 个、失败 $failed 个")
         }
     }
 
-    /** 权限刚授予/刚撤销时调用，让下次 [path] 重新探测 */
+    /**
+     * 清掉 12-04~12-07 遗留的共享缓存目录（现在只用于反向迁移）。
+     *
+     * **「清空音频缓存」必须调它**：否则后台迁移线程会把刚被清掉的旧音频又搬回私有目录，
+     * 用户「清了缓存却仍听到旧音频」。（12-07 复核指出这条并发路径）
+     */
+    fun clearLegacySharedDir() {
+        runCatching {
+            val base = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS
+            )
+            val shared = File(base, SHARED_SUB_DIR)
+            if (shared.isDirectory) {
+                io.legado.app.utils.FileUtils.delete(shared.absolutePath, false)
+            }
+        }
+    }
+
+    /** 权限/存储状态变化时调用，让下次 [path] 重新探测 */
     fun invalidate() {
         resolved = null
     }

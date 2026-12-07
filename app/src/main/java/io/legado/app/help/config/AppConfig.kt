@@ -1211,10 +1211,15 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
         // 清理系统TTS缓存（11-28：目录解析收敛到 TtsAudioCacheDir，与播放侧同源）
         val sysTtsCacheDir = io.legado.app.help.TtsAudioCacheDir.dir()
         if (sysTtsCacheDir.exists()) {
-            FileUtils.listDirsAndFiles(sysTtsCacheDir.absolutePath)?.forEach {
-                FileUtils.delete(it.absolutePath)
-            }
+            // 12-07：原来逐个 listDirsAndFiles 再 FileUtils.delete，语义等价但多绕一圈；
+            // 整个目录交给 FileUtils.delete(dir, false)：清内容、递归删子目录、保留根目录。
+            // （独立复核确认与逐项 delete(默认删根) 完全等价：子目录照样连根删、返回值无人用）
+            FileUtils.delete(sysTtsCacheDir.absolutePath, false)
         }
+        // 12-07：把 12-04~12-07 遗留的共享缓存目录一起清掉。
+        // 不清的话后台反向迁移线程会把刚被清掉的旧音频又搬回私有目录，
+        // 用户「清了缓存却仍听到旧音频」。（复核指出的并发路径）
+        io.legado.app.help.TtsAudioCacheDir.clearLegacySharedDir()
         // 11-15 晚：本函数的两个调用入口就是用户说的「清音频缓存」——
         //   ① 长按朗读引擎键 → ReadMenu.clearTtsCache() → SpeakEngineDialog.clearCacheStatic()
         //   ② 更换朗读引擎界面右上角清理键 → SpeakEngineDialog.clearCache()
