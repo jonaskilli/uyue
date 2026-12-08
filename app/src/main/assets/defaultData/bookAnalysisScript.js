@@ -208,6 +208,18 @@ function _isChapterTitleLine(line) {
     return /^第\s*[0-9一二三四五六七八九十百千零〇两]+\s*章/.test(s);
 }
 /**
+ * 引号内只有符号（没有汉字/字母/数字），如“……”“？”“？？？”。
+ * 与朗读规则 v1.7.81 的判据逐字一致：`/[^a-zA-Z0-9\u4e00-\u9fa5]/` 全中即纯符号。
+ * 用途：这类句子**不送 AI 分析**（判也白判，TTS 还不会朗读它），
+ * 但**正文一个字都不动**——只是不编号、不进 pairs（用户 12-09 令）。
+ * 空引号“”按非纯符号处理，与朗读规则的 `+`（至少一个字符）口径保持一致。
+ */
+function _isPureSymbolText(t) {
+    var s = String(t || "");
+    if (s === "") return false;
+    return !/[a-zA-Z0-9\u4e00-\u9fa5]/.test(s);
+}
+/**
  * 与内置朗读脚本 Z3.3 的 scanBelowDialogs 同口径，额外保留左引号在下文里的偏移，
  * 供 Kotlin 把结果写回对应章节缓存。
  */
@@ -310,6 +322,11 @@ function _buildSeqContent(t) {
                 var bd = belowDialogs[belowDialogIndex++];
                 sourceOffset = bd ? bd.sourceOffset : 0;
             }
+            // 纯符号引号（“……”“？”）：**不送 AI、不进 pairs**，正文原样返回（不插序号）。
+            //   seqCounter 已经递增过 ⇒ 后面句子的序号仍等于「全文第几个左引号」，
+            //   与缓存口径、与朗读规则侧的序号完全一致，不会错位。
+            //   注意：只影响「分析」，正文与 data.json 一个字都不动（用户 12-09 令）。
+            if (!isTitle && _isPureSymbolText(text)) return match;
             pairs.push({
                 localSeq: seq,
                 text: text,
@@ -323,6 +340,8 @@ function _buildSeqContent(t) {
 
     if (pairs.length === 0) {
         for (var f = 0; f < currentDialogs.length; f++) {
+            // 同上：兜底路径也不把纯符号引号送分析（否则整段只有“……”时又白分析一次）
+            if (_isPureSymbolText(String(currentDialogs[f].text || "").replace(/^【\d+】/, ""))) continue;
             pairs.push({
                 localSeq: padZero(f + 1, 2),
                 text: String(currentDialogs[f].text || "").replace(/^【\d+】/, ""),
