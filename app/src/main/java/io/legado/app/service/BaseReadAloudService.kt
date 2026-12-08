@@ -877,11 +877,25 @@ abstract class BaseReadAloudService : BaseService(),
      * 起点毫秒 → 传给本服务。播放该段时 ExoPlayer `seekTo(startAtMs)`——
      * 声音从那一笔开始，而段定位/高亮/进度仍按整段口径推进（阅读页常亮不受影响）。
      *
-     * 生命周期：**只对落点段生效一次**——newReadAloud 消费后即清零；后续段落
-     * 正常整段播。-1/0 = 从段首播（正常路径）。
+     * 生命周期：**只对落点段生效一次**——落点段成为播放队列首项、进 STATE_READY 时
+     * 消费并清零（见 TTSReadAloudService 里 `startAtMs` 的消费点）；后续段落正常整段播。
+     * -1/0 = 从段首播（正常路径）。
      */
     @Volatile
     var startAtMs = 0
+
+    /**
+     * 12-09（点卡起读）：[startAtMs] 归属的**段号**（落点段，-1 = 没有待消费的偏移）。
+     *
+     * 为什么必须绑定段号：`currentMediaItemIndex == 0` 只说明「这是本次队列的首项」，
+     * 而队列会被内部 `play()` 重建（变速重启 / STATE_ENDED 自愈 / pendingPlay 恢复），
+     * 这些路径都不经过 `IntentAction.play`、也不会重设 [startAtMs]。只按「首项」判，
+     * 一次没能消费掉的偏移会在后面某次重建时被 seek 进**别的段**的中段——
+     * 听感就是「突然从半句话中间开始念」，比退回段首更糟。
+     * 绑上段号后：段号一变判据即失效，残留值不可能命中别的段。
+     */
+    @Volatile
+    var startAtMsSeg = -1
     var readAloudByPage = false
         private set
     protected var isAutoSwitchingChapter = false
@@ -2077,8 +2091,10 @@ abstract class BaseReadAloudService : BaseService(),
                 singleParagraphMode = intent.getBooleanExtra("singleParagraph", false)
                 continueFromParagraph = intent.getBooleanExtra("continueFromParagraph", false)
                 // 12-09（点卡起读）：落点段从该毫秒起播（日志页点第 N 笔 → SegMapFile 查表）。
-                // newReadAloud 消费后清零；0 = 从段首（正常路径）。
+                // 新意图一律重设两个字段（每次点击都是全新的一次机会）；0 = 从段首（正常路径）。
+                // 归属段号由 play() 在段表就绪后绑定（那时 nowSpeak 才是落点段）。
                 startAtMs = intent.getIntExtra("startAtMs", 0)
+                startAtMsSeg = -1
                 newReadAloud(
                     intent.getBooleanExtra("play", true),
                     intent.getIntExtra("pageIndex", ReadBook.durPageIndex),

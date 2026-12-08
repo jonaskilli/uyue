@@ -1606,6 +1606,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         val engineAlive = engineRebuildToken == lastPlayRebuildToken
         lastPlaySegIndex = nowSpeak
         lastPlayRebuildToken = engineRebuildToken
+        // 12-09（点卡起读）：把待消费的起播偏移绑定到**本次**落点段。
+        // 只在 play() 入口绑一次（此时 nowSpeak 才是落点段）；已绑定过的同一次点击
+        // 不重复覆盖，避免队列重建时把归属段改到别处。
+        if (startAtMs > 0 && startAtMsSeg < 0) startAtMsSeg = nowSpeak
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         if (!requestFocus()) {
@@ -1926,16 +1930,26 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             Player.STATE_READY -> {
                 if (pause) return
                 // ===== 12-09（点卡起读）：落点段从指定笔的起点起播 =====
-                // 只在「第一段媒体项就绪」且 startAtMs 有效时 seek 一次——
-                // upPlayPos 的字级循环与段推进都以本段为基准，seek 不影响它们的口径；
-                // 消费后立即清零，后续段落照常整段播。
+                // 三个条件缺一不可：
+                //  ① startAtMs > 0（查表命中；未命中/旧缓存是 0，正常整段播）
+                //  ② exoPlayer.currentMediaItemIndex == 0（play() 会 clearMediaItems，
+                //     落点段恒为首项，所以首项就绪 = 落点段就绪）
+                //  ③ nowSpeak == startAtMsSeg（**段号必须对上**）——队列会被内部 play()
+                //     重建（变速重启/STATE_ENDED 自愈/pendingPlay 恢复），那些路径不重设
+                //     startAtMs；少了这一条，一次没消费掉的偏移会在后面某次重建时被
+                //     seek 进别的段的中段，听感是「突然从半句话中间开始念」。
+                // upPlayPos 的字级循环与段推进仍以本段为基准，seek 不改变它们的口径；
+                // 消费后两个字段一起清零，后续段落照常整段播。
                 // seekTo 必须在 prepare 完成后（STATE_READY）调才可靠。
-                if (startAtMs > 0 && exoPlayer.currentMediaItemIndex == 0) {
+                if (startAtMs > 0 && startAtMsSeg == nowSpeak &&
+                    exoPlayer.currentMediaItemIndex == 0
+                ) {
                     AppLog.putDebug(
                         "点卡起读: 段$nowSpeak 从 ${startAtMs}ms 起播（跳过前面几笔）"
                     )
                     exoPlayer.seekTo(startAtMs.toLong())
                     startAtMs = 0
+                    startAtMsSeg = -1
                 }
                 exoPlayer.play()
                 upPlayPos()
