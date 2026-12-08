@@ -357,6 +357,9 @@ function _buildSeqContent(t) {
 function prepareNameRequest(taskJson) {
     var t = _task(taskJson);
     var seq = _buildSeqContent(t);
+    // 整段都是纯符号（“……”）时 pairs 为空：**一个请求都不发**，省掉一次没有任何【NN】的白请求。
+    // Kotlin 侧 race([]) 返回 null → nameResultJson "{}" → 后续照常走，不会误判失败。
+    if (seq.pairs.length === 0) return JSON.stringify({ requests: [], pairs: [] });
     var userContent = "";
     var above = String(t.above || "");
     if (above.trim() !== "") userContent += "【上文历史内容】" + NL + above + NL;
@@ -938,7 +941,7 @@ function buildAnalyzePrompt() {
         "   - 【严禁】返回含“和/与/、/及/跟/同”等连接词的组合人名，姓名必须是**单个具体人物**；\n" +
         "   - 这一句由这一个人代表朗读即可，其余人不必单独标注。\n" +
         "**【输出要求】**\n" +
-        "1. 分析文本中所有带【01】【02】...【9999】序号标记的对话，每个序号对应一个结果，序号和对话一一对应，不能错位；\n" +
+        "1. 分析文本中所有带【01】【02】...【9999】序号标记的对话，每个序号对应一个结果，序号和对话一一对应，不能错位；**序号可能跳号（如只有 01、03 而没有 02），跳号是正常现象，必须按文本里出现的序号原样输出，严禁重排或补号；**\n" +
         "2. 返回严格的JSON格式，key为对话的序号（如'01'、'02'，必须和文本里的序号完全一致），value为对应角色信息；\n" +
         "3. name 的取值优先级（**必须按此顺序**，与朗读规则完全一致）：\n" +
         "   ① 上下文出现过的角色本名（含代称/关系称谓）；\n" +
