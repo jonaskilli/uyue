@@ -103,29 +103,56 @@ object ReadCommandWatcher {
         val chapterTitle = obj.optString("chapterTitle")
         val segIndex = obj.optInt("segIndex", -1)
         val singleParagraph = obj.optBoolean("singleParagraph", false)
+        // 12-09（点卡起读）：点的那张卡的**笔文本**（UTTS 日志卡正文）。
+        // 空串 = 点的是段首卡/旧版 UTTS → 整段从段首读，行为与改动前一致。
+        val segText = obj.optString("segText", "")
 
         if (book.isBlank() || chapterTitle.isBlank() || segIndex < 0) {
             AppLog.putDebug("朗读命令参数不全，丢弃: book=$book ch=$chapterTitle seg=$segIndex")
             return
         }
 
-        // 只接受当前正在读的这本书——换书后的残留命令绝不跳书
+        // 只接受当前正在读的这本书——换书后的残留命令绝不跳书。
+        // 12-09（阅读未开也能起播）：`ReadBook.book == null`（本进程从未打开过阅读）
+        // 不再丢弃，改为按书名从书架装载（见下方 scope.launch 开头）。这是用户实报
+        // 「阅读没开、以前朗读过有缓存，点喇叭不读」的直接原因：旧判据把 null
+        // 当成「书不匹配」一刀切掉了。空当前书不是「换书」，装载不会跳到别的书上，
+        // 与原红线不冲突；只有已开着**另一本**书时才照旧丢弃。
         val currentBook = ReadBook.book?.name
-        if (currentBook != book) {
+        if (currentBook != null && currentBook != book) {
             AppLog.putDebug("朗读命令书不匹配，丢弃: 命令=$book 当前=$currentBook")
             return
         }
 
         scope.launch {
             runCatching {
+                // ===== 12-09（阅读未开也能起播）：按书名把书装进 ReadBook =====
+                // 只在本进程从未打开过任何书时走到。取同名书里最近阅读的那本
+                //（findByName 可能返回同名不同源的多本）；书架里没有就丢弃并留痕。
+                if (ReadBook.book == null) {
+                    val candidate = withContext(Dispatchers.IO) {
+                        appDb.bookDao.findByName(book).maxByOrNull { it.durChapterTime }
+                    }
+                    if (candidate == null) {
+                        AppLog.putDebug("朗读命令: 书架上找不到这本书，丢弃: $book")
+                        return@launch
+                    }
+                    // resetData 会读 DB（阅读时长/章数），放 IO 线程跑，与界面无关
+                    withContext(Dispatchers.IO) { ReadBook.resetData(candidate) }
+                    AppLog.putDebug("朗读命令: 阅读未打开，已装载《${candidate.name}》(${candidate.bookUrl})")
+                }
+
                 val chapter = resolveChapter(book, chapterTitle)
                 if (chapter == null) {
                     AppLog.putDebug("朗读命令找不到章节: $book / $chapterTitle")
                     return@launch
                 }
-                // 定位到该段所在页；跨章时先切章
+                // 定位到该段所在页；跨章时先切章。
+                // 12-09：`curTextChapter == null` 也要走这里是**必须**的——刚装载的书
+                // 没有排版结果，旧判据只看章序是否相同，装载后章序恰好相等就跳过
+                // openChapter，接着 `curTextChapter ?: return` 直接把命令吞掉。
                 val chapterIndex = chapter.index
-                if (ReadBook.durChapterIndex != chapterIndex) {
+                if (ReadBook.durChapterIndex != chapterIndex || ReadBook.curTextChapter == null) {
                     withContext(Dispatchers.Main) {
                         ReadBook.openChapter(chapterIndex, 0)
                     }
@@ -150,6 +177,32 @@ object ReadCommandWatcher {
                 val paraStart = paragraphStartPos(textChapter, segIndex)
                 val startPos = (paraStart - pageStart).coerceAtLeast(0)
 
+                // ===== 12-09（点卡起读）：查旁挂表，把「该笔起点毫秒」算出来 =====
+                // 表键 = 该段缓存文件名。**必须与写入侧完全同源**：
+                // 段文本按 newReadAloud 同一公式取（getNeedReadAloud(0,false,0) 拆行），
+                // 文件名走 TtsCacheFileName.sysTts 同一函数——两处各写一遍必漂移。
+                // 命中 → startAtMs > 0，播放时 seek 到该笔；未命中 → 0，整段从段首读
+                //（旧缓存没有表 / UTTS 未升级 / 文本改写匹配不上，都走这里）。
+                val segRawText = textChapter.getNeedReadAloud(0, false, 0)
+                    .split("\n")
+                    .filter { it.isNotEmpty() }
+                    .getOrNull(segIndex) ?: ""
+                val cacheFile = io.legado.app.service.TtsCacheFileName.sysTts(
+                    // 缓存键章名恒用**原始章名**（synthesizeSingle：`textChapter.chapter.title`）；
+                    // textChapter.title 是替换/修复后的显示章名，键会漂移成永远查不到。
+                    title = textChapter.chapter.title,
+                    content = segRawText,
+                    index = segIndex,
+                )
+                val startAtMs = if (segText.isNotBlank()) {
+                    io.legado.app.help.SegMapFile.findStartMs(cacheFile, segText)
+                        .also {
+                            AppLog.putDebug(
+                                "朗读命令分笔定位: seg=$segIndex 表=${if (it >= 0) "命中" else "未命中"} startMs=$it"
+                            )
+                        }
+                } else 0
+
                 if (singleParagraph) {
                     // 「重新合成」：先删本 App 自己的该段 wav，否则会直接播旧音频
                     runCatching {
@@ -167,11 +220,12 @@ object ReadCommandWatcher {
                         startPos = startPos,
                         singleParagraph = singleParagraph,
                         continueFromParagraph = !singleParagraph,
+                        startAtMs = startAtMs,
                     )
                 }
                 AppLog.putDebug(
                     "朗读命令已执行: $book / $chapterTitle seg=$segIndex " +
-                        "page=$pageIndex startPos=$startPos single=$singleParagraph"
+                        "page=$pageIndex startPos=$startPos single=$singleParagraph startAtMs=$startAtMs"
                 )
             }.onFailure {
                 AppLog.putDebug("朗读命令执行失败: ${it.localizedMessage}")

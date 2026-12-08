@@ -102,6 +102,10 @@ object ReadProgressFile {
         // 两条路写同一个字段不会打架：谁最后写谁生效，但两者算的是同一个值。
         // 传 -1 = 本笔没算（调用方没提供），保持旧值不动。
         bufferedAhead: Int = -1,
+        // 12-09（点卡起读）：当前段内播到第几笔（0-based，段首笔=0）。
+        // UTTS 日志页按 (segIndex, subIndex) 只点亮那一张卡，不再整段全亮。
+        // 0 = 段首笔/表缺失/旧调用方——单笔段本来就一张卡，点亮效果与旧口径相同。
+        subIndex: Int = 0,
     ) {
         // 同一段重复上报直接跳过：字幕同步循环 200ms 一跳，不挡会产生大量无谓写盘
         val book = bookName
@@ -134,6 +138,8 @@ object ReadProgressFile {
                 // 正文前缀（截 60 字）：日志行没有段号字段，「哪张卡是正在朗读」
                 // 靠章名+正文前缀匹配——正文是两边唯一的公共键（请求音频行 <b>正文</b>=原文）
                 json.put("segText", segText.take(60))
+                // 12-09（点卡起读）：段内笔号。同段多笔时 UTTS 据此只点亮正在念的那张卡。
+                json.put("subIndex", subIndex)
                 // 12-04 补回：段切换时同步刷新缓冲数（-1=没算，保持旧值）
                 if (bufferedAhead >= 0) {
                     json.put("bufferedAheadSegs", bufferedAhead)
@@ -154,8 +160,40 @@ object ReadProgressFile {
     }
 
     /**
-     * 心跳：只刷新时间戳 `at`，不动段号/正文/合成字段。
+     * 12-09（点卡起读）：段内笔号单独更新。
      *
+     * ## 为什么不并进 [report]
+     *
+     * [report] 只在**段切换**时写一次；一个段被拆成 2~3 笔后，声音在段内
+     * 逐笔推进，「正在朗读」的卡也应该跟着挪——但段号没变，[report] 的
+     * 幂等去重（同段直接 return）会拦掉所有段内更新。
+     *
+     * 本函数只改 `subIndex` 一个字段（读改写，与 [reportSynthFront] 同一套
+     * 持锁与容错），由字幕循环在**笔变化时**调用——200ms 一跳、只在变化时写盘。
+     * 读方（UTTS）拿 mtime/size 缓存，文件没变不重读，无额外开销。
+     */
+    fun reportSubIndex(chapterIndex: Int, segIndex: Int, subIdx: Int) {
+        runCatching {
+            val dir = File(EngineDataDir.baseDir())
+            if (!dir.exists()) dir.mkdirs()
+            synchronized(ioLock) {
+                val f = File(dir, FILE_NAME)
+                if (!f.exists()) return
+                val json = runCatching { JSONObject(f.readText()) }.getOrElse { return }
+                // 只认当前段：段号对不上（切章瞬间旧循环尾笔）就不写，别污染新段
+                if (json.optInt("chapterIndex", -1) != chapterIndex ||
+                    json.optInt("segIndex", -1) != segIndex
+                ) return
+                json.put("subIndex", subIdx)
+                f.writeText(json.toString())
+            }
+        }.onFailure {
+            AppLog.putDebug("朗读进度笔号写入失败: ${it.localizedMessage}")
+        }
+    }
+
+    /**
+     * 心跳：只刷新时间戳 `at`，不动段号/正文/合成字段。
      * 为什么需要它（11-15 用户实报「有时候正在朗读日志不显示」）：
      * [report] 只在**段切换**时写一次；读的人（UTTS 日志页）判新鲜度用的是
      * `now - at <= STALE_MS`（15 秒）。于是两种情况必然断档：

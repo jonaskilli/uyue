@@ -869,6 +869,19 @@ abstract class BaseReadAloudService : BaseService(),
     // 规则1 照常生效（上半截确已读过）。
     private var firstPlaySinceServiceStart = true
     var paragraphStartPos = 0
+
+    /**
+     * 12-09（点卡起读）：本段起播的**毫秒偏移**（段内第 N 笔的起点）。
+     *
+     * 来源：日志页点某张卡 → ReadCommandWatcher 查旁挂表（SegMapFile）拿到该笔
+     * 起点毫秒 → 传给本服务。播放该段时 ExoPlayer `seekTo(startAtMs)`——
+     * 声音从那一笔开始，而段定位/高亮/进度仍按整段口径推进（阅读页常亮不受影响）。
+     *
+     * 生命周期：**只对落点段生效一次**——newReadAloud 消费后即清零；后续段落
+     * 正常整段播。-1/0 = 从段首播（正常路径）。
+     */
+    @Volatile
+    var startAtMs = 0
     var readAloudByPage = false
         private set
     protected var isAutoSwitchingChapter = false
@@ -2063,6 +2076,9 @@ abstract class BaseReadAloudService : BaseService(),
             IntentAction.play -> {
                 singleParagraphMode = intent.getBooleanExtra("singleParagraph", false)
                 continueFromParagraph = intent.getBooleanExtra("continueFromParagraph", false)
+                // 12-09（点卡起读）：落点段从该毫秒起播（日志页点第 N 笔 → SegMapFile 查表）。
+                // newReadAloud 消费后清零；0 = 从段首（正常路径）。
+                startAtMs = intent.getIntExtra("startAtMs", 0)
                 newReadAloud(
                     intent.getBooleanExtra("play", true),
                     intent.getIntExtra("pageIndex", ReadBook.durPageIndex),

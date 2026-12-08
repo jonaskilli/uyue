@@ -447,6 +447,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     private var successFront: SynthFrontMark? = null
 
     /**
+     * 12-09（点卡起读）：上次上报的段内笔号。字幕循环里做变化检测用——
+     * 笔号没变就不写盘；段切换时 [ReadProgressFile.report] 随段号一起重写，
+     * 这里只在**段内推进**时单独刷（见 startSubtitleSync 循环）。
+     */
+    @Volatile
+    private var lastSubIndex: Int = 0
+
+    /**
      * 章序 → 该章**真实段数**（不含章末占位段）。合成时顺手记下，
      * 跨章累加直接取，避免为了拿段数去重解析正文（`ContentProcessor` 正则，主线程杀手）。
      */
@@ -481,6 +489,38 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 返回 -1 = 算不出（段表章号与当前章不一致、缺中间章段数、入参无效），
      * UTTS 侧对 -1 的处理是「不显示这个数字」。
      */
+    /**
+     * 12-09（点卡起读）：当前段内播到**第几笔**（0-based，段首笔=0）。
+     *
+     * 按播放毫秒位置对照旁挂表（SegMapFile.read）：
+     *   subIndex = 最后一个 startMs <= positionMs 的笔。
+     * 表缺失（旧缓存/UTTS 未升级）/只有一笔/段号无效 → 0，行为与改动前一致
+     *（UTTS 拿 0 当「段首笔」，整段点亮与旧口径相同）。
+     *
+     * 结果不缓存：字幕循环 200ms 一跳、表最多几笔，线性扫的开销可忽略；
+     * 缓存反而要在 seek/切段时失效，得不偿失。
+     */
+    private fun currentSubIndex(seg: Int): Int {
+        return runCatching {
+            if (seg < 0) return@runCatching 0
+            val raw = contentList.getOrNull(seg) ?: return@runCatching 0
+            if (raw.isBlank() || raw == " ") return@runCatching 0
+            val cacheName = getCacheFileForText(raw, seg, chapterTitleOrRaw()).name
+            val segs = io.legado.app.help.SegMapFile.read(cacheName)
+            if (segs.size < 2) return@runCatching 0
+            val posMs = exoPlayer.currentPosition.toInt()
+            var sub = 0
+            for (s in segs) {
+                if (s.startMs <= posMs) sub = s.index else break
+            }
+            sub
+        }.getOrDefault(0)
+    }
+
+    /** 缓存键用的章名：原始章名（与 getCacheFileForText 调用点同口径，见 synthesizeSingle 注释） */
+    private fun chapterTitleOrRaw(): String =
+        textChapter?.chapter?.title ?: textChapter?.title ?: ""
+
     // 12-07 复核清：原第二个形参 `chapterTitle` 函数体内**一次都没用到**（旧扫文件实现
     // 的遗留），删掉。缓存键含章名那套顾虑早已随口径重定消失。
     private fun countBufferedAhead(fromSeg: Int): Int {
@@ -1232,6 +1272,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // UTTS 侧有值即优先用（SystemTtsService.PARAM_BOOK_NAME/CHAPTER_TITLE）。
                 putString("book_name", ReadBook.book?.name ?: "")
                 putString("chapter_title", logChapterTitle.ifBlank { chapterTitle })
+                // 12-09（点卡起读）：把本笔最终落盘的缓存文件名随 Bundle 递给 UTTS。
+                // UTTS 拿它当键，把「本段拆成哪几笔、每笔从第几毫秒起」写进共享目录
+                // Download/chajian/uyue-utts/segmap/<名>.json——缓存名算法只在 U阅
+                //（TtsCacheFileName），UTTS 自己算不出，必须由这里递过去。
+                // cacheFile 已在上面算好（getCacheFileForText），直接取名字。
+                putString("cache_file_name", cacheFile.name)
             }
 
             val result = tts.runCatching {
@@ -1879,6 +1925,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         when (playbackState) {
             Player.STATE_READY -> {
                 if (pause) return
+                // ===== 12-09（点卡起读）：落点段从指定笔的起点起播 =====
+                // 只在「第一段媒体项就绪」且 startAtMs 有效时 seek 一次——
+                // upPlayPos 的字级循环与段推进都以本段为基准，seek 不影响它们的口径；
+                // 消费后立即清零，后续段落照常整段播。
+                // seekTo 必须在 prepare 完成后（STATE_READY）调才可靠。
+                if (startAtMs > 0 && exoPlayer.currentMediaItemIndex == 0) {
+                    AppLog.putDebug(
+                        "点卡起读: 段$nowSpeak 从 ${startAtMs}ms 起播（跳过前面几笔）"
+                    )
+                    exoPlayer.seekTo(startAtMs.toLong())
+                    startAtMs = 0
+                }
                 exoPlayer.play()
                 upPlayPos()
                 startSubtitleSync()
@@ -2377,6 +2435,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             // 直接算完随 report 一起落盘，两字段天然同一时刻。
                             // 返回 -1（算不出）时 report 内部仍按「本笔没算」处理，保持旧值。
                             countBufferedAhead(segNow),
+                            // 12-09（点卡起读）：当前播到本段**第几笔**。
+                            // 按播放毫秒位置对照旁挂表（SegMapFile）：落在哪一笔的
+                            // [startMs, endMs) 区间就是第几笔。表缺失/单笔段 = 0（段首笔）。
+                            // UTTS 日志页按 (segIndex, subIndex) 只点亮那一张卡，
+                            // 不再整段全亮。缓存文件名与写入侧同键（getCacheFileForText 口径）。
+                            currentSubIndex(segNow).also { lastSubIndex = it },
                         )
                         lastNowSpeak = segNow
                         lastProgressHeartbeatMs = System.currentTimeMillis()
@@ -2391,6 +2455,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         if (now - lastProgressHeartbeatMs >= PROGRESS_HEARTBEAT_MS) {
                             io.legado.app.help.ReadProgressFile.touch()
                             lastProgressHeartbeatMs = now
+                        }
+                        // ===== 12-09（点卡起读）：段内笔变化时单独更新 subIndex =====
+                        // report() 只在段切换写一次、幂等拦掉段内更新，而声音在段内
+                        // 逐笔推进，「正在朗读」的卡要跟着挪 → 这里每 200ms 算一次
+                        // 当前笔，变了才写盘（reportSubIndex 只改 subIndex 一个字段）。
+                        val subNow = currentSubIndex(segNow)
+                        if (subNow != lastSubIndex) {
+                            lastSubIndex = subNow
+                            io.legado.app.help.ReadProgressFile.reportSubIndex(
+                                ReadBook.durChapterIndex, segNow, subNow
+                            )
                         }
                     }
                     updateSubtitle()
@@ -2413,6 +2488,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         bufferedRefreshJob?.cancel()
         bufferedRefreshJob = null
         lastNowSpeak = -1
+        lastSubIndex = 0
         currentSubtitles = emptyList()
         currentSubtitleCharRanges = emptyList()
         currentParagraphTotalChars = 0

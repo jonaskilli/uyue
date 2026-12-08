@@ -74,7 +74,12 @@ object ReadAloud {
          * 滚动模式传屏幕可见首行的段落号，让服务按段落定位而非依赖 chapterPosition。
          * <=0 表示未提供。
          */
-        startParagraph: Int = 0
+        startParagraph: Int = 0,
+        /**
+         * 12-09（点卡起读）：落点段从该毫秒起播（段内第 N 笔的起点，来自旁挂表）。
+         * 0 = 从段首播（正常路径）。只对落点段生效一次。
+         */
+        startAtMs: Int = 0
     ) {
         postEvent(EventBus.READ_ALOUD_STARTING, true)
         val intent = Intent(context, aloudClass)
@@ -86,6 +91,7 @@ object ReadAloud {
         intent.putExtra("continueFromParagraph", continueFromParagraph)
         intent.putExtra("fromPageTurn", fromPageTurn)
         intent.putExtra("startParagraph", startParagraph)
+        intent.putExtra("startAtMs", startAtMs)
         LogUtils.d("ReadAloud", intent.toString())
         try {
             context.startForegroundServiceCompat(intent)
