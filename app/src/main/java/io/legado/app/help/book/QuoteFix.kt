@@ -14,6 +14,11 @@ import java.util.regex.Pattern
  * 规则共 [RULES_SIZE] 条，来自用户提供的替换净化规则组「双引号修复」，
  * **必须严格按顺序逐条执行**（前面的规则会改变后面规则的匹配前提）。
  *
+ * 12-08 用户令「都转吧」：在 18 条规则之前加了**第 0 步** [asciiQuotesToChinese]——
+ * 把正文里的半角 `"` 按上下文推成全角 `“”`（半角不分左右，正则做不到，必须在代码里
+ * 维护引号深度；并且要跳过 `<…>` 标签内部，否则段评/插图标签会被改坏）。
+ * 因此这一步**不在**替换净化规则组里，也就没有"两处同口径"问题：规则组只管那 18 条。
+ *
  * 语义与「阅读→替换净化」引擎完全一致：java.util.regex.Pattern 编译，
  * Matcher.replaceAll 应用（替换串中 $1 为分组引用，$ 需转义为 \$）。
  */
@@ -117,12 +122,30 @@ object QuoteFix {
             add(plain("‘‘", "“"))
             // 12. 双引号恢复2：临时标记 ’’ 还原为反引号
             add(plain("’’", "”"))
-            // 13. 补右双引号
+            // 13. 补右双引号（12-08：补在**行尾标签之前**）
+            //
+            // 番茄这类书源的正文行常写成「台词 + 段评 `<img …>` 标签」，而收引号
+            // 缺失：旧写法把 `”` 补在**行尾**，于是补到了标签之后
+            // （`…私事。<img …>”`），标签就不再位于行尾 —— 长段拆分的
+            // splitTrailingTags() 只认「行尾是 `>`」摘标签，于是摘不下来，
+            // 标签被当正文、超 80 字硬切劈成两半，阅读页显示乱码、朗读还会念出来
+            // （12-08 用户实报，详见 ContentHelp.splitTrailingTags 注释）。
+            //
+            // 收引号语义上属于**台词**，应当落在标签之前（`…私事。”<img …>`）：
+            // 标签仍在行尾、照样能摘下来挂回句末，阅读页显示成 `。”🖼`
+            // 而不是 `。🖼”`。
+            //
+            // 与旧写法只差两点：行尾的标签块（可多个、可夹水平空白）单独成组
+            // 原样保留；`”` 插在该组**之前**。行尾没有标签时 `$2` 匹配空串，
+            // 行为与旧写法完全一致。
+            //
+            // ⚠️ 替换净化规则组里的同名规则若仍在使用，要同步成这版正则
+            //    （两处必须同口径，用户 11-12 的要求）。
             add(
                 FixRule(
                     "补右双引号",
-                    Pattern.compile("(“[^“”\\n]*)(\\n[^“”]*“|\\n[^“”]*\$|\$)"),
-                    "\$1”\$2"
+                    Pattern.compile("(“[^“”\\n]*?)((?:[ \\t\\u3000]*<[^>]*>[ \\t\\u3000]*)+)?(\\n[^“”]*“|\\n[^“”]*\$|\$)"),
+                    "\$1”\$2\$3"
                 )
             )
             // 14. 补左双引号
@@ -174,7 +197,9 @@ object QuoteFix {
      * 单条规则出错只记录日志并跳过，不影响其他规则和后续重新分段。
      */
     fun fix(content: String): String {
-        var result = content
+        // 第 0 步（12-08 用户令「都转吧」）：半角双引号 → 中文全角。
+        // 必须在 18 条规则之前：那些规则全部以全角 `“”` 为前提，先归一化才能吃到后续修复。
+        var result = asciiQuotesToChinese(content)
         for (rule in rules) {
             if (result.isEmpty()) break
             try {
@@ -187,6 +212,98 @@ object QuoteFix {
             }
         }
         return result
+    }
+
+    /**
+     * 第 0 步：把半角双引号 `"` 转成中文全角 `“”`。
+     *
+     * ## 为什么不能做成「替换净化」规则
+     * 半角引号**不分左右**，左右只能靠上下文推：正则没有状态（判不了"当前深度 0 还是 1"），
+     * 遇到跨段落对话（一段只开不闭）必然错位；更糟的是它会把 `<img src="…">` 里的
+     * 半角引号一起改掉，标签立刻失效（12-08 段评乱码就是"标签坏掉"的直接后果）。
+     * 所以放在这里逐字符扫，并且**跳过标签内部**。
+     *
+     * ## 判定规则
+     *  · 维护引号深度：深度 0 的 `"` 判起引号，深度 1 判收引号；
+     *    全角 `“`/`”` 也参与深度记账，混排时不会错位。
+     *  · **行首（`\n` 之后、跳过缩进空白）的第一个 `"` 一律当起引号**并重设深度 = 1：
+     *    中英文里"同一段话跨多段引用"都是每段重新起引号，这条保证跨段对话不错位。
+     *  · 前一个字符是**数字**的 `"` 保持原样（英寸号 `6"`）。
+     *  · 跳过：`<…>` 标签内部、`<!-- -->` 注释、`<usehtml>…</usehtml>` 原样块。
+     *
+     * 只做「方向判定 + 字符替换」，不负责配对修复——没闭合的留给后面 18 条规则
+     * （它们本来就是修"错乱/缺失引号"的），口径与替换净化规则组一致。
+     *
+     * ⚠️ 12-08 用户选择「英文原版书也照转」，故这里**不做"纯英文跳过"**。
+     */
+    private fun asciiQuotesToChinese(content: String): String {
+        if (!content.contains('"')) return content
+        // 先标出不能动的区间
+        val skip = BooleanArray(content.length)
+        run {
+            var i = 0
+            while (i < content.length) {
+                val lt = content.indexOf('<', i)
+                if (lt < 0) break
+                // HTML 注释
+                if (content.startsWith("<!--", lt)) {
+                    val end = content.indexOf("-->", lt + 4)
+                    if (end < 0) break
+                    for (k in lt..(end + 2)) skip[k] = true
+                    i = end + 3
+                    continue
+                }
+                // <usehtml> 原样块（adaptSpecialStyle 下整块交给 HTML 渲染）
+                if (content.regionMatches(lt, "<usehtml>", 0, 9, ignoreCase = true)) {
+                    val end = content.indexOf("</usehtml>", lt, ignoreCase = true)
+                    if (end < 0) break
+                    val stop = minOf(end + 9, content.length - 1)
+                    for (k in lt..stop) skip[k] = true
+                    i = end + 10
+                    continue
+                }
+                val gt = content.indexOf('>', lt + 1)
+                if (gt < 0) break
+                for (k in lt..gt) skip[k] = true
+                i = gt + 1
+            }
+        }
+        val sb = StringBuilder(content.length)
+        var depth = 0
+        var atLineStart = true
+        for (i in content.indices) {
+            val c = content[i]
+            if (c == '\n') {
+                sb.append(c)
+                atLineStart = true
+                continue
+            }
+            if (c != '"' || skip[i]) {
+                // 全角引号参与深度记账，半角与全角混排时才不会错位
+                if (c == '“') depth = 1 else if (c == '”') depth = 0
+                sb.append(c)
+                if (!c.isWhitespace()) atLineStart = false
+                continue
+            }
+            // 英寸号：数字后面的 `"` 原样保留
+            if (i > 0 && content[i - 1].isDigit()) {
+                sb.append(c)
+                atLineStart = false
+                continue
+            }
+            if (atLineStart) {
+                sb.append('“')
+                depth = 1
+            } else if (depth <= 0) {
+                sb.append('“')
+                depth = 1
+            } else {
+                sb.append('”')
+                depth = 0
+            }
+            atLineStart = false
+        }
+        return sb.toString()
     }
 
 }
