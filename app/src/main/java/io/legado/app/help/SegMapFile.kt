@@ -72,26 +72,69 @@ object SegMapFile {
         }.getOrDefault(emptyList())
     }
 
+    private fun norm(s: String): String = s.replace(Regex("\\s+"), "").trim()
+
     /**
-     * 按笔文本找起点毫秒。
+     * 12-09（复核必修1）：**按笔序**取起点毫秒——权威路径。
      *
-     * 匹配用「去空白后包含」：日志卡正文与表内文本同源（都是 UTTS 侧改写后的
-     * 形态），但日志渲染会包 `请求音频：` 前缀与 HTML 标签，调用方传入前应先
-     * 剥掉；这里再做一层去空白容错。
+     * 为什么需要它：段内两笔文本完全可能相同（朗读规则按发音人/引号切，对话密集的
+     * 书里两句「嗯。」很常见），纯文本匹配必然命中第一笔 ⇒ 点第 2 张卡又从段首念，
+     * 正是本功能要治的病症。所以 UTTS 在命令文件里带 **penIndex（同段候选卡序 = 笔序）**，
+     * 这里按序号直取。
      *
-     * @return 起点毫秒；找不到（含 cacheFileName 空/表缺失/只有一笔）返回 -1
+     * 序号仍用文本**校验**：表可能是上一轮切分留下的（缓存键不含切分方案），
+     * 序号对得上但文本对不上就说明切分变了 → 退回文本匹配，宁可退回段首也不误跳。
+     *
+     * @param penIndex 0-based 笔序；-1 = 调用方没给（旧 UTTS）→ 直接走文本匹配
+     * @return 起点毫秒；任何不确定都返回 -1（=从段首念）
+     */
+    fun startMsOfPen(cacheFileName: String, penIndex: Int, segText: String): Int {
+        if (cacheFileName.isBlank()) return -1
+        val segs = read(cacheFileName)
+        if (segs.size < 2) return -1          // 单笔段无意义
+        val t = norm(segText)
+        if (penIndex in segs.indices) {
+            val a = norm(segs[penIndex].text)
+            // 文本校验：卡正文空/表内文本空都算"无法校验"→ 放行（序号是权威的）
+            if (t.isEmpty() || a.isEmpty() || a == t || a.contains(t) || t.contains(a)) {
+                return segs[penIndex].startMs
+            }
+        }
+        return findStartMs(cacheFileName, segText)
+    }
+
+    /**
+     * 按笔文本找起点毫秒——**兜底路径**（调用方没给笔序 / 序号与文本对不上）。
+     *
+     * 匹配口径（12-09 复核后收紧）：
+     *  - 去空白后**全等**且唯一 → 用它；
+     *  - 全等但不唯一（两笔同文本）→ **返回 -1**，不猜。猜错会从错误的那笔起播，
+     *    比退回段首更糟（用户听起来是"少念一句/重复一句"）；
+     *  - 否则按包含匹配，取**最长**候选（最具体），并列最长同样返回 -1。
+     *
+     * 卡正文与表内文本同源（都是 UTTS 改写后的形态），日志渲染会包 `请求音频：` 前缀
+     * 与 HTML 标签，调用方传入前已剥掉，这里再做一层去空白容错。
+     *
+     * @return 起点毫秒；找不到/有歧义（含 cacheFileName 空/表缺失/只有一笔）返回 -1
      */
     fun findStartMs(cacheFileName: String, segText: String): Int {
-        val t = segText.replace(Regex("\\s+"), "").trim()
+        val t = norm(segText)
         if (cacheFileName.isBlank() || t.isEmpty()) return -1
         val segs = read(cacheFileName)
         if (segs.size < 2) return -1  // 单笔段无意义，段首起读
-        // 精确（去空白全等）优先，再退包含（卡正文可能截断）
-        val hit = segs.firstOrNull { it.text.replace(Regex("\\s+"), "") == t }
-            ?: segs.firstOrNull {
-                val a = it.text.replace(Regex("\\s+"), "")
-                a.isNotEmpty() && (a.contains(t) || t.contains(a))
-            }
-        return hit?.startMs ?: -1
+        val normalized = segs.map { norm(it.text) }
+        // ① 全等且唯一
+        val exact = segs.filterIndexed { i, _ -> normalized[i] == t }
+        if (exact.size == 1) return exact[0].startMs
+        if (exact.size > 1) return -1     // 有歧义，交给序号路径，别赌
+        // ② 包含匹配：取最长（最具体），并列最长视为有歧义
+        val cand = segs.filterIndexed { i, _ ->
+            val a = normalized[i]
+            a.isNotEmpty() && (a.contains(t) || t.contains(a))
+        }
+        if (cand.isEmpty()) return -1
+        val longest = cand.maxOf { norm(it.text).length }
+        val top = cand.filter { norm(it.text).length == longest }
+        return if (top.size == 1) top[0].startMs else -1
     }
 }

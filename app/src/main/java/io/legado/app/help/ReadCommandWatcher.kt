@@ -106,6 +106,10 @@ object ReadCommandWatcher {
         // 12-09（点卡起读）：点的那张卡的**笔文本**（UTTS 日志卡正文）。
         // 空串 = 点的是段首卡/旧版 UTTS → 整段从段首读，行为与改动前一致。
         val segText = obj.optString("segText", "")
+        // 12-09（复核必修1）：本卡的**笔序**（0-based，同段候选卡序）。
+        // 段内两笔文本可能完全相同，只按文本查表必命中第一笔 → 点第 2 张又从段首念。
+        // -1 = 旧版 UTTS 没给 → 退回纯文本匹配。
+        val penIndex = obj.optInt("penIndex", -1)
 
         if (book.isBlank() || chapterTitle.isBlank() || segIndex < 0) {
             AppLog.putDebug("朗读命令参数不全，丢弃: book=$book ch=$chapterTitle seg=$segIndex")
@@ -137,8 +141,14 @@ object ReadCommandWatcher {
                         AppLog.putDebug("朗读命令: 书架上找不到这本书，丢弃: $book")
                         return@launch
                     }
-                    // resetData 会读 DB（阅读时长/章数），放 IO 线程跑，与界面无关
-                    withContext(Dispatchers.IO) { ReadBook.resetData(candidate) }
+                    // resetData 回**主线程**（12-09 复核必修3）：它会读 DB、还会触发
+                    // callBack?.upContent/upMenuView/upPageAnim（阅读 Activity 设的 UI 回调），
+                    // 全仓别的调用点（ReadBookViewModel/MediaButtonReceiver）也都在主线程。
+                    // 装载前再核一次 `book == null`：判空与装载之间用户可能刚点开阅读，
+                    // 这里若硬装，会把刚打开的书换成同名另一本并清掉它的排版结果。
+                    withContext(Dispatchers.Main) {
+                        if (ReadBook.book == null) ReadBook.resetData(candidate)
+                    }
                     AppLog.putDebug("朗读命令: 阅读未打开，已装载《${candidate.name}》(${candidate.bookUrl})")
                 }
 
@@ -152,18 +162,37 @@ object ReadCommandWatcher {
                 // 没有排版结果，旧判据只看章序是否相同，装载后章序恰好相等就跳过
                 // openChapter，接着 `curTextChapter ?: return` 直接把命令吞掉。
                 val chapterIndex = chapter.index
-                if (ReadBook.durChapterIndex != chapterIndex || ReadBook.curTextChapter == null) {
-                    withContext(Dispatchers.Main) {
-                        ReadBook.openChapter(chapterIndex, 0)
-                    }
-                    // 等排版就绪（openChapter 内部异步加载），最多 3 秒
-                    var waited = 0
-                    while (waited < 60 && (ReadBook.curTextChapter == null ||
-                                !ReadBook.curTextChapter!!.isCompleted)
+                // 排版就绪 = 章号对上 **且** curTextChapter 已完成。
+                // 12-09（复核必修2）：「等排版」的循环原先写在 if **里面**，于是
+                // 「章序已对上、但排版还没跑完」（用户刚点开该章）这条常见路径既不
+                // openChapter 也不等待，直接拿半成品章去找页 → 返回 -1 → 静默丢弃，
+                // 用户侧就是「点了没反应」。现在先等，超时再主动 openChapter 一次，
+                // 然后再等一轮；仍不就绪才放弃。
+                var layoutWaited = 0
+                while (layoutWaited < 60 &&
+                    (ReadBook.curTextChapter == null ||
+                        ReadBook.curTextChapter?.isCompleted != true ||
+                        ReadBook.durChapterIndex != chapterIndex)
+                ) {
+                    // 0 拍：章号不对才切章（章号已对就别重复 open，免得打断正在跑的排版）
+                    // 30 拍（1.5 秒）：还没就绪 → 再推一次，救「排版压根没触发」的情况
+                    if ((layoutWaited == 0 && ReadBook.durChapterIndex != chapterIndex) ||
+                        layoutWaited == 30
                     ) {
-                        delay(50)
-                        waited++
+                        withContext(Dispatchers.Main) {
+                            ReadBook.openChapter(chapterIndex, 0)
+                        }
                     }
+                    delay(50)
+                    layoutWaited++
+                }
+                if (ReadBook.curTextChapter == null || ReadBook.curTextChapter?.isCompleted != true) {
+                    // 3 秒还没排完：不再死等，用「已排版部分」继续尝试（旧行为），
+                    // 但留一行痕迹——用户报「点了没反应」时能立刻分清是排版还是定位。
+                    AppLog.putDebug(
+                        "朗读命令: 等排版 3 秒仍未完成（章=$chapterTitle 章序=$chapterIndex），" +
+                            "按现有排版继续尝试"
+                    )
                 }
                 val textChapter = ReadBook.curTextChapter ?: return@launch
 
@@ -201,10 +230,11 @@ object ReadCommandWatcher {
                 // coerceAtLeast(0)：findStartMs 未命中返回 -1，这里归一成 0（=从段首），
                 // 别把哨兵值透传给服务（虽然服务判 >0，但留着会让日志/排查看不出区别）。
                 val startAtMs = if (segText.isNotBlank()) {
-                    io.legado.app.help.SegMapFile.findStartMs(cacheFile, segText)
+                    io.legado.app.help.SegMapFile.startMsOfPen(cacheFile, penIndex, segText)
                         .also {
                             AppLog.putDebug(
-                                "朗读命令分笔定位: seg=$segIndex 表=${if (it >= 0) "命中" else "未命中"} startMs=$it"
+                                "朗读命令分笔定位: seg=$segIndex pen=$penIndex " +
+                                    "表=${if (it >= 0) "命中" else "未命中"} startMs=$it"
                             )
                         }
                         .coerceAtLeast(0)   // -1（未命中）归一成 0，哨兵值不透传给服务

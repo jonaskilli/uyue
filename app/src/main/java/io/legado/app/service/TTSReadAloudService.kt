@@ -138,15 +138,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private val EXTERNAL_TTS_PACKAGES = setOf("com.utts.app")
 
         /**
-         * 保险丝：外置引擎从提交到回话的最长容忍（固定 40 秒）。
+         * 保险丝：外置引擎从提交到回话的最长容忍（固定 50 秒）。
          *
-         * **必须大于 UTTS 的「单段硬上限」**：那边 = max(0~30s, 3s+150ms/字) + 5s，
-         * 最大不超过 35 秒（AbstractMixSynthesizer.attemptBudgetMs / segmentBudgetMs）。
-         * 取固定 40 秒留 5 秒余量，且**不随任何设置漂移**——UTTS 侧不管怎么调，
-         * 这条线都恒在它之外，于是「U阅 判死跳过」永远发生在「UTTS 自己已收过尾」之后。
+         * **必须大于 UTTS 的「单段硬上限」**，且两者必须同步改（12-09 复核定）：
+         *   · UTTS 单次尝试上限 40s（ATTEMPT_BUDGET_CEIL_MS，12-09 由 30s 抬升——
+         *     30s 封顶会让 180 字以上的长段照旧被判死跳句，与「绝不跳句」冲突）；
+         *   · UTTS 单段硬上限 = 尝试上限 + 5s = 45s；
+         *   · 本保险丝 50s = 单段上限 + 5s 余量（原 40s 是配旧的 35s 单段）。
+         * 仍然**不随任何设置漂移**：UTTS 侧不管怎么调，这条线恒在它之外，
+         * 于是「U阅 判死跳过」永远发生在「UTTS 自己已收过尾」之后。
+         * ⚠️ 只改一边 = 两边互相判死：UTTS 调到 40s 而这里还是 40s 时，
+         * 长段会在 40s 同时被两边判死，听感上表现为「念到一半突然跳句」。
          * 正常路径永远不触发（UTTS 到点会回空音频，那笔也算回了结果）。
          */
-        private const val EXTERNAL_TTS_INSURANCE_MS = 40_000L
+        private const val EXTERNAL_TTS_INSURANCE_MS = 50_000L
 
         /**
          * 空音频占位的时长上限（毫秒）。
