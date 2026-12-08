@@ -193,7 +193,11 @@ object ReadCommandWatcher {
                     title = textChapter.chapter.title,
                     content = segRawText,
                     index = segIndex,
-                )
+                ) + ".wav"
+                // ⚠️ 必须带 `.wav`：旁挂表的键是 **缓存文件全名**（含扩展名）。
+                // 写入侧递的是 `cacheFile.name`（getCacheFileForText = 目录 + "<名>.wav"），
+                // UTTS 就照这个名字写成 `segmap/<名>.wav.json`；sysTts() 返回的是**不带扩展名**
+                // 的裸名，直接拿去查会永远落空（静默退回段首，症状=「点第2笔还是从段首念」）。
                 val startAtMs = if (segText.isNotBlank()) {
                     io.legado.app.help.SegMapFile.findStartMs(cacheFile, segText)
                         .also {
