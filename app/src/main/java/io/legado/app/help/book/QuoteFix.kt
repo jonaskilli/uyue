@@ -214,6 +214,34 @@ object QuoteFix {
      * 执行双引号修复。按 [rules] 顺序逐条替换，与替换净化引擎语义一致。
      * 单条规则出错只记录日志并跳过，不影响其他规则和后续重新分段。
      */
+    /**
+     * 把 HTML 实体 `&quot;` 归一成全角左引号，并**同步产出标记数组**
+     * （true = 该字符来自实体的半角双引号，3a/3b 必须跳过）。
+     *
+     * 与 [asciiQuotesToChinese] 分开写是为了让调用点顺序清晰：
+     * 先做实体（会改长度），再做半角 `"`（等长），标记数组才不会错位。
+     *
+     * @return 归一串与标记数组；正文里没有 `&quot;` 时返回 null（调用点直接跳过合并）。
+     */
+    private fun normalizeQuotEntities(content: String): Pair<String, BooleanArray?> {
+        if (!content.contains("&quot;")) return content to null
+        val sb = StringBuilder(content.length)
+        val flags = ArrayList<Boolean>(content.length)
+        var i = 0
+        while (i < content.length) {
+            if (content.startsWith("&quot;", i)) {
+                sb.append('\u201C')   // “
+                flags.add(true)
+                i += 6
+            } else {
+                sb.append(content[i])
+                flags.add(false)
+                i++
+            }
+        }
+        return sb.toString() to flags.toBooleanArray()
+    }
+
     fun fix(content: String): String {
         // 第 0 步（12-08 用户令「都转吧」）：半角双引号 → 中文全角。
         // 必须在 18 条规则之前：那些规则全部以全角 `“”` 为前提，先归一化才能吃到后续修复。
@@ -223,8 +251,21 @@ object QuoteFix {
         // 英文原版书里的 `"love"`、中文里误用半角的 `"一句"` 是作者的强调/术语，
         // 不是排版错误，不该被"修正排版"的规则改成单引号（12-08 自检实报：
         // `正文"一句"话。` 被改成 `正文‘一句’话。`）。用户 12-08 选 A 方案：保留双引号。
-        val converted = BooleanArray(content.length)
-        var result = asciiQuotesToChinese(content, converted)
+        // ===== 12-09 复核修（A 方案在含 &quot; / 「 的书里失效）=====
+        // 标记数组是按**字符下标**对齐的，一旦某条规则改变了长度就必须整片作废
+        // （见下面 result.length != prevLen 的检查）。而第 0 条规则 `&quot;`(6 字) → `“`(1 字)
+        // 正好改长度 ⇒ 只要书里出现一个 `&quot;`，标记当场清空，
+        // 3a/3b（把短引号词改成单引号 `‘’`）就再也不会跳过作者原本用半角/实体写的引号，
+        // 用户 12-08 选的 A 方案（保留双引号）在这类书上等于没生效。
+        //
+        // 修法：把 `&quot;` 归一提前到第 0 步**与标记一起**做，后面的规则就不再改长度，
+        // 标记能活着走到 3a/3b。（第 0 条规则保留原样：此时它已匹配不到东西，纯兜底。）
+        val (entityNormalized, entityFlags) = normalizeQuotEntities(content)
+        val converted = BooleanArray(entityNormalized.length)
+        var result = asciiQuotesToChinese(entityNormalized, converted)
+        if (entityFlags != null) {
+            for (i in converted.indices) if (entityFlags[i]) converted[i] = true
+        }
         var prevLen = result.length
         for (rule in rules) {
             if (result.isEmpty()) break

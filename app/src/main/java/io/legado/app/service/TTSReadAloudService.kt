@@ -508,7 +508,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     private fun currentSubIndex(seg: Int): Int {
         return runCatching {
             if (seg < 0) return@runCatching 0
-            val raw = contentList.getOrNull(seg) ?: return@runCatching 0
+            // ===== 12-09 复核修（键不同源）=====
+            // 合成写入侧用的是 getRawText()：落点段在 paragraphStartPos>0 时会被**截断**
+            // （见 getRawText 实现）。这里原用 contentList 全文算键，于是
+            // 「点行起读 / 滚动定位起读」的那一段**永远查不到表**，静默退回段首——
+            // 功能看起来「有时生效有时不生效」，正是这个差。
+            //
+            // 另一个洞：切章窗口里 contentList 可能还是旧章的段表，配新章段号算出的键
+            // 是垃圾。countBufferedAhead 那边已有同样的守卫，这里补齐。
+            if (contentListChapterIndex != (textChapter?.chapter?.index ?: -1)) {
+                return@runCatching 0
+            }
+            val raw = getRawText(seg)
             if (raw.isBlank() || raw == " ") return@runCatching 0
             val cacheName = getCacheFileForText(raw, seg, chapterTitleOrRaw()).name
             val segs = io.legado.app.help.SegMapFile.read(cacheName)
@@ -1949,10 +1960,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 if (startAtMs > 0 && startAtMsSeg == nowSpeak &&
                     exoPlayer.currentMediaItemIndex == 0
                 ) {
+                    // ===== 12-09 复核修：按实际音频时长 clamp =====
+                    // 表里的 startMs 是按字节数换算的，若缓存被人替换/截断（换引擎重合成、
+                    // 缓存清理后重写），它会**大于真实时长**。直接 seek 过去会落到段尾并
+                    // 触发 STATE_ENDED 自愈 ⇒ 整段被跳过（听感：这句完全没念）。
+                    // 留 200ms 余量，避免正好停在结尾被判成播完。
+                    val durMs = exoPlayer.duration
+                    val safeStartMs = if (durMs > 0) {
+                        startAtMs.toLong().coerceAtMost((durMs - 200L).coerceAtLeast(0L))
+                    } else startAtMs.toLong()
                     AppLog.putDebug(
-                        "点卡起读: 段$nowSpeak 从 ${startAtMs}ms 起播（跳过前面几笔）"
+                        "点卡起读: 段$nowSpeak 从 ${safeStartMs}ms 起播（跳过前面几笔，" +
+                            "表值=${startAtMs}ms 时长=${if (durMs > 0) "${durMs}ms" else "未知"}）"
                     )
-                    exoPlayer.seekTo(startAtMs.toLong())
+                    exoPlayer.seekTo(safeStartMs)
                     startAtMs = 0
                     startAtMsSeg = -1
                 }

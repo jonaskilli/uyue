@@ -276,7 +276,13 @@ object ContentHelp {
             val inner = line.substring(open + 1, e - 1)
             if (inner.length > 512) break
             val first = inner.firstOrNull() ?: break
-            if (!(first.isLetter() || first == '/')) break
+            // 12-09 复核收紧：原先用 isLetter()，而它**把中文也算字母**——
+            // 正文里 `他写了 a<b 然后 >` 这类句子会被误当成标签块挂到 tail 上
+            // （只变长不丢字，但会把正文吞进标签区）。真标签首字符只可能是
+            // ASCII 字母（img/font/br…）、'/'（收标签）、'!'/'?'（注释/声明）。
+            if (!(first in 'a'..'z' || first in 'A'..'Z' || first == '/' ||
+                    first == '!' || first == '?')
+            ) break
             end = open
         }
         if (end >= line.length) return line to ""
