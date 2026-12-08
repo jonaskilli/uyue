@@ -121,8 +121,40 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          * ② 加键就要加文案、加范围校验、加「两者不许打架」的约束，成本远大于收益；
          * ③ 实际需要调的场景已有出口：想让它更宽容 → 调大总超时。
          */
+        /**
+         * 12-08（用户定案）：**外置 TTS 引擎走「薄模式」，本地的重试与超时全部让位。**
+         *
+         * 分工：外置引擎（UTTS）自己管合成、重试、兜底音色、超时与「跳过」，
+         * 它承诺每段必回结果；U阅 只负责把这笔请求送出去、拿到结果就播。
+         * 依据（12-08 真机一天 1176 笔）：U阅 侧重试 3 次 **全败**——它撞的是 UTTS
+         * 同一把合成锁，重试多少次都是同一个死局；而 UTTS 内部重试一次就过。
+         * 也就是说这套重试对外置引擎**零收益、纯等待**，正是「卡几分钟续不上」的主因
+         * （96 秒看门狗 × 3 次 ≈ 4.8 分钟）。
+         *
+         * 保留的只有一条**保险丝**：25 秒。它防的是 UTTS 进程崩了/被系统杀了/被冻结
+         * 之后**永远不回话**——那种情况没有超时就永久挂住。正常永远不触发
+         * （UTTS 侧最坏 10+10+10 秒内必回，且它到点会回空音频）。
+         */
+        private val EXTERNAL_TTS_PACKAGES = setOf("com.utts.app")
+
+        /** 保险丝：外置引擎从提交到回话的最长容忍（毫秒）。见 [EXTERNAL_TTS_PACKAGES]。 */
+        private const val EXTERNAL_TTS_INSURANCE_MS = 25_000L
+
+        /**
+         * 空音频占位的时长上限（毫秒）。
+         * UTTS 侧「超重试后处理＝仅生成空音频」塞的是 100 毫秒静音；真正的短段
+         * （「是的。」）也有 0.6~1.5 秒，400 毫秒在两者中间，判据不会打架。
+         */
+        private const val PLACEHOLDER_MAX_MS = 400L
+
+        /** 当前朗读用的引擎是不是外置 TTS（包名对照 [EXTERNAL_TTS_PACKAGES]）。 */
+        private val isExternalTtsEngine: Boolean
+            get() = AppConfig.sysTtsPackageName?.let { it in EXTERNAL_TTS_PACKAGES } ?: false
+
         private val firstCallbackTimeoutMs: Long
             get() {
+                // 外置引擎：交回 UTTS 自己的链路，这里只留保险丝
+                if (isExternalTtsEngine) return EXTERNAL_TTS_INSURANCE_MS
                 val total = AppConfig.sysTtsSynthesizeTimeout * 1000L
                 // 80% 给看门狗；至少留 1s 给总超时兜底（用户设得极小时也不例外）
                 val cap = (total - 1_000L).coerceAtLeast(1_000L)
@@ -1266,6 +1298,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 直接抛取消走上级分支，避免"重试→再被掐→耗尽→静音占位"的死循环。
             if (synthesizedFile == null) ensureNotAborted()
 
+            // 12-08：外置引擎「重试用尽」时塞回来的是 **100 毫秒空音频占位**（UTTS 侧
+            // 「超重试后处理＝仅生成空音频」）。它会被 isValidAudioFile 放行（确实是有效
+            // WAV），于是当成正常音频**写进长期缓存** —— 之后每次朗读这一段都是静音，
+            // 而日志页上它显示「成功」，用户根本查不出来。这里当场认出来：删掉、
+            // 记为失败，让上层走「静音占位跳过」，卡片上标跳过而不是成功。
+            if (synthesizedFile != null && isSilentPlaceholder(synthesizedFile)) {
+                AppLog.put(
+                    "[阅读→引擎] 引擎返回空音频（重试用尽占位），本段跳过、不写缓存" +
+                        "（第 ${index + 1} 段，文本：${text.take(20)}）"
+                )
+                synthesizedFile.delete()
+                return null
+            }
+
             return if (synthesizedFile != null && isValidAudioFile(synthesizedFile)) {
                 if (synthesizedFile.renameTo(cacheFile)) {
                     // 12-06：落盘那一刻的 (章序, 段号) 才权威——事后再按段表重算
@@ -1282,7 +1328,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
         }
 
-        repeat(AppConfig.ttsRetryCount) { attempt ->
+        // 12-08（用户定案）：外置引擎**只提交一次**。
+        // 它内部已经是「原音色 2 次 → 兜底 1 次 → 空音频」，再让 U阅 重来一遍
+        // 只是把同一份等待再乘 3（真机实测 3 次重试全败，收益为 0）。内置/HTTP 引擎
+        // 不受影响，仍按「TTS合成失败重试次数」跑。
+        val retryTimes = if (isExternalTtsEngine) 1 else AppConfig.ttsRetryCount
+        repeat(retryTimes) { attempt ->
             // 11-13：代次已变 = 中途被 play() 重置过，本段放弃（不重试、不写占位）
             ensureNotAborted()
             // 如果引擎实例已丢失或未就绪，在主线程重新初始化并等待完成
@@ -1309,11 +1360,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 11-17：每次失败都留一行（用户令「日志上要有重试记录，不然搞不清楚为啥停顿」）。
             // 这是**段级**日志（非 debug），会进日志页——用户就是靠它看懂「卡在哪一轮」。
             AppLog.put(
-                "[阅读→引擎] 合成失败：第 ${attempt + 1}/${AppConfig.ttsRetryCount} 次尝试（第 ${index + 1} 段，文本：${text.take(20)}）"
+                "[阅读→引擎] 合成失败：第 ${attempt + 1}/${retryTimes} 次尝试（第 ${index + 1} 段，文本：${text.take(20)}）"
             )
 
             // 合成失败（非最后一次重试）：清除实例，让下一次重试时强制重建
-            if (attempt < AppConfig.ttsRetryCount - 1) {
+            if (attempt < retryTimes - 1) {
                 clearTTS()
                 delay(500)
             }
@@ -2940,6 +2991,30 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     }
 
     // ====== 音频验证 ======
+
+    /**
+     * 12-08：识别「空音频占位」（外置引擎重试用尽时的 100 毫秒静音）。
+     *
+     * 只对外置引擎生效，且**读不到时长时一律判否**（宁可放过，不要误杀真音频）：
+     * 短段本来就短（「是的。」只有 0.6~1.5 秒），阈值必须远低于它，
+     * 100 毫秒与 600 毫秒之间留足余量。
+     */
+    private fun isSilentPlaceholder(file: File): Boolean {
+        if (!isExternalTtsEngine) return false
+        if (!file.exists()) return false
+        val durationMs = runCatching {
+            val retriever = android.media.MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.absolutePath)
+                retriever.extractMetadata(
+                    android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
+                )?.toLongOrNull()
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }.getOrNull() ?: return false
+        return durationMs in 1L..PLACEHOLDER_MAX_MS
+    }
 
     private fun isValidAudioFile(file: File): Boolean {
         if (!file.exists() || file.length() <= 44) return false
