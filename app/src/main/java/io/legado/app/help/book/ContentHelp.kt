@@ -252,9 +252,23 @@ object ContentHelp {
     private fun splitTrailingTags(line: String): Pair<String, String> {
         var end = line.length
         while (end > 0) {
-            // 跳过行尾空白（标签之间、标签之后的空白都属于标签块）
+            // 跳过行尾空白（标签之间、标签之后的空白都属于标签块），
+            // **以及紧随标签的收引号/收括号**。
+            //
+            // 12-08 用户实报（番茄《天亮了》第一章，段评变乱码）：那行的段评标签
+            // 后面跟了一个 `”`，而原文该行只有起引号、没有收引号——那个 `”` 是
+            // 「双引号修复」第 13 条「补右双引号」补到**行尾**（也就是标签之后）的。
+            // 旧实现只认「行尾是 `>`」，于是这行的标签剥不下来：标签 94 字被算作
+            // 正文，先按 `。` 切开、剩下这段仍 94 字 > HARD_MAX_LENGTH(80)，
+            // 走 hardCutPosition 硬切——标签里全是半角 `"`，引号深度 0/1 交替，
+            // 一半位置都被判成「引号外」⇒ 标签被劈成两半，两半都不再匹配
+            // AppPattern.imgPattern，阅读页就把原始 `<img …>` 当正文画出来。
+            //
+            // 收引号在语义上属于它前面那句话，和标签块一样要跟着上一段走，
+            // 所以这里与标签块一起摘下（tail 取 line[end:]，标签与收引号的相对
+            // 顺序原样保留，只是不再参与切分与长度计数）。
             var e = end
-            while (e > 0 && line[e - 1].isWhitespace()) e--
+            while (e > 0 && (line[e - 1].isWhitespace() || match(QUOTE_CLOSERS, line[e - 1]))) e--
             if (e == 0 || line[e - 1] != '>') break
             val open = line.lastIndexOf('<', e - 1)
             if (open < 0) break
@@ -267,6 +281,31 @@ object ContentHelp {
         }
         if (end >= line.length) return line to ""
         return line.substring(0, end) to line.substring(end)
+    }
+
+    /**
+     * 取出一行内所有 `<…>` 标签的字符区间（闭区间，含 `<` 与 `>`）。
+     *
+     * 用途：给 [finalizeCuts] 当**切点禁区**——切点一旦落在标签内部，
+     * 标签就被劈成两半，两半都不再匹配 `AppPattern.imgPattern`
+     * （它要求完整的 `<img … src="…">`），阅读页会把原始标签当正文画出来。
+     * 12-08 用户实报的番茄段评乱码就是这条路径（详见 [splitTrailingTags] 注释）。
+     *
+     * 只做最朴素的配对扫描（`<` 找最近的 `>`），不解析属性、不跨行：
+     * 正文里的 `<`（数学表达式、比较号）若后面找不到 `>` 就不成区间，不会误伤。
+     */
+    private fun tagRanges(line: String): List<IntRange> {
+        val ranges = ArrayList<IntRange>()
+        var i = 0
+        while (i < line.length) {
+            val lt = line.indexOf('<', i)
+            if (lt < 0) break
+            val gt = line.indexOf('>', lt + 1)
+            if (gt < 0) break
+            ranges.add(lt..gt)
+            i = gt + 1
+        }
+        return ranges
     }
 
     /**     * 计算第 [i] 个字符之后的引号深度。
@@ -552,6 +591,7 @@ object ContentHelp {
     private fun finalizeCuts(cuts: List<Int>, line: String): List<Int> {
         val lineLength = line.length
         if (cuts.isEmpty()) return emptyList()
+        val tagSpans = tagRanges(line)
         val out = ArrayList<Int>()
         for (p in cuts.sorted().distinct()) {
             if (p <= 0 || p >= lineLength) continue
@@ -561,6 +601,19 @@ object ContentHelp {
             var q = p
             while (q < lineLength && match(LINE_START_FORBIDDEN, line[q])) q++
             if (q <= 0 || q >= lineLength) continue
+            // ===== 12-08：切点禁止落在 HTML 标签内部 =====
+            //
+            // 标签（番茄段评 `<img …>`、配图）里全是半角 `"`，引号深度在 0/1 之间
+            // 交替，于是第 2/3 级兜底（greedyCut / hardCutPosition）找「引号外」
+            // 时有一半位置都合法——只要标签没被 splitTrailingTags 摘下（例如行尾
+            // 跟着收引号），就会被劈开：`<img src="http://,{…"js":"getDPSvg(1,` |
+            // `0,1796733887154)","click":…">`。两半都不再匹配 AppPattern.imgPattern
+            // （要求完整的 `<img …>`），阅读页便把它当普通文字画出来（12-08 用户实报）。
+            //
+            // 这里**整刀放弃**而不是顺延到标签后：顺延会与上一保留切点贴得太近、
+            // 反而更容易产生碎片；放弃只让这一段变长（与「末段并入前段」同一取舍），
+            // 一个字符都不会丢——宁可留长段，也不把标签劈坏。
+            if (tagSpans.any { q > it.first && q <= it.last }) continue
             val prev = out.lastOrNull() ?: 0
             // 与上一保留切点距离不足 15 ⇒ 剔除（并回前段）
             if (q - prev < MIN_MERGE_LENGTH) continue
