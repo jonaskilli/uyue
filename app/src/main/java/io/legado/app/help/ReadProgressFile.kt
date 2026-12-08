@@ -106,6 +106,13 @@ object ReadProgressFile {
         // UTTS 日志页按 (segIndex, subIndex) 只点亮那一张卡，不再整段全亮。
         // 0 = 段首笔/表缺失/旧调用方——单笔段本来就一张卡，点亮效果与旧口径相同。
         subIndex: Int = 0,
+        // 12-09（复核建议 ⑨）：本段**一共几笔**（= 旁挂表的笔数；-1 = 没算/表缺失）。
+        //
+        // 为什么需要它：同一张卡被再点一次"从这段开始读"，日志里同一段就会出现**两轮**卡
+        //（旧轮在前、新轮在后），UTTS 按 `entryIdxList2[subIndex]` 取会点亮**旧轮**那张
+        //（正文一模一样，但那张不是正在念的卡，跟随滚动也会跳到旧卡）。
+        // UTTS 拿 `penCount` 取 `takeLast(penCount)` 就是"只认最后一轮"，无需猜轮次。
+        penCount: Int = -1,
     ) {
         // 同一段重复上报直接跳过：字幕同步循环 200ms 一跳，不挡会产生大量无谓写盘
         val book = bookName
@@ -140,6 +147,8 @@ object ReadProgressFile {
                 json.put("segText", segText.take(60))
                 // 12-09（点卡起读）：段内笔号。同段多笔时 UTTS 据此只点亮正在念的那张卡。
                 json.put("subIndex", subIndex)
+                // 12-09（复核建议 ⑨）：笔数——UTTS 据此只点亮最后一轮的那几张卡
+                if (penCount > 0) json.put("penCount", penCount)
                 // 12-04 补回：段切换时同步刷新缓冲数（-1=没算，保持旧值）
                 if (bufferedAhead >= 0) {
                     json.put("bufferedAheadSegs", bufferedAhead)
@@ -172,7 +181,7 @@ object ReadProgressFile {
      * 持锁与容错），由字幕循环在**笔变化时**调用——200ms 一跳、只在变化时写盘。
      * 读方（UTTS）拿 mtime/size 缓存，文件没变不重读，无额外开销。
      */
-    fun reportSubIndex(chapterIndex: Int, segIndex: Int, subIdx: Int) {
+    fun reportSubIndex(chapterIndex: Int, segIndex: Int, subIdx: Int, penCount: Int = -1) {
         runCatching {
             val dir = File(EngineDataDir.baseDir())
             if (!dir.exists()) dir.mkdirs()
@@ -185,6 +194,7 @@ object ReadProgressFile {
                     json.optInt("segIndex", -1) != segIndex
                 ) return
                 json.put("subIndex", subIdx)
+                if (penCount > 0) json.put("penCount", penCount)
                 f.writeText(json.toString())
             }
         }.onFailure {

@@ -505,6 +505,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 结果不缓存：字幕循环 200ms 一跳、表最多几笔，线性扫的开销可忽略；
      * 缓存反而要在 seek/切段时失效，得不偿失。
      */
+    /**
+     * 12-09（复核建议 ⑨）：当前段**一共几笔**（旁挂表的笔数；算不出返回 -1）。
+     *
+     * 与 [currentSubIndex] 同一个键、同一份表（表有单槽缓存）。
+     * UTTS 拿它取「最后一轮」的那几张卡：同一张卡被再点一次会产出第二轮卡，
+     * 只按 `entryIdxList2[subIndex]` 取会点亮**旧轮**那张。
+     */
+    private fun currentPenCount(seg: Int): Int {
+        return runCatching {
+            if (seg < 0) return@runCatching -1
+            if (contentListChapterIndex != (textChapter?.chapter?.index ?: -1)) return@runCatching -1
+            val raw = getRawText(seg)
+            if (raw.isBlank() || raw == " ") return@runCatching -1
+            val cacheName = getCacheFileForText(raw, seg, chapterTitleOrRaw()).name
+            io.legado.app.help.SegMapFile.read(cacheName).size.takeIf { it >= 2 } ?: -1
+        }.getOrDefault(-1)
+    }
+
     private fun currentSubIndex(seg: Int): Int {
         return runCatching {
             if (seg < 0) return@runCatching 0
@@ -2481,6 +2499,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             // UTTS 日志页按 (segIndex, subIndex) 只点亮那一张卡，
                             // 不再整段全亮。缓存文件名与写入侧同键（getCacheFileForText 口径）。
                             currentSubIndex(segNow).also { lastSubIndex = it },
+                            // 12-09（复核建议 ⑨）：本段笔数，UTTS 只点亮最后一轮那几张卡
+                            currentPenCount(segNow),
                         )
                         lastNowSpeak = segNow
                         lastProgressHeartbeatMs = System.currentTimeMillis()
@@ -2504,7 +2524,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         if (subNow != lastSubIndex) {
                             lastSubIndex = subNow
                             io.legado.app.help.ReadProgressFile.reportSubIndex(
-                                ReadBook.durChapterIndex, segNow, subNow
+                                ReadBook.durChapterIndex, segNow, subNow, currentPenCount(segNow)
                             )
                         }
                     }
@@ -3057,8 +3077,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     private fun getCacheFileForText(text: String, index: Int = -1, chapterTitle: String = ""): File {
         // 11-21：算法收敛到 TtsCacheFileName（唯一权威实现），此处只剩转发。
-        // voice 取引擎实例的 voice.name 优先（写入时引擎已初始化）；
-        // 阅读页扫描侧拿不到引擎实例、回落设置项——正常情况两者一致。
+        //
+        // ⚠️ 12-09 订正（复核指出注释与代码不符）：这里**没有**传 engine/voice，
+        // 走的是 sysTts() 的默认参数（`ReadAloud.ttsEngine` / `AppConfig.sysTtsVoiceName`）。
+        // 旧注释写"voice 取引擎实例 voice.name 优先、扫描侧回落设置项"是错的。
+        // 而"点卡起读"旁挂表的三处键（写入侧 / 递出去的 cache_file_name / 查询侧）
+        // **正因为都不传 voice 才同源**——谁按旧注释把 voice 补进来，键立刻漂移、
+        // 旁挂表永远查不到。要改这个口径必须三处一起改，不许单点补参数。
+        // （另一个传 voice 的是 getFileNameHelper，它与本函数只在
+        //  `textToSpeech?.voice?.name == AppConfig.sysTtsVoiceName` 时结果相同。）
         val name = TtsCacheFileName.sysTts(
             title = chapterTitle,
             content = text,

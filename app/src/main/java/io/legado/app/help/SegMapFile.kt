@@ -49,6 +49,24 @@ object SegMapFile {
     )
 
     /**
+     * 12-09（复核建议 ⑩）：单槽缓存——同一份表在播放期**不会变**（UTTS 只在合成时写），
+     * 而 [read] 被字幕循环每 200ms 调一次、跑在**主线程**。
+     *
+     * 开销实测量级：`/sdcard` 是 FUSE，单次文件操作 4~7ms；命中多笔段时
+     * `readText() + JSON 解析` 约 1~3ms/次 ⇒ 主线程常驻 0.2%~1.5%。
+     * 现在只留两次 stat（`lastModified`/`length`，各约百微秒级），
+     * 解析结果按「文件名 + mtime + size」命中即复用；文件被重写（mtime/size 变）
+     * 会自动失效，不会读到上一轮切分的旧表。
+     */
+    private data class CacheKey(val name: String, val mtime: Long, val size: Long)
+
+    @Volatile
+    private var cachedKey: CacheKey? = null
+
+    @Volatile
+    private var cachedSegs: List<Seg> = emptyList()
+
+    /**
      * 读指定缓存段分笔表，返回该段全部笔；读不到/解析失败返回空表。
      */
     fun read(cacheFileName: String): List<Seg> {
@@ -56,6 +74,8 @@ object SegMapFile {
         return runCatching {
             val f = File(DIR, "$cacheFileName.json")
             if (!f.exists()) return@runCatching emptyList<Seg>()
+            val key = CacheKey(cacheFileName, f.lastModified(), f.length())
+            cachedKey?.let { if (it == key) return@runCatching cachedSegs }
             val root = JSONObject(f.readText())
             val arr = root.optJSONArray("segments") ?: return@runCatching emptyList<Seg>()
             val list = ArrayList<Seg>(arr.length())
@@ -68,6 +88,8 @@ object SegMapFile {
                 list.add(Seg(index = i, startMs = prevEnd, text = text))
                 prevEnd = endMs
             }
+            cachedKey = key
+            cachedSegs = list
             list
         }.getOrDefault(emptyList())
     }
