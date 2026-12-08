@@ -25,6 +25,77 @@ object DialogRoleManager {
 
     private const val CACHE_ROOT = "/storage/emulated/0/Download/chajian/xiaoshuo/"
 
+    // ===== 12-08：群众卡显示归一（只影响画在正文上的标注文字）=====
+    //
+    // 起因（用户实拍 12-08 20:1x）：UTTS 日志里是「群众女青年甲」，阅读页标注只有
+    // 「群众女青年」，看着像标注少写了一个字。**真因不是截断**——11-20 已去掉两处
+    // take(5)，标注是整名绘制、宽度实时测量；真因是两套管线口径不同：
+    //   · 朗读规则 v1.7.80 的【群众归一】把 AI 给的裸名补成槽位名（裸名→甲、戊→甲）；
+    //   · 阅读页标注读的是 AI 分析缓存里的**原值**，从不走那一步。
+    // 于是同一句对话，TTS 显示 6 个字、阅读页 5 个字。
+    //
+    // 口径：**只归一显示**，不写缓存。缓存 json 是 AI 的原始结果（没跑朗读也要能看、
+    // 点选改名也以它为准），往里写槽位会污染来源。判据与
+    // `朗读规则-UTTS直连随机朗读规则v1.7.80.js` 的 crowdBaseOf / crowdSlotIndex /
+    // crowdSlotName 三条逐行对齐：白名单基名、末字天干地支查表、两位数字、裸名=槽1、
+    // 封顶 CROWD_SLOT_MAX 回卷。⚠️ 两边常量与表必须同步改，改一处就又是一次不一致。
+    private const val CROWD_SLOT_MAX = 4
+    private const val CROWD_TIANGAN = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥"
+    private val CROWD_BASES = listOf(
+        "群众男青年", "群众男中年", "群众男老年", "群众男童", "群众少女",
+        "群众女青年", "群众女中年", "群众女老年", "群众女童", "网友"
+    )
+    private val crowdTwoDigits = Regex("\\d{2}$")
+
+    /** 取分类基名：群众女青年甲 / 群众女青年01 / 群众女青年 → 群众女青年；非该族返回 ""。 */
+    fun crowdBaseOf(name: String): String {
+        val n = name.trim()
+        if (n.isEmpty()) return ""
+        val base = when {
+            crowdTwoDigits.containsMatchIn(n) -> n.dropLast(2)
+            n.length > 1 && CROWD_TIANGAN.indexOf(n.last()) >= 0 -> n.dropLast(1)
+            else -> n
+        }
+        return if (base in CROWD_BASES) base else ""
+    }
+
+    /** 天干/地支/裸名/旧两位数字 → 槽位号（1..CROWD_SLOT_MAX）。裸名=1 → 甲。 */
+    fun crowdSlotIndex(rawName: String): Int {
+        val n = rawName.trim()
+        val base = crowdBaseOf(n)
+        if (base.isEmpty()) return 0
+        if (crowdTwoDigits.containsMatchIn(n)) {
+            val v = n.takeLast(2).toIntOrNull() ?: return 1
+            return if (v >= 1) ((v - 1) % CROWD_SLOT_MAX) + 1 else 1
+        }
+        if (n.length > base.length) {
+            val ti = CROWD_TIANGAN.indexOf(n.last())
+            if (ti >= 0) return (ti % CROWD_SLOT_MAX) + 1
+        }
+        return 1
+    }
+
+    /** 分类基名 + 槽位 → 正式卡名（槽位只取 CROWD_TIANGAN 前 CROWD_SLOT_MAX 个，绝不越界）。 */
+    fun crowdSlotName(base: String, slot: Int): String {
+        if (base.isEmpty()) return ""
+        var s = if (slot >= 1) slot else 1
+        s = ((s - 1) % CROWD_SLOT_MAX) + 1
+        return base + CROWD_TIANGAN[s - 1]
+    }
+
+    /**
+     * 标注显示用的名字：群众/网友族归一成「分类+槽位」，其它名字原样返回。
+     *
+     * 走过的例子：群众女青年→群众女青年甲；群众女青年戊→群众女青年甲（戊=槽5，回卷到槽1）；
+     * 群众女青年乙→群众女青年乙（不动）；张三/洛克乌德先生→原样。
+     */
+    fun crowdDisplayName(rawName: String): String {
+        val base = crowdBaseOf(rawName)
+        if (base.isEmpty()) return rawName
+        val unified = crowdSlotName(base, crowdSlotIndex(rawName))
+        return if (unified.isEmpty()) rawName else unified
+    }
+
     data class RoleInfo(
         val seq: Int,
         var name: String,
@@ -759,7 +830,10 @@ object DialogRoleManager {
 
                         // 不限字数：名字多长就显示多长（11-20 用户令，原 take(5) 会把
                         // 「洛克乌德先生」截成「洛克乌德先」）。宽度实时测量，点击区域随之变宽。
-                        val label = role.name
+                        // 12-08：显示层再套一层群众归一（裸名→甲、戊→甲），与 UTTS 的
+                        // 【群众归一】同判据，让阅读页和朗读日志显示同一个名字。
+                        // fullName 仍保留缓存原值，点选改名读写的也是原值。
+                        val label = crowdDisplayName(role.name)
                         val paint = annotationPaint
                         paint.textSize = ChapterProvider.contentPaint.textSize * 0.55f
                         val labelWidth = paint.measureText(label)

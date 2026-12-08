@@ -453,7 +453,9 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
                                 synchronized(textLine.roleAnnotations) {
                                     val idx = textLine.roleAnnotations.indexOf(anno)
                                     if (idx >= 0) {
-                                        val label = newName // 不限字数，与 DialogRoleManager 口径一致
+                                        // 不限字数；12-08 起与 attachAnnotations 同口径，
+                                        // 显示层套群众归一（改名后立即看到的就是归一后的形态）
+                                        val label = DialogRoleManager.crowdDisplayName(newName)
                                         val paint = DialogRoleManager.annotationPaint
                                         paint.textSize = ChapterProvider.contentPaint.textSize * 0.55f
                                         val labelWidth = paint.measureText(label)
