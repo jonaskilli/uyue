@@ -133,23 +133,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          *
          * 保留的只有一条**保险丝**：25 秒。它防的是 UTTS 进程崩了/被系统杀了/被冻结
          * 之后**永远不回话**——那种情况没有超时就永久挂住。正常永远不触发
-         * （UTTS 侧最坏 10+10+10 秒内必回，且它到点会回空音频）。
+         * （UTTS 侧单段硬上限最多 35 秒必回结果，到点回空音频，那也算「已回话」）。
          */
         private val EXTERNAL_TTS_PACKAGES = setOf("com.utts.app")
 
         /**
-         * 保险丝：外置引擎从提交到回话的最长容忍（毫秒）。
+         * 保险丝：外置引擎从提交到回话的最长容忍（固定 40 秒）。
          *
-         * **必须与 UTTS 的「单段硬上限」同一条公式且更大**——那边是
-         * `3s + 150ms/字 + 5s`，夹在 [20s, 40s]（AbstractMixSynthesizer.segmentBudgetMs）。
-         * 这里同样算一遍再加 5 秒，于是：
-         *   短段：UTTS 20s ≤ 保险丝 25s
-         *   长段（132 字）：UTTS 30s ≤ 保险丝 35s
-         * 保证「U阅 判死跳过」永远发生在「UTTS 自己已经收过尾」之后，
-         * 不会出现两边各说各话、U阅 把还在兜底的段判死。
+         * **必须大于 UTTS 的「单段硬上限」**：那边 = max(0~30s, 3s+150ms/字) + 5s，
+         * 最大不超过 35 秒（AbstractMixSynthesizer.attemptBudgetMs / segmentBudgetMs）。
+         * 取固定 40 秒留 5 秒余量，且**不随任何设置漂移**——UTTS 侧不管怎么调，
+         * 这条线都恒在它之外，于是「U阅 判死跳过」永远发生在「UTTS 自己已收过尾」之后。
+         * 正常路径永远不触发（UTTS 到点会回空音频，那笔也算回了结果）。
          */
-        private fun externalInsuranceMs(textLength: Int): Long =
-            (3_000L + textLength * 150L + 5_000L + 5_000L).coerceIn(25_000L, 45_000L)
+        private const val EXTERNAL_TTS_INSURANCE_MS = 40_000L
 
         /**
          * 空音频占位的时长上限（毫秒）。
@@ -162,13 +159,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private val isExternalTtsEngine: Boolean
             get() = AppConfig.sysTtsPackageName?.let { it in EXTERNAL_TTS_PACKAGES } ?: false
 
-        /**
-         * @param textLength 本段原文长度。只有外置引擎用得到（保险丝按段长放大），
-         *   内置/HTTP 引擎的算法与段长无关，传什么都一样。
-         */
         private fun firstCallbackTimeoutMs(textLength: Int): Long {
-                // 外置引擎：交回 UTTS 自己的链路，这里只留保险丝
-                if (isExternalTtsEngine) return externalInsuranceMs(textLength)
+                // 外置引擎：交回 UTTS 自己的链路，这里只留一条固定保险丝。
+                // 形参 textLength 只有外置分支会用（历史上按段长放大），内置分支算法
+                // 与段长无关；保留同一个签名，调用点不必区分引擎。
+                if (isExternalTtsEngine) return EXTERNAL_TTS_INSURANCE_MS
                 val total = AppConfig.sysTtsSynthesizeTimeout * 1000L
                 // 80% 给看门狗；至少留 1s 给总超时兜底（用户设得极小时也不例外）
                 val cap = (total - 1_000L).coerceAtLeast(1_000L)
