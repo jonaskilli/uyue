@@ -137,8 +137,19 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
          */
         private val EXTERNAL_TTS_PACKAGES = setOf("com.utts.app")
 
-        /** 保险丝：外置引擎从提交到回话的最长容忍（毫秒）。见 [EXTERNAL_TTS_PACKAGES]。 */
-        private const val EXTERNAL_TTS_INSURANCE_MS = 25_000L
+        /**
+         * 保险丝：外置引擎从提交到回话的最长容忍（毫秒）。
+         *
+         * **必须与 UTTS 的「单段硬上限」同一条公式且更大**——那边是
+         * `3s + 150ms/字 + 5s`，夹在 [20s, 40s]（AbstractMixSynthesizer.segmentBudgetMs）。
+         * 这里同样算一遍再加 5 秒，于是：
+         *   短段：UTTS 20s ≤ 保险丝 25s
+         *   长段（132 字）：UTTS 30s ≤ 保险丝 35s
+         * 保证「U阅 判死跳过」永远发生在「UTTS 自己已经收过尾」之后，
+         * 不会出现两边各说各话、U阅 把还在兜底的段判死。
+         */
+        private fun externalInsuranceMs(textLength: Int): Long =
+            (3_000L + textLength * 150L + 5_000L + 5_000L).coerceIn(25_000L, 45_000L)
 
         /**
          * 空音频占位的时长上限（毫秒）。
@@ -151,17 +162,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private val isExternalTtsEngine: Boolean
             get() = AppConfig.sysTtsPackageName?.let { it in EXTERNAL_TTS_PACKAGES } ?: false
 
-        private val firstCallbackTimeoutMs: Long
-            get() {
+        /**
+         * @param textLength 本段原文长度。只有外置引擎用得到（保险丝按段长放大），
+         *   内置/HTTP 引擎的算法与段长无关，传什么都一样。
+         */
+        private fun firstCallbackTimeoutMs(textLength: Int): Long {
                 // 外置引擎：交回 UTTS 自己的链路，这里只留保险丝
-                if (isExternalTtsEngine) return EXTERNAL_TTS_INSURANCE_MS
+                if (isExternalTtsEngine) return externalInsuranceMs(textLength)
                 val total = AppConfig.sysTtsSynthesizeTimeout * 1000L
                 // 80% 给看门狗；至少留 1s 给总超时兜底（用户设得极小时也不例外）
                 val cap = (total - 1_000L).coerceAtLeast(1_000L)
                 // 原 8s 保底保留，但不能顶穿 cap（用户设 5s 时 8s 会比总超时还长）
                 val floor = 8_000L.coerceAtMost(cap)
                 return (total * 4 / 5).coerceIn(floor, cap)
-            }
+        }
 
         /**
          * 单个预热段的等待上限（毫秒）。
@@ -1244,7 +1258,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 try {
                     // 11-16：先等「首回调」——引擎若根本没接手，没必要陪它等满 120 秒。
                     // 判据：窗口内既无 onStart、completer 也未完成 ⇒ 引擎没反应。
-                    val firstCb = withTimeoutOrNull(firstCallbackTimeoutMs) {
+                    val firstCb = withTimeoutOrNull(firstCallbackTimeoutMs(text.length)) {
                         while (!completer.isCompleted && !startedCallbacks.contains(currentUtteranceId)) {
                             delay(100L)
                         }
@@ -1255,7 +1269,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         synthesisTargetFiles.remove(currentUtteranceId)
                         clearTTS()
                         AppLog.put(
-                            "TTS首回调超时：提交 ${firstCallbackTimeoutMs / 1000} 秒内引擎无 onStart，" +
+                            "TTS首回调超时：提交 ${firstCallbackTimeoutMs(text.length) / 1000} 秒内引擎无 onStart，" +
                                 "已清除实例待重试: $currentUtteranceId"
                         )
                         throw SynthesisFirstCallbackTimeout()
