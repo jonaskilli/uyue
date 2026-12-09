@@ -118,7 +118,15 @@ object SegMapFile {
         if (penIndex in segs.indices) {
             val a = norm(segs[penIndex].text)
             // 文本校验：卡正文空/表内文本空都算"无法校验"→ 放行（序号是权威的）
-            if (t.isEmpty() || a.isEmpty() || a == t || a.contains(t) || t.contains(a)) {
+            //
+            // ⚠️ 12-09 复核 r8：原来还放行了 `a.contains(t) || t.contains(a)`。
+            // 那是**双向包含**——表若来自上一轮切分（缓存键不含切分方案），
+            // 序号 penIndex 上的那一笔可能只是「相邻笔的片段」，包含关系照样成立
+            // ⇒ seek 到相邻笔，听感是「少念一句 / 重复一句」。
+            // 卡正文就是该笔完整正文（UTTS 写表存的是全量 text，不截断），
+            // 因此改成**归一化后完全相等**才认；不相等就落下面的兜底路径，
+            // 兜底也认不出就返回 -1（从段首念）——宁可退回段首，也不误跳到别的笔。
+            if (t.isEmpty() || a.isEmpty() || a == t) {
                 return segs[penIndex].startMs
             }
         }
