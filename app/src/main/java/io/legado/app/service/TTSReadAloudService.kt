@@ -1567,19 +1567,50 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
                 return result
             }
+            // ===== 12-10（用户定案）：外置引擎**不走慢重试** =====
+            // 用户原话：「阅读它有自己的内置引擎，咱们现在用的是外置引擎来朗读，
+            // 这边的重试呀、失败后用静音音频呀，都是用 TTS，那边的设置主要是控制
+            // 他们的内置 TTS，咱们是外置的，应该可以自己做主。」
+            //
+            // 事实核对（12-10 复核）：慢重试这段**从来没有 isExternalTtsEngine 门**，
+            // 外置引擎（UTTS）也一路走到底。而 UTTS 内部已经是
+            // 「原音色 2 次 → 兜底 1 次 → 空音频占位」完整一条链，且单段硬上限 60 秒必回结果；
+            // U阅 再原地重来（每 10 秒一轮、总预算 = 系统TTS合成超时默认 120 秒）
+            // 等于把同一份等待乘一遍，还会比 UTTS 的 60 秒更晚收场——
+            // 真机 12-09 18:42:48~18:44:57 段62 刷出 4 轮就是它（日志页显示「失败 ×4」）。
+            //
+            // 所以外置引擎在这里**只做一次终局处理**：拿到空/失败 →
+            //   · 开关「失败后跳过继续朗读」开 → 静音占位跳过（与内置引擎同一出口，行为不变）；
+            //   · 关 → 暂停朗读（与开关文案一致）。
+            // 内置/HTTP 引擎仍按原样走慢重试（它们没有 UTTS 那条内部重试链）。
+            val externalNoSlowRetry = isExternalTtsEngine
             if (!slowRetryAnnounced) {
                 slowRetryAnnounced = true
-                AppLog.put(
-                    "[阅读→引擎] 开始慢重试：快重试已耗尽，" +
-                        (if (AppConfig.ttsRetrySkipOnFail) "开关已开启 → 走静音占位跳过"
-                        else "开关已关闭 → 每 10 秒重来一轮，总预算 ${slowRetryBudgetMs / 1000} 秒") +
-                        "（第 ${index + 1} 段，文本：${text.take(20)}）"
-                )
+                if (externalNoSlowRetry) {
+                    AppLog.put(
+                        "[阅读→引擎] 外置引擎不慢重试（重试由 UTTS 内部负责）：" +
+                            (if (AppConfig.ttsRetrySkipOnFail) "走静音占位跳过"
+                            else "开关已关闭 → 暂停朗读") +
+                            "（第 ${index + 1} 段，文本：${text.take(20)}）"
+                    )
+                } else {
+                    AppLog.put(
+                        "[阅读→引擎] 开始慢重试：快重试已耗尽，" +
+                            (if (AppConfig.ttsRetrySkipOnFail) "开关已开启 → 走静音占位跳过"
+                            else "开关已关闭 → 每 10 秒重来一轮，总预算 ${slowRetryBudgetMs / 1000} 秒") +
+                            "（第 ${index + 1} 段，文本：${text.take(20)}）"
+                    )
+                }
             }
             attemptRound++
-            val overBudget = SystemClock.elapsedRealtime() >= segmentDeadline
+            val overBudget = SystemClock.elapsedRealtime() >= segmentDeadline ||
+                externalNoSlowRetry   // 外置引擎：一次就是终局，不等满预算
             if (AppConfig.ttsRetrySkipOnFail) {
-                AppLog.put("[阅读→引擎] 慢重试第 $attemptRound 轮耗尽，走静音占位跳过（第 ${index + 1} 段）")
+                AppLog.put(
+                    (if (externalNoSlowRetry) "[阅读→引擎] 外置引擎合成失败，"
+                    else "[阅读→引擎] 慢重试第 $attemptRound 轮耗尽，") +
+                        "走静音占位跳过（第 ${index + 1} 段）"
+                )
                 val fileName = silentPlaceholderName(rawText, chapterTitle, index)
                 // 12-07 独立复核：这处漏记账。开关「失败后跳过继续朗读」打开时，这里返回的
                 // 静音占位**真的会被播**、实实在在占一个段位，与上面 :1370 纯符号静音同性质。
@@ -1588,11 +1619,19 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 return getSpeakFileAsMd5(fileName)
             }
             if (overBudget) {
-                // 关开关 + 超预算：不写占位，交上层暂停朗读
-                AppLog.put(
-                    "[阅读→引擎] 慢重试第 $attemptRound 轮耗尽、已等满 ${slowRetryBudgetMs / 1000} 秒，" +
-                        "开关「失败后跳过继续朗读」已关闭 → 暂停朗读（第 ${index + 1} 段，文本：${text.take(20)}）"
-                )
+                // 关开关 + 超预算（外置引擎则为「一次失败即终局」）：不写占位，交上层暂停朗读
+                if (externalNoSlowRetry) {
+                    AppLog.put(
+                        "[阅读→引擎] 外置引擎合成失败，" +
+                            "开关「失败后跳过继续朗读」已关闭 → 暂停朗读" +
+                            "（第 ${index + 1} 段，文本：${text.take(20)}）"
+                    )
+                } else {
+                    AppLog.put(
+                        "[阅读→引擎] 慢重试第 $attemptRound 轮耗尽、已等满 ${slowRetryBudgetMs / 1000} 秒，" +
+                            "开关「失败后跳过继续朗读」已关闭 → 暂停朗读（第 ${index + 1} 段，文本：${text.take(20)}）"
+                    )
+                }
                 throw SynthesisGiveUpException(index, text)
             }
             val remainMs = (segmentDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
