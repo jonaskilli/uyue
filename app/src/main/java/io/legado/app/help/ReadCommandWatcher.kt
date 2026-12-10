@@ -89,7 +89,11 @@ object ReadCommandWatcher {
                 AppLog.putDebug("朗读命令监听启动失败: ${it.localizedMessage}")
             }
         }
-        startAliveHeartbeat()
+        // 12-11 复核修（rev-alive Q3a）：心跳**只在观察者真的起来之后**才跑。
+        // 原写法把 startAliveHeartbeat() 放在 runCatching 之外 ⇒ FileObserver 启动失败时
+        // 心跳照写、UTTS 判「U阅 活着」并画 ▶，但命令永远没人接：一个永久的假阳性，
+        // 而且 watching 不会重试（start() 只在 App.onCreate 调一次）。
+        if (watching) startAliveHeartbeat()
     }
 
     // ===== 12-11：存活心跳（UTTS 日志页据此决定卡上画不画「从本段起读」键）=====
@@ -131,15 +135,35 @@ object ReadCommandWatcher {
             put("ts", System.currentTimeMillis())
             // 空串 = 本进程还没打开过任何书 ⇒ UTTS 侧允许「按书名装载后起播」
             put("book", book)
+            // 12-11 复核修（rev-scope Q3，**这条是判据的核心**）：
+            // 命令文件 `readCommand.json` 只有**当前引擎目录**那一份会被本观察者消费，
+            // 而心跳会往两个引擎目录都写。若不带这一列，UTTS 可能读到"另一引擎目录"里的
+            // 心跳、判成能读，实际它写的命令却落在没人盯的目录 ⇒ 又回到"点了没反应"。
+            put("engine", File(EngineDataDir.baseDir()).name)   // "mingwuyan" / "mingwuyanZ"
         }.toString()
-        val d = dir
-        val target = File(d, ALIVE_FILE)
-        // tmp + rename：UTTS 可能正在读，避免读到半截 JSON（与命令文件同一套）
-        val tmp = File(d, "$ALIVE_FILE.tmp")
-        tmp.writeText(body)
-        if (!tmp.renameTo(target)) {
-            target.writeText(body)
-            tmp.delete()
+        // ===== 12-11 复核修（rev-scope Q2/Q3）：**两个引擎目录都写** =====
+        // `baseDir()` 只返回当前引擎那一个（内置 TTS 插件时是 `mingwuyanZ/`），
+        // 而 UTTS 侧按它自己「当前启用规则」的目录去读。若只写当前目录，
+        // 换引擎后两边异源、UTTS 永远读不到 ⇒ 卡上永远没有 ▶。
+        // 这里对**所有已存在的**引擎目录各写一份（不新建目录，免得造出空目录给备份流程添乱）。
+        EngineDataDir.allDirs().forEach { dirPath ->
+            writeAliveInto(File(dirPath), body)
+        }
+        // 当前目录若还不存在（极早期启动）也补写一次，保证首轮就有心跳
+        writeAliveInto(dir, body)
+    }
+
+    private fun writeAliveInto(d: File, body: String) {
+        runCatching {
+            if (!d.exists()) return
+            val target = File(d, ALIVE_FILE)
+            // tmp + rename：UTTS 可能正在读，避免读到半截 JSON（与命令文件同一套）
+            val tmp = File(d, "$ALIVE_FILE.tmp")
+            tmp.writeText(body)
+            if (!tmp.renameTo(target)) {
+                target.writeText(body)
+                tmp.delete()
+            }
         }
     }
 
