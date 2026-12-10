@@ -1632,6 +1632,35 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             "开关「失败后跳过继续朗读」已关闭 → 暂停朗读（第 ${index + 1} 段，文本：${text.take(20)}）"
                     )
                 }
+                // ===== 12-10 晚（用户实报「卡住之后就停止播放了，造成很大困扰」）=====
+                // 外置引擎的一次终局**不暂停朗读**，改为「静音占位跳过、继续往后念」。
+                //
+                // 为什么不能停：UTTS 那边只是**一段**失败（原音色→兜底→空音频，已按定案
+                // 一次判终局），下一段往往当场就成功。真机 12-10 11:27:28 就是这样：
+                // 第 68 段两句都超时→空音频，这里抛 SynthesisGiveUpException → 上层
+                // pauseReadAloud()，朗读整本停住；而 0.2 秒后用户再点播放，UTTS 对下一段
+                // 一次就合成了。代价却是用户只看到「播放停了」——U阅 侧一行界面提示都没有
+                // （全仓 AsyncTtsService/TTSReadAloudService 均无对应文案），
+                // 而 UTTS 日志页那边显示的是「获取成功」，两边观感正好相反，用户只能干等。
+                //
+                // 为什么不是纯跳过：`?: → 静音占位` 那条出口（上面 ttsRetrySkipOnFail=true
+                // 分支）会把**失败段也记成成功**，就是用户 12-08 实报的「日志上显示成功、
+                // 实际是哑的」。所以这里单独走一条「失败但继续」：本段返回**非空**
+                // （主循环照常往后推，不会重合成失败段），但**留一行段落级日志**说明是失败，
+                // 且文件不存在时 mainLoop 的 `hasSpeakFile` 兜底会自然回落到合成，不受影响。
+                // 开关仍由「失败后跳过继续朗读」控制：它关着 = 用户明确要求失败就停，
+                // 那就照旧暂停（下面这条 throw）。
+                if (externalNoSlowRetry) {
+                    val skipName = silentPlaceholderName(rawText, chapterTitle, index)
+                    AppLog.put(
+                        "[阅读→引擎] 外置引擎本段失败（UTTS 已按一次终局返回空音频），" +
+                            "不暂停朗读：本段静音跳过、继续喂下一段" +
+                            "（第 ${index + 1} 段，文本：${text.take(20)}）"
+                    )
+                    // 与 ttsRetrySkipOnFail 那条出口同一口径：静音占位确实占一个段位，要记账
+                    markSegmentPrepared(ReadBook.durChapterIndex, index)
+                    return getSpeakFileAsMd5(skipName)
+                }
                 throw SynthesisGiveUpException(index, text)
             }
             val remainMs = (segmentDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
