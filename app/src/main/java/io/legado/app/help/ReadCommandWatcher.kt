@@ -47,6 +47,12 @@ object ReadCommandWatcher {
     private const val TAG = "ReadCommandWatcher"
     private const val FILE_NAME = "readCommand.json"
 
+    /** 12-11：存活心跳文件名（UTTS 日志页读它决定是否画「从本段起读」键） */
+    private const val ALIVE_FILE = "uyueAlive.json"
+
+    /** 心跳间隔（用户 12-11 选「准一点」）：10s 一写，UTTS 侧判活 25s */
+    private const val ALIVE_INTERVAL_MS = 10_000L
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val dir: File get() = File(EngineDataDir.baseDir())
@@ -82,6 +88,58 @@ object ReadCommandWatcher {
             }.onFailure {
                 AppLog.putDebug("朗读命令监听启动失败: ${it.localizedMessage}")
             }
+        }
+        startAliveHeartbeat()
+    }
+
+    // ===== 12-11：存活心跳（UTTS 日志页据此决定卡上画不画「从本段起读」键）=====
+    //
+    // ## 为什么需要它
+    // UTTS 侧没有「U阅 进程活着」这个事实，只有 `readProgress.json` 的朗读心跳
+    //（只在播放/段切换时写）。于是「能从这里读才显示播放键、不能就显示小喇叭」
+    // 这条口径一直没法实现：U阅 空闲但活着时同样没有朗读心跳，拿它当判据会把
+    // 「没在读、正想从日志页起读」这个主用途打成试听。用户 12-11 定：加联动，
+    // 并且**做不到就干脆不显示那个播放键**。
+    //
+    // ## 为什么写「当前书」而不只写时间戳
+    // U阅 的红线是「命令书 ≠ 当前书就整条丢弃」（见 handleCommandFile 开头），
+    // 所以只有「活着 + 书对得上（或还没打开过任何书）」才真的能从本段起读。
+    // 带上书名，UTTS 就能在画键之前把这条判掉，不用等用户点了没反应才发现。
+    //
+    // ## 参数（用户 12-11 选「准一点」）
+    // 间隔 10 秒、判活 25 秒。代价对照：朗读时 readProgress 是 200ms 一写，
+    // 本心跳只有它的 1/50（约 8.6k 次写/天，100 字节级）。
+    // ⚠️ 不做「仅前台才写」：用户的用法就是「U阅 在后台 → 切到 UTTS 点键」，
+    // 只在前台写会让键在真正要用的时候消失。进程被系统冻结时心跳自然停，
+    // 而那种状态下 FileObserver 也收不到命令——两者失效同源，判死是对的。
+    private var aliveJob: kotlinx.coroutines.Job? = null
+
+    private fun startAliveHeartbeat() {
+        if (aliveJob?.isActive == true) return
+        aliveJob = scope.launch {
+            while (true) {
+                runCatching { writeAliveFile() }
+                delay(ALIVE_INTERVAL_MS)
+            }
+        }
+    }
+
+    private suspend fun writeAliveFile() {
+        // ReadBook.book 全仓只在主线程读写，这里也回主线程取一次（10 秒一次，代价可忽略）
+        val book = withContext(Dispatchers.Main) { ReadBook.book?.name }.orEmpty()
+        val body = JSONObject().apply {
+            put("ts", System.currentTimeMillis())
+            // 空串 = 本进程还没打开过任何书 ⇒ UTTS 侧允许「按书名装载后起播」
+            put("book", book)
+        }.toString()
+        val d = dir
+        val target = File(d, ALIVE_FILE)
+        // tmp + rename：UTTS 可能正在读，避免读到半截 JSON（与命令文件同一套）
+        val tmp = File(d, "$ALIVE_FILE.tmp")
+        tmp.writeText(body)
+        if (!tmp.renameTo(target)) {
+            target.writeText(body)
+            tmp.delete()
         }
     }
 
