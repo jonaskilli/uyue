@@ -1184,7 +1184,7 @@
     <string name="tts_retry_skip_on_fail">失败后跳过继续朗读</string>
     <string name="gengxin_keep_ahead">实时更新音频</string>
     <string name="gengxin_keep_ahead_summary">开启后朗读中检测到更新信号时，停止朗读并删除所有缓存音频，然后重新开始朗读（默认关闭）</string>
-    <string name="tts_retry_skip_on_fail_summary">开启后，超过最大重试次数将使用静音文件跳过并继续下一段；关闭后将暂停朗读</string>
+    <string name="tts_retry_skip_on_fail_summary">开启后，超过最大重试次数将使用静音文件跳过并继续下一段；连接 U·TTS 外置引擎且本项关闭时，单段失败仍会静音跳过（引擎整体失效时才停）。连续 3 段无有效音频会停止朗读并提示</string>
     <string name="srt_subtitle_max_chars">字幕每行最大字数</string>
     <string name="srt_subtitle_max_chars_summary">字幕每行最多显示的中文字符数，默认15字</string>
     <string name="srt_subtitle_time_offset">字幕时间偏移</string>

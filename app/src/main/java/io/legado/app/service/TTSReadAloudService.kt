@@ -1623,10 +1623,29 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             val overBudget = SystemClock.elapsedRealtime() >= segmentDeadline ||
                 externalNoSlowRetry   // 外置引擎：一次就是终局，不等满预算
             if (AppConfig.ttsRetrySkipOnFail) {
+                // ===== 12-10 晚复核（must-fix）：这条出口**也**要计入熔断 =====
+                // 复核实锤的缺口：熔断原先只加在下面 overBudget 那条，而开关「失败后跳过
+                // 继续朗读」打开时走的是**本条** return ——于是 UTTS 整体死掉时（每段都回
+                // 100ms 空音频占位），这里会一路静默跳完整章：没有熔断、没有暂停、
+                // 只有每段一行「走静音占位跳过」，用户只看到播放"在动"却全程没声。
+                // 而用户 12-10 恰恰刚把这个开关打开 ⇒ 必须补上，否则新加的熔断等于没加。
+                // 计数口径与下面 overBudget 分支完全一致：一段一次（两条出口都立即 return，
+                // 不会同一段被数两遍）。
+                silentSkipStreak++
+                if (silentSkipStreak >= SILENT_SKIP_BREAKER) {
+                    AppLog.put(
+                        "[阅读→引擎] 连续 $silentSkipStreak 段无有效音频——判定引擎整体不可用，" +
+                            "停止朗读（不是单段问题；检查 UTTS 是否还活着）" +
+                            "（第 ${index + 1} 段）"
+                    )
+                    silentSkipStreak = 0
+                    throw SynthesisGiveUpException(index, text)
+                }
                 AppLog.put(
                     (if (externalNoSlowRetry) "[阅读→引擎] 外置引擎合成失败，"
                     else "[阅读→引擎] 慢重试第 $attemptRound 轮耗尽，") +
-                        "走静音占位跳过（第 ${index + 1} 段）"
+                        "走静音占位跳过（已连续跳过 $silentSkipStreak/$SILENT_SKIP_BREAKER 段，" +
+                        "第 ${index + 1} 段）"
                 )
                 val fileName = silentPlaceholderName(rawText, chapterTitle, index)
                 // 12-07 独立复核：这处漏记账。开关「失败后跳过继续朗读」打开时，这里返回的
