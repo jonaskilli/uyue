@@ -12,11 +12,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import splitties.init.appCtx
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * UTTS「日志栏喇叭」的 **U阅 侧接收端**（11-20 新增）。
@@ -49,6 +51,17 @@ object ReadCommandWatcher {
 
     /** 12-11：存活心跳文件名（UTTS 日志页读它决定是否画「从本段起读」键） */
     private const val ALIVE_FILE = "uyueAlive.json"
+
+    /**
+     * 12-11：命令**回执**文件名（U阅 → UTTS）。点 ▶ 之后 UTTS 靠它给用户一句人话。
+     *
+     * 用户 12-11 定：回执不要做成错误码表，只要两态——
+     *   · 起读成功 → 安静（UTTS 什么都不弹）；
+     *   · 没执行   → 一句话 + 「U阅 现在打开的是哪本书」，让人知道下一步该干什么。
+     * 所以字段只有 `seq / ok / book`，章节找不到、排版超时、定位失败这些内部差异
+     * 仍只进 AppLog，不透给界面。
+     */
+    private const val RESULT_FILE = "readCommandResult.json"
 
     /** 心跳间隔（用户 12-11 选「准一点」）：10s 一写，UTTS 侧判活 25s */
     private const val ALIVE_INTERVAL_MS = 10_000L
@@ -167,6 +180,37 @@ object ReadCommandWatcher {
         }
     }
 
+    /**
+     * 12-11：写命令回执（见 [RESULT_FILE]）。
+     *
+     * 调用点只有两类：命令**开始播放**之后（ok=true），以及任何早退/异常（ok=false）。
+     * `book` 取**本进程当前打开的书**（空串=没开书）——UTTS 用它说
+     * 「U阅 现在打开的是《X》，没能从这本起读」，这正是 06:17:40 那次
+     * 「书不匹配，丢弃」在用户侧完全静默的那条路。
+     *
+     * 与心跳同一套写盘方式（tmp+rename，避免 UTTS 读到半截 JSON）；失败静默，
+     * 回执只是辅助反馈，绝不能影响朗读本身。
+     */
+    private fun writeResult(seq: Long, ok: Boolean) {
+        runCatching {
+            val d = dir
+            if (!d.exists()) return
+            val body = JSONObject().apply {
+                put("seq", seq)
+                put("ok", ok)
+                put("book", ReadBook.book?.name.orEmpty())
+                put("at", System.currentTimeMillis())
+            }.toString()
+            val target = File(d, RESULT_FILE)
+            val tmp = File(d, "$RESULT_FILE.tmp")
+            tmp.writeText(body)
+            if (!tmp.renameTo(target)) {
+                target.writeText(body)
+                tmp.delete()
+            }
+        }
+    }
+
     private fun handleCommandFile() {
         val f = File(dir, FILE_NAME)
         if (!f.exists()) return
@@ -195,6 +239,7 @@ object ReadCommandWatcher {
 
         if (book.isBlank() || chapterTitle.isBlank() || segIndex < 0) {
             AppLog.putDebug("朗读命令参数不全，丢弃: book=$book ch=$chapterTitle seg=$segIndex")
+            writeResult(seq, false)
             return
         }
 
@@ -207,10 +252,20 @@ object ReadCommandWatcher {
         val currentBook = ReadBook.book?.name
         if (currentBook != null && currentBook != book) {
             AppLog.putDebug("朗读命令书不匹配，丢弃: 命令=$book 当前=$currentBook")
+            writeResult(seq, false)
             return
         }
 
         scope.launch {
+            // 12-11：命令回执。挂在**协程完成**上而不是每个出口各写一次——
+            // 下面有 4 条 `return@launch` 早退路径（书架找不到、章节找不到、
+            // 当前章还没排版、段落定位失败），
+            // 逐条加写盘既容易漏、又会随以后新增分支继续漏；完成回调一处兜住。
+            // 成功由 started 标出（只有真的调了 ReadAloud.play 才置 true）。
+            val started = AtomicBoolean(false)
+            kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion {
+                writeResult(seq, started.get())
+            }
             runCatching {
                 // ===== 12-09（阅读未开也能起播）：按书名把书装进 ReadBook =====
                 // 只在本进程从未打开过任何书时走到。取同名书里最近阅读的那本
@@ -342,6 +397,7 @@ object ReadCommandWatcher {
                         startAtMs = startAtMs,
                     )
                 }
+                started.set(true)
                 AppLog.putDebug(
                     "朗读命令已执行: $book / $chapterTitle seg=$segIndex " +
                         "page=$pageIndex startPos=$startPos single=$singleParagraph startAtMs=$startAtMs"
