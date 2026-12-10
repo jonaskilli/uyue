@@ -155,6 +155,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private const val EXTERNAL_TTS_INSURANCE_MS = 65_000L
 
         /**
+         * 12-10 晚：外置引擎「静默跳过」的连续段数上限。
+         *
+         * 单段失败跳过是为了不让一段拖死整本（用户 12-10 实报「卡住后停止播放」）；
+         * 但引擎整体死掉时每段都会失败，一路跳完整章 = 用户听不到声、界面也无提示，
+         * 比停住更难发现。连续 3 段（约 1 分钟内毫无声音）就判定整体不可用，停手。
+         */
+        private const val SILENT_SKIP_BREAKER = 3
+
+        /**
          * 空音频占位的时长上限（毫秒）。
          * UTTS 侧「超重试后处理＝仅生成空音频」塞的是 100 毫秒静音；真正的短段
          * （「是的。」）也有 0.6~1.5 秒，400 毫秒在两者中间，判据不会打架。
@@ -275,6 +284,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 判据：进入 doSynthesizeText 时记下代次，等待回调为空时若代次已变
      * → 抛 CancellationException 走取消分支（不重试、不占位、不重建引擎）。
      */
+    /** 连续静默跳过的段数（成功合成一段即清零）。见 [SILENT_SKIP_BREAKER]。 */
+    @Volatile
+    private var silentSkipStreak = 0
+
     @Volatile
     private var abortGeneration = 0
 
@@ -1402,6 +1415,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 return null
             }
 
+            // 12-10 晚：真拿到有效音频 ⇒ 连续静默跳过计数清零（熔断只认「一路上都没声」）
+            if (synthesizedFile != null && isValidAudioFile(synthesizedFile)) {
+                silentSkipStreak = 0
+            }
             return if (synthesizedFile != null && isValidAudioFile(synthesizedFile)) {
                 if (synthesizedFile.renameTo(cacheFile)) {
                     // 12-06：落盘那一刻的 (章序, 段号) 才权威——事后再按段表重算
@@ -1621,9 +1638,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             if (overBudget) {
                 // 关开关 + 超预算（外置引擎则为「一次失败即终局」）：不写占位，交上层暂停朗读
                 if (externalNoSlowRetry) {
+                    // 12-10 晚复核修：原来这里写「→ 暂停朗读」，但下面外置引擎分支**并不暂停**
+                    // （改为静音跳过继续念）。同一段先写「暂停」再写「不暂停继续」，日志自相矛盾。
                     AppLog.put(
-                        "[阅读→引擎] 外置引擎合成失败，" +
-                            "开关「失败后跳过继续朗读」已关闭 → 暂停朗读" +
+                        "[阅读→引擎] 外置引擎合成失败（一次终局）：" +
+                            "本段静音跳过、继续朗读" +
                             "（第 ${index + 1} 段，文本：${text.take(20)}）"
                     )
                 } else {
@@ -1651,11 +1670,26 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 开关仍由「失败后跳过继续朗读」控制：它关着 = 用户明确要求失败就停，
                 // 那就照旧暂停（下面这条 throw）。
                 if (externalNoSlowRetry) {
+                    // ===== 12-10 晚复核修（must-fix）：静默跳过要**有熔断** =====
+                    // 复核指出：单段失败继续念是对的，但若引擎整体死了（每段都失败），
+                    // 这段代码会一路静默跳完整章——用户听不到声音、界面也没有任何提示，
+                    // 比「停住」更难察觉。所以连续静默跳过达阈值就停手并留可见日志。
+                    silentSkipStreak++
+                    if (silentSkipStreak >= SILENT_SKIP_BREAKER) {
+                        AppLog.put(
+                            "[阅读→引擎] 连续 $silentSkipStreak 段合成失败——判定引擎整体不可用，" +
+                                "停止朗读（不是单段问题；检查 UTTS 是否还活着）" +
+                                "（第 ${index + 1} 段）"
+                        )
+                        silentSkipStreak = 0
+                        throw SynthesisGiveUpException(index, text)
+                    }
                     val skipName = silentPlaceholderName(rawText, chapterTitle, index)
                     AppLog.put(
                         "[阅读→引擎] 外置引擎本段失败（UTTS 已按一次终局返回空音频），" +
-                            "不暂停朗读：本段静音跳过、继续喂下一段" +
-                            "（第 ${index + 1} 段，文本：${text.take(20)}）"
+                            "本段静音跳过、继续朗读" +
+                            "（已连续跳过 $silentSkipStreak/$SILENT_SKIP_BREAKER 段，" +
+                            "第 ${index + 1} 段，文本：${text.take(20)}）"
                     )
                     // 与 ttsRetrySkipOnFail 那条出口同一口径：静音占位确实占一个段位，要记账
                     markSegmentPrepared(ReadBook.durChapterIndex, index)
