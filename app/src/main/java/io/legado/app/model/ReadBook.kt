@@ -1203,8 +1203,24 @@ object ReadBook : CoroutineScope by MainScope() {
                     }
                 }
                 book.update()
-                // 保存 TTS 文本 JSON（变化时自动写入）
-                saveTtsTextJson()
+                // ===== 12-12（用户实报「连正常打开书源小说都成问题」的根因）=====
+                // 这里**绝不能**同步调 saveTtsTextJson()。
+                // 本块跑在 executor 上，而 executor = globalExecutor =
+                //   Executors.newSingleThreadExecutor()   ← **全局只有一条线程**
+                // 同一条线程还被 LogUtils（写日志）和 AsyncFileHandler（异步文件 IO）共用。
+                // saveTtsTextJson 要「读 5 章正文 → ContentProcessor 净化 → 9 条正则 → 写盘」，
+                // 耗时可达数秒；一占就是整条单线程被堵死：
+                //   · 日志写不出去（12-12 05:23:30 后 2 分钟无任何新日志，实证）
+                //   · 章节加载/书源请求排不上队 ⇒ **小说打不开**
+                //   · 主线程仍报 Dispatchers.Main timed out 5000ms（05:22:10/11 实证）
+                // 12-11 那版只把 contentLoadFinish 挪到了 IO，漏了这条更热的路径
+                // （每次翻页/加载章节都会走 saveRead）。当时的「剩余主线程调用点 = 0」
+                // 只查了「是否在主线程」，没查「是否占用全局单线程池」——这就是漏判点。
+                // 改用 downloadScope（独立 IO 调度器）派发，不占 globalExecutor。
+                downloadScope.launch {
+                    kotlin.runCatching { saveTtsTextJson() }
+                        .onFailure { AppLog.put("saveRead 后刷新朗读JSON失败 ${it.localizedMessage}", it) }
+                }
             }.onFailure {
                 AppLog.put("保存书籍阅读进度信息出错\n$it", it)
             }
