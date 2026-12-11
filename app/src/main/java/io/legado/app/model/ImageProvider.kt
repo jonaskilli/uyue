@@ -129,6 +129,15 @@ object ImageProvider {
     ): File {
         return withContext(IO) {
             val vFile = BookHelp.getImage(book, src)
+            // ===== 12-12：`idata:` 短引用——正文里已抽离到缓存文件的 data URI 图片 =====
+            // BookHelp.saveContent 会把正文内嵌的 base64 图解码存盘，正文只留
+            // `idata:<md5>.<后缀>`（约 30 字节，原 base64 约 13KB/张，单章 27 张）。
+            // 这里直接按 md5 拼回真实缓存文件路径，命中就返回，**不走网络、不重试**。
+            // 文件缺失时返回该路径（后续 getImageSize/getImage 会走空图占位，不抛异常）。
+            if (src.startsWith("idata:", ignoreCase = true)) {
+                val name = src.substring(6)
+                return@withContext BookHelp.getImageFileByCacheName(book, name)
+            }
             if (!BookHelp.isImageExist(book, src)) {
                 // ===== 12-12：内嵌 data URI 图片（段评气泡底图等）就地解码落盘 =====
                 // 用户实报「魔丸书源开了段评就加载不出正文（等 30s+），关掉段评立刻正常」。

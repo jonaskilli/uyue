@@ -2,6 +2,7 @@ package io.legado.app.help.book
 
 import android.graphics.BitmapFactory
 import android.os.ParcelFileDescriptor
+import android.util.Base64
 import androidx.documentfile.provider.DocumentFile
 import com.script.rhino.runScriptWithContext
 import io.legado.app.constant.AppLog
@@ -255,14 +256,100 @@ object BookHelp {
         content: String
     ) {
         try {
+            // ===== 12-12（用户实报「魔丸书源开段评后正文 40 秒出不来」）=====
+            // 把正文里内嵌的 data URI 图片**抽出来单独存盘**，正文只留短引用。
+            // 实测《强占男配》第84章：385KB 里 362KB 是 27 张 base64 SVG（纯正文仅 24KB）。
+            // 这些 base64 会让后续 cleanContentForTts 的 20+ 条正则每条都多扫 360KB，
+            // 而 saveTtsTextJson 要一次处理 5 章 ⇒ IO 线程被占满数十秒。
+            // 抽离后正文回到正常体积，正则成本按体积线性下降（约快 15 倍）。
+            // 图片本身不受影响：显示时仍按 src 找缓存文件（见 inlineDataUriToCache）。
+            val compactContent = inlineDataUriToCache(book, content)
             // 网络正文覆盖缓存：文件被整体覆盖，末尾的「已处理」标记随之消失，
             // 这一章自动回到未处理状态，无需再维护独立的记录文件
-            saveText(book, bookChapter, content)
+            saveText(book, bookChapter, compactContent)
             //saveImages(bookSource, book, bookChapter, content)
             postEvent(EventBus.SAVE_CONTENT, Pair(book, bookChapter))
         } catch (e: Exception) {
             e.printStackTrace()
             AppLog.put("保存正文失败 ${book.name} ${bookChapter.title}", e)
+        }
+    }
+
+    /**
+     * 12-12：把正文里内嵌的 `data:` 图片抽成独立缓存文件，正文只保留**极短的引用**。
+     *
+     * 为什么需要：书源（实测魔丸）会把段评气泡的 SVG 以 base64 内嵌进正文 HTML，
+     * 单章 27 张、共 362KB。而 `ReadBook.cleanContentForTts` 有 20+ 条正则要逐条扫全文，
+     * `saveTtsTextJson` 又要一次处理 5 章 ⇒ IO 线程 CPU 打满数十秒，正文迟迟不显示。
+     *
+     * 做法（不动显示链路）：
+     * 1. 扫 `src="data:...”`（含被中文标点污染的形态 与 末尾 JSON 展示参数）
+     * 2. 解码后按**原始 src 的 MD5** 存进图片缓存目录——与 `getImage(book, src)`
+     *    算出的文件名**完全一致**，所以显示时照样能命中，不需要改任何读取代码
+     * 3. 正文里的 src 替换成 `idata:<md5>.<后缀>` 这种短引用（约 30 字节，vs 原来 13KB）
+     *
+     * 读取侧兼容：`ImageProvider.cacheImage` 见 `idata:` 前缀会直接返回对应缓存文件，
+     * 不会再把它当网络地址或 base64 处理。若文件意外缺失，回退为空图占位（不抛异常、不重试）。
+     *
+     * 幂等：已转换过的正文不含 `data:`，再跑一次原样返回。
+     */
+    private fun inlineDataUriToCache(book: Book, content: String): String {
+        if (content.indexOf("data:", ignoreCase = true) < 0) return content
+        return try {
+            var changed = false
+            val sb = StringBuilder(content.length)
+            var last = 0
+            // 只匹配 src="..." 内部的 data URI，保留 img 标签结构与 click 等参数不动
+            val m = Regex("(?i)src\\s*=\\s*\"(data[^\"]*)\"").findAll(content)
+            for (match in m) {
+                val rawSrc = match.groups[1]?.value ?: continue
+                val file = getImage(book, rawSrc)
+                val bytes = decodeInlineDataUri(rawSrc) ?: continue
+                FileUtils.createFileIfNotExist(file.absolutePath).writeBytes(bytes)
+                val shortSrc = "idata:${MD5Utils.md5Encode16(rawSrc)}.${getImageSuffix(rawSrc)}"
+                sb.append(content, last, match.range.first)
+                sb.append("src=\"").append(shortSrc).append('"')
+                last = match.range.last + 1
+                changed = true
+            }
+            if (!changed) content else {
+                sb.append(content, last, content.length)
+                sb.toString()
+            }
+        } catch (e: Exception) {
+            // 转换失败就用原文：宁可慢，不能丢正文
+            AppLog.putDebug("inlineDataUriToCache 失败(${book.name}) ${e.localizedMessage}")
+            content
+        }
+    }
+
+    /**
+     * 12-12：把 data URI 解成字节。不是 data URI 或解不出来返回 null。
+     *
+     * ⚠️ 两种污染都要处理（真机 od 验字节 + 日志实锤）：
+     * 1. **全角标点**：书源给的是 `data：“image/svg+xml;base64,...`
+     *    冒号 U+FF1A、引号 U+201C。
+     * 2. **末尾 JSON 展示参数**：`...,{"style":"text"}`，分隔符同
+     *    `AnalyzeUrl.paramPattern = \s*,\s*(?=\{)`。不剥掉会被当 base64 一起解
+     *    ⇒ 字节非法 ⇒ SvgUtils 报 Unsupported image type。
+     */
+    private fun decodeInlineDataUri(raw: String): ByteArray? {
+        return try {
+            var s = raw
+                .replace('\uFF1A', ':')
+                .filter { it != '\u201C' && it != '\u201D' && it != '"' && it != '\'' }
+                .trim()
+            val paramMatch = Regex("\\s*,\\s*(?=\\{)").find(s)
+            if (paramMatch != null) s = s.substring(0, paramMatch.range.first).trim()
+            if (!s.startsWith("data:", ignoreCase = true)) return null
+            val commaIdx = s.indexOf(',')
+            if (commaIdx < 0) return null
+            if (!s.substring(0, commaIdx).contains("base64", ignoreCase = true)) return null
+            val payload = s.substring(commaIdx + 1)
+            if (payload.isBlank()) return null
+            Base64.decode(payload, Base64.DEFAULT)
+        } catch (e: Exception) {
+            null
         }
     }
 
@@ -389,6 +476,22 @@ object BookHelp {
             book.getFolderName(),
             cacheImageFolderName,
             "${MD5Utils.md5Encode16(src)}.${getImageSuffix(src)}"
+        )
+    }
+
+    /**
+     * 12-12：按已算好的缓存文件名直接取图片文件（配合正文里的 `idata:<md5>.<后缀>` 短引用）。
+     *
+     * 为什么不复用 [getImage]：短引用里已经是最终文件名，再 md5 一次会算错。
+     * 文件名由 [inlineDataUriToCache] 用**原始 data URI** 的 md5 生成，
+     * 与 [getImage] 对同一 src 算出的结果完全一致 ⇒ 新旧路径指向同一个文件。
+     */
+    fun getImageFileByCacheName(book: Book, cacheName: String): File {
+        return downloadDir.getFile(
+            cacheFolderName,
+            book.getFolderName(),
+            cacheImageFolderName,
+            cacheName
         )
     }
 
@@ -574,6 +677,20 @@ object BookHelp {
             val string = file.readText()
             if (string.isEmpty()) {
                 return null
+            }
+            // ===== 12-12：兼容已落盘的旧格式章节 =====
+            // 旧版本正文把 data URI 图片整段内嵌着（实测单章 385KB，其中 362KB 是 27 张
+            // base64 SVG）。这类文件是**转换上线前**写进去的，若不处理，
+            // 一次 readText 之后仍会把 385KB 交给 cleanContentForTts 的 20+ 条正则逐条扫，
+            // 5 章一起跑照样卡数十秒。
+            // 这里就地转换并**回写覆盖一次**（幂等：转完正文不再含 data:，下次直接跳过），
+            // 代价只有每章一次，之后永远走快路径。
+            if (string.contains("data:", ignoreCase = true) && string.contains("<img", ignoreCase = true)) {
+                val compact = inlineDataUriToCache(book, string)
+                if (compact.length != string.length) {
+                    kotlin.runCatching { file.writeText(compact) }
+                    return compact
+                }
             }
             return string
         }
