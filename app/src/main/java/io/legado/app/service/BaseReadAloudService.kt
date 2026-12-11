@@ -112,6 +112,19 @@ abstract class BaseReadAloudService : BaseService(),
         var isRun = false
             private set
 
+        /** 12-11：**正在朗读的那本书的 bookUrl**（与 [readAloudBookName] 同一次赋值）。
+         *
+         * 为什么要它：`data.json` 是**全 App 共享单文件**，朗读规则每段都读它判「当前书」。
+         * 正在朗读 A 时打开 B，B 的初始化也会调 `ReadBook.saveTtsTextJson` → 把 data.json
+         * 写成 B 的正文，规则读到瞬态书名就误判换书。12-11 10:20:37 实锤：
+         * U阅 连续三行「保存 TTS JSON 成功: 拉群掉马后」，同期还在朗读阴湿痴女，
+         * 8 秒后规则报「正文属阴湿痴女、主表属拉群掉马后」并拒写角色表。
+         * 有了它，`saveTtsTextJson` 就能拒绝「为另一本书覆盖 data.json」。
+         * 空串＝没有在朗读（或书身份未知），此时一律放行，行为与旧版一致。 */
+        @JvmStatic
+        var readAloudBookUrl: String = ""
+            private set
+
         /** 朗读运行状态流，供书架等界面观察以实时刷新耳机/停止按钮状态 */
         @JvmStatic
         val isRunFlow = MutableStateFlow(false)
@@ -2059,6 +2072,8 @@ abstract class BaseReadAloudService : BaseService(),
         isRun = false
         isRunFlow.value = false
         pause = true
+        // 12-11：服务销毁即没有「正在朗读的书」，避免落地写入被一条过期记录挡掉
+        readAloudBookUrl = ""
         // 服务销毁：关闭 BGM 门闸并取消预分析，防止销毁后残留异步任务播放 BGM
         BgmManager.setReadAloudPlaying(false)
         bgmAnalysisJob?.cancel()
@@ -2173,6 +2188,8 @@ abstract class BaseReadAloudService : BaseService(),
                 val b = ReadBook.book
                 if (b != null && b.bookUrl == textChapter.chapter.bookUrl) b.name else ""
             }.getOrDefault("")
+            // 12-11：同一次快照记下「正在朗读哪本书」（供 ReadBook.saveTtsTextJson 判定）
+            readAloudBookUrl = runCatching { textChapter.chapter.bookUrl }.getOrDefault("")
             // 11-14 修「从第五章第 7 页点朗读，却从第 5 页开头念」（真机 01:41:03 实锤）：
             // 用户看到的页数是 UI 的 durPageIndex，而换算段落用的是 textChapter.pages，
             // 两者可能不同步——排版还没排到第 7 页时 pages 只有 5 页，而

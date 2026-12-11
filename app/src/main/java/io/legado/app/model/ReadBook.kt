@@ -1194,6 +1194,19 @@ object ReadBook : CoroutineScope by MainScope() {
      */
     fun saveTtsTextJson(force: Boolean = false) {
         val book = book ?: return
+        // ===== 12-11（串书根治：U阅 侧那一半）=====
+        // data.json 是全 App 共享单文件，朗读规则每段都读它判「当前书」。
+        // 正在朗读 A 时**打开 B**，B 的初始化也会走到这里 → 把 data.json 写成 B 的正文，
+        // 规则读到瞬态书名就误判「换书」。12-11 10:20:37 实锤：三行
+        //「保存 TTS JSON 成功: 拉群掉马后」，同期还在朗读阴湿痴女，8 秒后规则报
+        //「当前正文属于阴湿痴女，但主表归属仍是拉群掉马后」并拒写角色表。
+        // 规则 v1.7.83 起书名已随请求带来，不再依赖 data.json；但 data.json 还要给
+        // 正在朗读的那本书提供「上文/语料」，所以**朗读别的书时绝不覆盖**。
+        val aloudUrl = BaseReadAloudService.readAloudBookUrl
+        if (aloudUrl.isNotEmpty() && aloudUrl != book.bookUrl) {
+            AppLog.putDebug("跳过写 data.json：正在朗读另一本书（$aloudUrl），本次=$book.name")
+            return
+        }
         val bookName = book.name
         val chapterIndex = durChapterIndex
         val fixQuote = book.getFixQuote()
