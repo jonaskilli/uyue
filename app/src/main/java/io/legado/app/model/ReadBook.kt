@@ -98,6 +98,17 @@ object ReadBook : CoroutineScope by MainScope() {
     private var lastSavedFixQuote: Boolean? = null
     private var lastSavedReSegment: Boolean? = null
 
+    /**
+     * 12-12：data.json 写入专用锁（复核建议）。
+     * 为什么不用 @Synchronized（锁 ReadBook 单例）：
+     * saveTtsTextJson 现在跑在 IO 上，持锁可达数秒（读 5 章正文 + 正则 + 写盘）；
+     * 而 ReadBook 上另有 addLoading / removeLoading / contentLoadFinish / upToc
+     * 四个 @Synchronized，其中 contentLoadFinish 是**每章加载必经**——若共用一把锁，
+     * 新章排版/显示会被推迟到落盘结束（正是「反复换书」时最容易撞见的时序回归）。
+     * 这里只串「data.json 的读-改-写」，不占单例监视器，两件事互不牵连。
+     */
+    private val dataJsonLock = Any()
+
     /* 跳转进度前进度记录 */
     var lastBookProgress: BookProgress? = null
 
@@ -1206,8 +1217,14 @@ object ReadBook : CoroutineScope by MainScope() {
      * 不失效的话切章、保存进度等处的无 force 调用会直接 return，data.json 一直停在旧文本。
      */
     fun invalidateTtsTextJson() {
-        lastSavedBookName = ""
-        lastSavedChapterIndex = -1
+        // 12-12 复核建议：写者已换成 IO 线程（saveTtsTextJson 在 IO 上更新同一批
+        // lastSaved* 字段），这里若不同锁，读写之间没有 happens-before ⇒ 可能读到
+        // 旧值、把「该重写」判成「不用重写」，回潮 12-11 修过的「data.json 停在旧内容」。
+        // 代价为零（这把锁只串 data.json 相关操作），故一并纳入。
+        synchronized(dataJsonLock) {
+            lastSavedBookName = ""
+            lastSavedChapterIndex = -1
+        }
     }
 
     /**
@@ -1219,15 +1236,24 @@ object ReadBook : CoroutineScope by MainScope() {
      *   但节流已被记录，导致后续章节补齐后也不会重写。
      *   开始朗读等需要确保数据完整的场景应传 true。
      *
-     * ⚠️ 12-12：本函数原先靠「只在主线程调用」天然串行；改到 IO 后（见
-     * contentLoadFinish / 两个 nextChapter 的注释）会有多条 IO 线程并发进来，
-     * 而它内部是「读章节 → 写文件 → 更新 lastSaved* 节流变量」的复合操作，
-     * 并发会互相覆盖节流变量、甚至交错写坏 data.json。故加 @Synchronized
-     * 把整段串起来——与 addLoading / contentLoadFinish 的既有做法一致。
+     * ⚠️ 12-12：本函数是「读章节 → 写文件 → 更新 lastSaved* 节流变量」的复合操作，
+     * 而它的调用者本来就不止一个线程——改前就已有 ReadBook.executor 单线程
+     * （saveRead:1196）、Dispatchers.Default（AiChapterFixService:683）、
+     * 以及 newReadAloud 所在的 Dispatchers.IO（BaseReadAloudService:2141）三路并发；
+     * 本次又把 contentLoadFinish 那一路从主线程挪到 IO，并发面进一步扩大。
+     * 并发会互相覆盖节流变量、甚至交错写坏 data.json。
+     * 故用专用锁 [dataJsonLock] 把整段串起来（**不用** @Synchronized：那会锁住
+     * ReadBook 单例，把每章必经的 contentLoadFinish 也拖住，见该字段的注释）。
      * 代价：IO 线程可能排队等待，但主线程再也不参与，界面不受影响。
      */
-    @Synchronized
     fun saveTtsTextJson(force: Boolean = false) {
+        synchronized(dataJsonLock) {
+            saveTtsTextJsonLocked(force)
+        }
+    }
+
+    /** [saveTtsTextJson] 的实际实现，只允许在持有 [dataJsonLock] 时调用。 */
+    private fun saveTtsTextJsonLocked(force: Boolean) {
         val book = book ?: return
         // ===== 12-11（串书根治：U阅 侧那一半）=====
         // data.json 是全 App 共享单文件，朗读规则每段都读它判「当前书」。
