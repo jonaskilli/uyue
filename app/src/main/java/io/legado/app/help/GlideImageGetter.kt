@@ -54,11 +54,25 @@ class GlideImageGetter(
         textView.width - textView.paddingLeft - textView.paddingRight - 8.dpToPx() //8是为了文字对齐额外的右边距
     }
 
-    override fun getDrawable(source: String?): Drawable {
+    override fun getDrawable(rawSource: String?): Drawable {
         val context = contextRef.get()
-        if (context == null || source.isNullOrBlank()) {
+        if (context == null || rawSource.isNullOrBlank()) {
             return emptyDrawable
         }
+        // ===== 12-12：归一化被中文标点污染的 data URI（**目的：让段评图能正常显示**）=====
+        // 实测（《拉群掉马后》第3章，od 验字节）书源返回的内嵌段评图是：
+        //   data：“image/svg+xml;base64,PHN2Zy...
+        // 冒号是中文 U+FF1A、引号是中文 U+201C。
+        // 而下面本来就有 `startsWith("data:image/svg")` 的解码分支——只因为这两个
+        // 中文标点，判断失败，图片被当成普通网络 URL 交给 Glide，最终解析失败显示空图。
+        // ⇒ **只清标点、不动任何逻辑**：清完以后它就能走进原有的 SVG 解码分支正常渲染。
+        // （这与「关掉图片显示」完全是两回事：关掉是不画图；这里是修好让图能画出来。）
+        // ⚠️ 引号必须**整串删除**而不是 trim 首尾：实测串是 `data：“image…`，
+        //    引号夹在 `data:` 与 `image` **中间**，trim 首尾对它无效（沙盒 4/4 验证）。
+        val source = rawSource
+            .replace('\uFF1A', ':')   // 中文冒号 → 英文冒号
+            .filter { it != '\u201C' && it != '\u201D' && it != '"' && it != '\'' }
+            .trim()
         var style: Map<String, String>? = null
         if (source.startsWith("data:image/svg")) {
             var data:String? = null

@@ -315,6 +315,35 @@ object BookHelp {
         src: String,
         chapter: BookChapter? = null
     ) {
+        // ===== 12-12（用户实报「魔丸书源加载不出来、其他书源正常」）=====
+        // 根因：章节正文里的**段评/内嵌 SVG 图片**（data URI）被当成 HTTP 地址去下载，
+        // AnalyzeUrl 构造 okhttp Request 时抛
+        //   IllegalArgumentException: Expected URL scheme 'http' or 'https'
+        // 异常虽被下面 catch 住（不中断正文），但**下载失败⇒文件不存在⇒下次进这章又重试**，
+        // 于是每次进这章都要白等 3 次注定失败的请求。
+        //
+        // 实测（12-12 06:25:19，appLog-26-12-12_06-24-41.759.txt）：
+        //   三次异常集中在 170ms 内，全部来自《拉群掉马后》第3章的三个内嵌 SVG。
+        //   用户关掉「显示图片」后**立即恢复正常** ⇒ 确认就是这条路径。
+        //
+        // 注意 src 的真实形态被**中文标点污染**了（od 验字节）：
+        //   data：“image/svg+xml;base64,PHN2Zy...
+        //   冒号是 U+FF1A（中文冒号）、引号是 U+201C（中文左引号）。
+        //   引号夹在 `data:` 与 `image` **中间**，trim 首尾无效，必须整串删除
+        //   ——否则 startsWith("data:") 依然匹配不上（沙盒 4/4 验证）。
+        //
+        // 处理策略：**直接跳过预下载缓存**。
+        // 理由：data URI 是正文自带的内嵌资源，不依赖网络；显示层
+        // GlideImageGetter.getDrawable 已有专门的 `data:image/svg` 分支直接解码渲染
+        // （本次同时修好了它的中文标点匹配，见该文件），根本不需要落盘缓存。
+        // 写成文件反而多一次无用的解码。
+        val normalized = src
+            .replace('\uFF1A', ':')   // 中文冒号 → 英文冒号
+            .filter { it != '\u201C' && it != '\u201D' && it != '"' && it != '\'' }
+            .trim()
+        if (normalized.startsWith("data:", ignoreCase = true)) {
+            return
+        }
         if (isImageExist(book, src)) {
             return
         }
