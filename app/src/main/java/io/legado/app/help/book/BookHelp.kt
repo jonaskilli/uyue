@@ -299,16 +299,32 @@ object BookHelp {
             var changed = false
             val sb = StringBuilder(content.length)
             var last = 0
-            // 只匹配 src="..." 内部的 data URI，保留 img 标签结构与 click 等参数不动
-            val m = Regex("(?i)src\\s*=\\s*\"(data[^\"]*)\"").findAll(content)
+            // ===== 12-12 修正（真机坏图实锤）：必须处理 src 值内部的**转义引号** =====
+            // 书源真实格式（从缓存文件里直接读出来的原文）：
+            //   <img src="data:image/svg+xml;base64,PHN2Zy...,{\"click\":\"showPara(…)\",\"style\":\"text\"}">
+            // 注意 click/style 是**塞在 src 属性值内部**的 JSON 参数，里面的引号是 `\"`。
+            //
+            // 我上一版用 `src\s*=\s*"(data[^"]*)"` —— `[^"]*` 遇到 `\"` 就当结束，
+            // 于是只吃掉前半段、把 `click\":\"showPara(…)\"` 留在原地，结果变成：
+            //   <img src="idata:xxx.jpg"click\":\"showPara(…)\"…}">   ← 引号被吃，结构坏掉
+            // 屏幕表现就是每张段评图都渲染成坏图占位（用户 07:45 截图证实）。
+            //
+            // 正确做法：用 `(?:[^"\\]|\\.)*` 吃掉转义序列，匹配**完整的属性值**，
+            // 然后只替换其中的 data URI 部分，`,{...}` 参数原样保留。
+            val m = Regex("(?i)src\\s*=\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").findAll(content)
             for (match in m) {
                 val rawSrc = match.groups[1]?.value ?: continue
-                val file = getImage(book, rawSrc)
-                val bytes = decodeInlineDataUri(rawSrc) ?: continue
+                if (!rawSrc.trimStart().startsWith("data:", ignoreCase = true)) continue
+                // 拆出 data URI 与末尾 JSON 参数（分隔符同 AnalyzeUrl.paramPattern）
+                val paramMatch = Regex("\\s*,\\s*(?=\\{)").find(rawSrc)
+                val dataPart = if (paramMatch != null) rawSrc.substring(0, paramMatch.range.first) else rawSrc
+                val paramPart = if (paramMatch != null) rawSrc.substring(paramMatch.range.first) else ""
+                val file = getImage(book, dataPart)
+                val bytes = decodeInlineDataUri(dataPart) ?: continue
                 FileUtils.createFileIfNotExist(file.absolutePath).writeBytes(bytes)
-                val shortSrc = "idata:${MD5Utils.md5Encode16(rawSrc)}.${getImageSuffix(rawSrc)}"
+                val shortSrc = "idata:${MD5Utils.md5Encode16(dataPart)}.${getImageSuffix(dataPart)}"
                 sb.append(content, last, match.range.first)
-                sb.append("src=\"").append(shortSrc).append('"')
+                sb.append("src=\"").append(shortSrc).append(paramPart).append('"')
                 last = match.range.last + 1
                 changed = true
             }
