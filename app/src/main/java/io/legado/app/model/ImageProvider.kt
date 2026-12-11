@@ -2,6 +2,7 @@ package io.legado.app.model
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Base64
 import android.util.Size
 import androidx.collection.LruCache
 import io.legado.app.R
@@ -129,6 +130,31 @@ object ImageProvider {
         return withContext(IO) {
             val vFile = BookHelp.getImage(book, src)
             if (!BookHelp.isImageExist(book, src)) {
+                // ===== 12-12：内嵌 data URI 图片（段评气泡底图等）就地解码落盘 =====
+                // 用户实报「魔丸书源开了段评就加载不出正文（等 30s+），关掉段评立刻正常」。
+                // 根因：这类书源把**段评气泡模板的 SVG**内嵌在正文 HTML 里，形如
+                //   data:“image/svg+xml;base64,PHN2Zy...,{"style":"text"}
+                //   冒号 U+FF1A、引号 U+201C 是全角（od 验字节确认）；
+                //   末尾还拼了 JSON 展示参数（分隔符 = AnalyzeUrl.paramPattern）。
+                // 旧逻辑把它当网络地址交给 BookHelp.saveImage → AnalyzeUrl → okhttp 抛
+                //   IllegalArgumentException: Expected URL scheme 'http' or 'https'
+                // 异常被 catch（正文理论上照常），但**下载失败⇒文件不存在⇒下次又重试**，
+                // 而且解码时把 JSON 参数也当 base64 解 ⇒ SvgUtils 报 Unsupported image type
+                // ⇒ 每次进章反复重试，实测 06:58:54 打开、07:00:08 才出正文（75 秒）。
+                //
+                // 正确做法：data URI 是**自带内容**的资源，不需要网络——
+                // 剥掉 JSON 参数、解出真实字节、写进缓存文件，后续 getImage /
+                // ImageColumn 就能按普通图片解码绘制（SVG 走 SvgUtils 分支）。
+                // ⇒ 不再重试拖慢加载，**段评气泡图也能正常显示**（此前是坏图占位）。
+                val dataBytes = decodeDataUriToBytes(src)
+                if (dataBytes != null) {
+                    runCatching {
+                        FileUtils.createFileIfNotExist(vFile.absolutePath).writeBytes(dataBytes)
+                    }.onFailure {
+                        putDebug("ImageProvider: data URI 解码写盘失败 ${it.localizedMessage}")
+                    }
+                    return@withContext vFile
+                }
                 val inputStream = when {
                     book.isEpub -> EpubFile.getImage(book, src)
                     book.isPdf -> PdfFile.getImage(book, src)
@@ -146,6 +172,47 @@ object ImageProvider {
                 }
             }
             return@withContext vFile
+        }
+    }
+
+    /**
+     * 12-12：把 `data:` URI 解成字节。不是 data URI（或解不出来）返回 null。
+     *
+     * ⚠️ 必须处理**全角标点**：书源实际给的是 `data：“image/svg+xml;base64,...`，
+     * 冒号是 U+FF1A、引号是 U+201C。只判 startsWith("data:") 会全部失配；
+     * 引号还夹在 `data:` 与 `image` **中间**，`trim` 首尾对它无效，必须整串过滤。
+     * （沙盒 4/4 验证：普通 http 串不受影响，全角串能正确归一。）
+     */
+    private fun decodeDataUriToBytes(raw: String): ByteArray? {
+        return try {
+            var normalized = raw
+                .replace('\uFF1A', ':')
+                .filter { it != '\u201C' && it != '\u201D' && it != '"' && it != '\'' }
+                .trim()
+            // ===== 12-12（真机实锤）：必须**先剥掉书源附加的 JSON 参数** =====
+            // 正文里的 img src 不只含 URL，后面还拼了展示参数：
+            //   data:image/svg+xml;base64,PHN2Zy...,{"style":"text"}
+            // 分隔符定义在 AnalyzeUrl.paramPattern = `\s*,\s*(?=\{)`。
+            // TextChapterLayout 传进来的是**完整串**（它解析参数是为了拿 style/width，
+            // 并没有把剥好的 URL 回传）。若不先剥，整段会被当成 base64 一起解码，
+            // 得到的字节不是合法 SVG ⇒ SvgUtils.getSize 报 Unsupported image type
+            // ⇒ 每次进章都要重试一遍（06:59:28 连续 5 条 Unsupported image type 即此）。
+            val paramMatch = Regex("\\s*,\\s*(?=\\{)").find(normalized)
+            if (paramMatch != null) {
+                normalized = normalized.substring(0, paramMatch.range.first).trim()
+            }
+            if (!normalized.startsWith("data:", ignoreCase = true)) return null
+            val commaIdx = normalized.indexOf(',')
+            if (commaIdx < 0) return null
+            val meta = normalized.substring(0, commaIdx)
+            // 只处理 base64 形态；其余（如 data:text/plain,abc）不当作图片
+            if (!meta.contains("base64", ignoreCase = true)) return null
+            val payload = normalized.substring(commaIdx + 1)
+            if (payload.isBlank()) return null
+            Base64.decode(payload, Base64.DEFAULT)
+        } catch (e: Exception) {
+            putDebug("ImageProvider: data URI 解析失败 ${e.localizedMessage}")
+            null
         }
     }
 
