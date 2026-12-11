@@ -1205,6 +1205,13 @@ object ReadBook : CoroutineScope by MainScope() {
         //「当前正文属于阴湿痴女，但主表归属仍是拉群掉马后」并拒写角色表。
         // 规则 v1.7.83 起书名已随请求带来，不再依赖 data.json；但 data.json 还要给
         // 正在朗读的那本书提供「上文/语料」，所以**朗读别的书时绝不覆盖**。
+        // ⚠️ 两个已知边界（12-11 复核 #1/#7，行为不改，写在这里免得后人当 bug 改）：
+        //   · **暂停态**也占位：服务没销毁就一直留着 url（恢复朗读要读它那份正文），
+        //     所以「A 暂停在后台、你在 B 里读半小时」期间 B 的 data.json 不会被写，
+        //     直到下次 newReadAloud 换人——这是有意的，不是"没在播就该放行"。
+        //   · `Book.bookUrl` 若被就地改写（换源/详情页规则脚本），同一本书会被判成另一本，
+        //     写入暂停到下次 newReadAloud；`readAloudBookName` 对同类不一致是给空串，
+        //     本闸更硬（直接挡写），属已知继承。
         val aloudUrl = BaseReadAloudService.readAloudBookUrl
         if (aloudUrl.isNotEmpty() && aloudUrl != book.bookUrl) {
             // 复核 #8：闸在节流之前，每次 saveRead/翻页都会走到这里 → 只在
@@ -1326,7 +1333,12 @@ object ReadBook : CoroutineScope by MainScope() {
                     }
                 }
             }
-            if (sb.isEmpty()) return@runCatching null
+            if (sb.isEmpty()) {
+                // 12-11 复核 #9：正文取不到时返回 null，调用方会保留盘上旧内容
+                //（朗读恰好是另一本时，盘上就是那本的完整正文）——留一行便于取证。
+                AppLog.putDebug("saveTtsTextJsonFrom 无内容：$bookName 第${startIndex}章起")
+                return@runCatching null
+            }
             val json = JSONObject()
             json.put("bookName", book.name)
             json.put("texts", sb.toString())

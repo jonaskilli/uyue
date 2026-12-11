@@ -677,6 +677,9 @@ object AiChapterFixService {
         BookHelp.saveText(book, chapter, newContent + BookHelp.AI_FIX_MARK)
         // 9. 正文已改写：先让节流失效（保证切章/保存进度等处也会补写），再强制重落盘 data.json
         ReadBook.invalidateTtsTextJson()
+        // 12-11 复核 #3：正在朗读**别的书**时，这次 force 刷新会被
+        // ReadBook.saveTtsTextJson 的闸跳过（data.json 归正在朗读那本），
+        // 起读本书时 newReadAloud 会补写——不是 bug，别再加第二道闸。
         kotlin.runCatching { ReadBook.saveTtsTextJson(force = true) }
             .onFailure { AppLog.put("$TAG: 刷新朗读JSON失败 ${it.localizedMessage}", it) }
         return OneOutcome(
