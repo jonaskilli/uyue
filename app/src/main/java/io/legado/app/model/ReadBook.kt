@@ -1233,14 +1233,26 @@ object ReadBook : CoroutineScope by MainScope() {
      * 不失效的话切章、保存进度等处的无 force 调用会直接 return，data.json 一直停在旧文本。
      */
     fun invalidateTtsTextJson() {
-        // 12-12 复核建议：写者已换成 IO 线程（saveTtsTextJson 在 IO 上更新同一批
-        // lastSaved* 字段），这里若不同锁，读写之间没有 happens-before ⇒ 可能读到
-        // 旧值、把「该重写」判成「不用重写」，回潮 12-11 修过的「data.json 停在旧内容」。
-        // 代价为零（这把锁只串 data.json 相关操作），故一并纳入。
-        synchronized(dataJsonLock) {
-            lastSavedBookName = ""
-            lastSavedChapterIndex = -1
-        }
+        // ===== 12-12（ANR 死锁实锤）：这里**绝对不能拿 dataJsonLock** =====
+        // 我上一版按复核建议给它加了 synchronized(dataJsonLock)，造成主线程死锁：
+        //   本函数在 contentLoadFinish 的 else 分支被**主线程**调用（预加载章，
+        //   chapter.index != durChapterIndex，见下方调用点）；而
+        //   pool-16-thread-1（globalExecutor 单线程）此刻正持着 dataJsonLock
+        //   跑「读 5 章正文 + 9 条正则」，一持就是数秒。
+        // 系统 ANR 栈实证（12-12 05:27:50，vivo V2301A，App 3.26.12120358）：
+        //   "main" prio=5 tid=1 Blocked
+        //     at ks.w3.invokeSuspend
+        //     - waiting to lock <0x0f366b2c> (a java.lang.Object) held by thread 62
+        //   "pool-16-thread-1" tid=62 Native
+        //     - locked <@addr=0x18ac2b78> (a java.util.regex.Matcher)   ← 正在跑正则
+        //     - locked <0x0f366b2c> (a java.lang.Object)                ← 持着 dataJsonLock
+        // ⇒ 主线程纯等待、一秒都推进不了 ⇒ ANR ⇒ 书打不开。
+        // 而这两个字段只是「节流失效标记」，赋值本身是原子的，**根本不需要锁**：
+        // 最坏情况是 saveTtsTextJson 那一侧多跑一次重算（它自己会在锁内重新读这两个值），
+        // 与「主线程被锁死」完全不是一个量级的代价。
+        // ⚠️ 别再为了「happens-before」给热路径加阻塞锁——这里是纯标记，不是数据。
+        lastSavedBookName = ""
+        lastSavedChapterIndex = -1
     }
 
     /**
