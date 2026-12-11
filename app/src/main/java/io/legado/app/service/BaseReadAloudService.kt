@@ -4577,8 +4577,18 @@ abstract class BaseReadAloudService : BaseService(),
             return
         }
         // 自动切章时下一章通常已预加载排版好，不会走 contentLoadFinish / newReadAloud
-        // 的强制落盘点；必须在恢复合成前同步重写 data.json，否则朗读脚本会读到旧窗口内容
-        ReadBook.saveTtsTextJson(force = true)
+        // 的强制落盘点；必须在恢复合成前重写 data.json，否则朗读脚本会读到旧窗口内容。
+        // ===== 12-12（ANR 实证）：切到 IO，不阻塞主线程 =====
+        // nextChapter() 由 onStartCommand（主线程）经 IntentAction.next 调用，
+        // 原先这里同步跑「读 5 章正文 + ContentProcessor 替换净化 + 9 条正则 + 写文件」，
+        // 真机 ANR 栈已实锤主线程卡在 icu RegexMatcher::MatchChunkAt（见
+        // ReadBook.contentLoadFinish 里同一段注释的完整栈）。
+        // 语义不变：newReadAloud 在 IO 里也会再 force 写一次，这里只是「先把窗口补上」；
+        // 排在本行之后的 recordBgmChapterStart / resumeReadAloudInternal 不读 data.json，
+        // 挪走不影响它们的时序。
+        lifecycleScope.launch(Dispatchers.IO) {
+            ReadBook.saveTtsTextJson(force = true)
+        }
         // 进入新章节：从脚本章节缓存提取角色，触发 AI 角色档案的建档/增量更新（全容错）
         runCatching {
             ReadBook.book?.let { book ->

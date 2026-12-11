@@ -1018,8 +1018,32 @@ object ReadBook : CoroutineScope by MainScope() {
             // 换书时当前+前+后三章都会回调这里，「逐章读缓存 + 正则 + 写文件」这段
             // 同步 IO 原本会在主线程跑三遍，是最容易卡住返回手势的一段。
             if (chapter.index == durChapterIndex) {
-                // 当前章：立即写一次，保证朗读脚本读到最新窗口
-                saveTtsTextJson(force = true)
+                // 当前章：立即写一次，保证朗读脚本读到最新窗口。
+                // ===== 12-12（ANR 实证）：必须切到 IO =====
+                // 真机 ANR 栈（01:53:28 / 01:53:39 两次同栈，vivo V2301A）：
+                //   "main" state=R
+                //     icu_76::RegexMatcher::MatchChunkAt
+                //     java.util.regex.Matcher.replaceAll
+                //     gr.b0.a / gr.b0.b      ← cleanContentForTts 的正则链
+                //     ks.v3.e / ks.v3.H      ← saveTtsTextJson
+                //     ks.y3.invokeSuspend    ← 本 onSuccess 回调
+                //     Handler.dispatchMessage → Looper.loop   ← 主线程
+                // Subject: Input dispatching timed out … ReadBookActivity … Waited 5000ms
+                //
+                // 为什么以前没炸、这次炸：这行是 11-12 `e56d191d` 就有的，一直在主线程；
+                // 本函数 onSuccess 的默认 executeContext 是 Dispatchers.Main（见
+                // help/coroutine/Coroutine.kt），所以「读 5 章正文 → 跑一遍
+                // ContentProcessor 替换净化 → 9 条正则 → 写文件」整段压在主线程上。
+                // 日常翻页看不出来，这次测试（反复换书 + 后台朗读 + 日志页点卡起读）
+                // 把「打开一章就同步重算一次」踩成连续多次 ⇒ 累计 5s 无响应 ⇒ ANR。
+                //
+                // 为什么挪到 IO 不会读到旧内容：开始朗读时 newReadAloud 自己会在 IO 里
+                // 再 force 写一次（BaseReadAloudService.kt:2222），本次只是「后台补一次
+                // 最新窗口」，没有任何调用方在本行返回后立刻依赖 data.json 内容。
+                // success?.invoke() 已经先跑完，界面刷新不受影响。
+                withContext(IO) {
+                    saveTtsTextJson(force = true)
+                }
             } else {
                 // 预加载章：主线程只让节流失效（极轻量），后续 saveRead() 在后台线程、
                 // 或切章/开始朗读时的 force 落盘会把完整窗口补齐，不丢后续章节内容
@@ -1194,7 +1218,15 @@ object ReadBook : CoroutineScope by MainScope() {
      *   章节刚加载完成时后续章节常未下载，此时写入的内容不完整，
      *   但节流已被记录，导致后续章节补齐后也不会重写。
      *   开始朗读等需要确保数据完整的场景应传 true。
+     *
+     * ⚠️ 12-12：本函数原先靠「只在主线程调用」天然串行；改到 IO 后（见
+     * contentLoadFinish / 两个 nextChapter 的注释）会有多条 IO 线程并发进来，
+     * 而它内部是「读章节 → 写文件 → 更新 lastSaved* 节流变量」的复合操作，
+     * 并发会互相覆盖节流变量、甚至交错写坏 data.json。故加 @Synchronized
+     * 把整段串起来——与 addLoading / contentLoadFinish 的既有做法一致。
+     * 代价：IO 线程可能排队等待，但主线程再也不参与，界面不受影响。
      */
+    @Synchronized
     fun saveTtsTextJson(force: Boolean = false) {
         val book = book ?: return
         // ===== 12-11（串书根治：U阅 侧那一半）=====

@@ -2543,8 +2543,14 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
             // 这里不能再取消：moveToNextChapter 内部已经同步启动新一轮分析，
             // 在此取消会把刚排出来的新任务杀掉，朗读自动换章就永远处理不了后续章节。
             // 自动切章：下一章通常已排版好，不会走 newReadAloud / contentLoadFinish，
-            // 必须在恢复合成前同步重落盘 data.json，保证朗读脚本读到的是新窗口内容
-            ReadBook.saveTtsTextJson(force = true)
+            // 必须在恢复合成前重落盘 data.json，保证朗读脚本读到的是新窗口内容。
+            // 12-12（ANR 实证）：切到 IO 执行——原先在主线程跑「读 5 章正文 +
+            // ContentProcessor 替换净化 + 9 条正则 + 写文件」，真机 ANR 栈实锤卡在
+            // icu RegexMatcher::MatchChunkAt（完整栈见 ReadBook.contentLoadFinish）。
+            // newReadAloud 在 IO 里也会再 force 写一次，此处异步不影响朗读取文。
+            lifecycleScope.launch(Dispatchers.IO) {
+                ReadBook.saveTtsTextJson(force = true)
+            }
             // 跨章接续：上一章放到一半的歌，本章接着放后半段
             recordBgmChapterStart(ReadBook.durChapterIndex)
             resumeReadAloud()
