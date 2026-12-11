@@ -1336,7 +1336,7 @@ object ReadBook : CoroutineScope by MainScope() {
             if (sb.isEmpty()) {
                 // 12-11 复核 #9：正文取不到时返回 null，调用方会保留盘上旧内容
                 //（朗读恰好是另一本时，盘上就是那本的完整正文）——留一行便于取证。
-                AppLog.putDebug("saveTtsTextJsonFrom 无内容：$bookName 第${startIndex}章起")
+                AppLog.putDebug("saveTtsTextJsonFrom 无内容：${book.name} 第${startIndex}章起")
                 return@runCatching null
             }
             val json = JSONObject()
