@@ -91,6 +91,9 @@ object ReadBook : CoroutineScope by MainScope() {
 
     /* TTS 文本 JSON 上次保存状态（含净化开关，勾选变化要重新净化写入 data.json） */
     private var lastSavedBookName: String? = null
+
+    /** 12-11：上一次「因正在朗读别的书而跳过写 data.json」时打开的书 url（只用于日志去噪）。 */
+    private var lastDataJsonSkipBook: String? = null
     private var lastSavedChapterIndex: Int = -1
     private var lastSavedFixQuote: Boolean? = null
     private var lastSavedReSegment: Boolean? = null
@@ -1204,9 +1207,17 @@ object ReadBook : CoroutineScope by MainScope() {
         // 正在朗读的那本书提供「上文/语料」，所以**朗读别的书时绝不覆盖**。
         val aloudUrl = BaseReadAloudService.readAloudBookUrl
         if (aloudUrl.isNotEmpty() && aloudUrl != book.bookUrl) {
-            AppLog.putDebug("跳过写 data.json：正在朗读另一本书（$aloudUrl），本次=$book.name")
+            // 复核 #8：闸在节流之前，每次 saveRead/翻页都会走到这里 → 只在
+            // 「强制落盘」或「换了另一本书」时打一行，避免十分钟几十行噪音。
+            if (force || lastDataJsonSkipBook != book.bookUrl) {
+                lastDataJsonSkipBook = book.bookUrl
+                AppLog.putDebug(
+                    "跳过写 data.json：正在朗读另一本书（${aloudUrl.take(60)}），本次=${book.name}"
+                )
+            }
             return
         }
+        lastDataJsonSkipBook = null
         val bookName = book.name
         val chapterIndex = durChapterIndex
         val fixQuote = book.getFixQuote()
@@ -1289,6 +1300,14 @@ object ReadBook : CoroutineScope by MainScope() {
      */
     fun saveTtsTextJsonFrom(startIndex: Int): String? {
         val book = book ?: return null
+        // 12-11 复核 #2：这是全仓**第二条**直写 data.json 的路径（第一条是 saveTtsTextJson）。
+        // 当前没有调用方（全书分析已改专用脚本），但必须先补闸，否则将来谁启用它就能
+        // 在朗读 A 时把 B 的正文落进 data.json，绕过 saveTtsTextJson 的判据。
+        val aloudUrl = BaseReadAloudService.readAloudBookUrl
+        if (aloudUrl.isNotEmpty() && aloudUrl != book.bookUrl) {
+            AppLog.putDebug("跳过 saveTtsTextJsonFrom：正在朗读另一本书，本次=${book.name}")
+            return null
+        }
         return kotlin.runCatching {
             val limit = AppConfig.audioPreDownloadNum + 2
             val prevCount = if (startIndex > 0) 1 else 0

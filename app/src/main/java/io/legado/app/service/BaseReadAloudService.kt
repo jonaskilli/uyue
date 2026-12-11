@@ -122,6 +122,7 @@ abstract class BaseReadAloudService : BaseService(),
          * 有了它，`saveTtsTextJson` 就能拒绝「为另一本书覆盖 data.json」。
          * 空串＝没有在朗读（或书身份未知），此时一律放行，行为与旧版一致。 */
         @JvmStatic
+        @Volatile
         var readAloudBookUrl: String = ""
             private set
 
@@ -2072,8 +2073,12 @@ abstract class BaseReadAloudService : BaseService(),
         isRun = false
         isRunFlow.value = false
         pause = true
-        // 12-11：服务销毁即没有「正在朗读的书」，避免落地写入被一条过期记录挡掉
-        readAloudBookUrl = ""
+        // 12-11 复核 #5/#6：这里**不能**无条件清空 readAloudBookUrl——
+        // ① 双实例/换引擎时旧实例的 onDestroy 可能晚于新实例的 newReadAloud，
+        //    一擦就把新实例刚设好的书 url 清掉，闸从此静默失效（fail-open）；
+        // ② 清空必须晚于在途收尾。故改成「只由当前实例清」，且放在 instance 置空前一步
+        //   （此后紧跟着就是 postEvent(ALOUD_STATE, STOP)，相隔几毫秒）。
+        if (instance === this) readAloudBookUrl = ""
         // 服务销毁：关闭 BGM 门闸并取消预分析，防止销毁后残留异步任务播放 BGM
         BgmManager.setReadAloudPlaying(false)
         bgmAnalysisJob?.cancel()
