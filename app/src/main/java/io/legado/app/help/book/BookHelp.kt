@@ -488,15 +488,22 @@ object BookHelp {
 
     fun getImage(book: Book, src: String): File {
         // ===== 12-12：统一在入口处理 `idata:` 短引用 =====
-        // saveContent 把内嵌 base64 图抽离成文件后，正文里留下的是 `idata:<md5>.<后缀>`。
-        // 那个名字**已经是最终文件名**，不能再 md5 一次（否则算出的文件永远不存在）。
-        // 真机教训：我只在 ImageProvider.cacheImage 里加了 idata 分支，
-        // 漏了 getImage 这条画图路径 ⇒ 进程内靠 LruCache 侥幸正常，
-        // **APP 重启后缓存清空 ⇒ 全部段评图变坏图**（用户 08:00 截图实证）。
-        // 现在收在入口一处，read 侧所有调用点（ImageProvider / ReadBookViewModel /
-        // PhotoDialog / ExportBookService）自动都能正确处理。
+        // saveContent 把内嵌 base64 图抽离成文件后，正文里留下的是
+        //   `idata:<md5>.<后缀>` + **书源附加的 JSON 参数**
+        // 真机实证（08:19 日志，装 3.26.12120805 后仍是坏图）：
+        //   idata:20fb58811c23c90b.jpg,{"click":"showPara(...)","style":"text"}
+        //   ↑ 我用 src.substring(6) 把整串当文件名 ⇒ 带着 ,{"click":…} 去拼路径
+        //     ⇒ 文件当然不存在 ⇒ 全部段评图仍是坏图。
+        //
+        // 两次教训叠在一起：
+        //   ① 只在 cacheImage 加 idata 分支、漏了画图路径（进程内靠 LruCache 侥幸正常）
+        //   ② 收在入口后，忘了 JSON 参数是**拼在 src 值内部**的（和 data: 那处同一个坑）
+        // ⇒ 现在两件事一起做：认出 idata 前缀 + 剥掉末尾 JSON 参数（paramPattern 分隔）。
         if (src.startsWith("idata:", ignoreCase = true)) {
-            return getImageFileByCacheName(book, src.substring(6))
+            var name = src.substring(6)
+            val pm = Regex("\\s*,\\s*(?=\\{)").find(name)
+            if (pm != null) name = name.substring(0, pm.range.first).trim()
+            return getImageFileByCacheName(book, name)
         }
         return downloadDir.getFile(
             cacheFolderName,
