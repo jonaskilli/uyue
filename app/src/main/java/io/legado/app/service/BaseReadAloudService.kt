@@ -955,6 +955,18 @@ abstract class BaseReadAloudService : BaseService(),
         chapterSwitchGuardUntilMs = System.currentTimeMillis() + CHAPTER_SWITCH_GUARD_MAX_WAIT_MS
     }
 
+    /**
+     * 12-12（复核实证）：清掉切章保护窗。
+     *
+     * 为什么必须有清理点：窗口期内那个 400ms 延迟块会**主动补发 play**。若用户在这个
+     * 窗口里按了暂停，补发就会把已经停下的朗读重新拉起来（用户点了暂停却继续读）。
+     * 窗口此前只在「段表跟上 / 超时」两处清零，**暂停路径没有**——这是真实缺口。
+     */
+    protected fun resetChapterSwitchGuard() {
+        chapterSwitchGuardUntilMs = 0L
+        chapterSwitchRetryCount = 0
+    }
+
     /** 段表所属章节是否**已经不是**当前正在读的章节（即 pg 表没跟上切章） */
     private fun isContentListStale(): Boolean {
         val built = contentListChapterIndex
@@ -1017,7 +1029,11 @@ abstract class BaseReadAloudService : BaseService(),
             // 是同一个数的两个源——改一处就脱钩（日志说 400ms、实际等别的数）。
             // 统一取常量，日志与行为恒同源。
             delay(CHAPTER_SWITCH_GUARD_RETRY_MS)
-            if (chapterSwitchGuardUntilMs > 0L &&
+            // 12-12（复核实证）：`!pause` 不可省——用户在这 400ms 里按了暂停时，
+            // 补发 play 会把已停的朗读重新拉起来。窗口清理由 pauseReadAloud 负责，
+            // 这里再挡一道，防止「清理点没覆盖到的那条暂停路径」漏网。
+            if (!pause &&
+                chapterSwitchGuardUntilMs > 0L &&
                 System.currentTimeMillis() <= chapterSwitchGuardUntilMs &&
                 isContentListStale()
             ) {
@@ -2676,6 +2692,9 @@ abstract class BaseReadAloudService : BaseService(),
     open fun pauseReadAloud(abandonFocus: Boolean = true) {
         wifiLock?.release()
         pause = true
+        // 12-12（复核实证）：暂停即清切章保护窗，否则窗口内那个 400ms 延迟块
+        // 仍会补发 play，把用户刚停下的朗读重新拉起来。
+        resetChapterSwitchGuard()
         // 朗读暂停：立即关闭 BGM 门闸 + 取消在途的预分析，
         // 这样暂停后到达的任何异步播放/分析结果都无法再把 BGM 播起来
         BgmManager.setReadAloudPlaying(false)
