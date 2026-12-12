@@ -800,10 +800,22 @@ class CharacterManagerDialog : DialogFragment() {
             toast("已切换到书籍: $bookName")
         } catch (e: Exception) {
             e.printStackTrace()
-            characterRecords = JSONArray()
-            writeTxtFile("characterRecords.json", "[]")
+            // 13-13：**绝不写空**。旧版在这里 `writeTxtFile("characterRecords.json", "[]")`，
+            // 任何一次切书异常都会把主表整表清空 → 规则读到空表 → 所有角色被当新角色重建
+            // → 音色全部重新分配。这就是「列表被清空 + 声音不停被换」的一条成因。
+            // 现在：内存表按 cunfang 那本书重新读回（与原文件保持一致），一个字节都不写盘。
+            val safeBook = readTxtFile("cunfang.txt").ifEmpty { "默认" }.trim()
+            currentBook = safeBook
+            characterRecords = try {
+                val raw = readTxtFile("shuming.$safeBook.json").ifEmpty { readTxtFile("characterRecords.json") }
+                if (raw.isBlank() || raw.trim() == "[]") JSONArray() else JSONArray(raw)
+            } catch (e2: Exception) {
+                JSONArray()
+            }
             updateCharacterList()
-            toast("切换失败，已重置角色数据")
+            updateLabel()
+            updateSpinner()
+            toast("切换失败，已保持原数据未改动")
         }
     }
 
@@ -1734,10 +1746,28 @@ class CharacterManagerDialog : DialogFragment() {
     private fun saveCharacters() {
         // 同时保存到三个文件
         val jsonData = characterRecords.toString()
-        writeTxtFile("characterRecords.json", jsonData)
         val fileName = "shuming.$currentBook.json"
-        writeTxtFile(fileName, jsonData)
-        createGengxinFile()
+        // 13-13：**补归属校验**（与 CharacterVoiceHelper.saveCharacterVoice 同口径）。
+        // 主表 characterRecords.json 归属的是 cunfang.txt 那本书，不是「我正在编辑的书」。
+        // 换书瞬间（阅读器已切到 B、cunfang 还是 A）无条件写主表会造成三连伤：
+        //   ① 主表被 B 的表顶掉，A 的角色整表消失（＝用户报的「列表被清空」）；
+        //   ② 规则随后把这张脏主表备份进 shuming.A.json，A 的存档被永久覆盖；
+        //   ③ gengxin.json 无书名标记，B 的表会被下游当成 A 的更新消费。
+        // CharacterVoiceHelper 早就有这道校验，本类（角色管理对话框）一直没有——补齐。
+        val cunfang = readTxtFile("cunfang.txt").ifEmpty { "默认" }.trim()
+        val isCurrentBook = currentBook.trim() == cunfang
+        if (isCurrentBook) {
+            writeTxtFile("characterRecords.json", jsonData)
+            writeTxtFile(fileName, jsonData)
+            createGengxinFile()
+        } else {
+            // 只落本书自己的存档，主表与邮筒一概不碰——等规则把 cunfang 切过来后按正常路径载入
+            writeTxtFile(fileName, jsonData)
+            android.util.Log.i(
+                "CharacterManagerDialog",
+                "saveCharacters: 当前书「${currentBook.trim()}」≠ cunfang「$cunfang」，只写本书存档，跳过主表与 gengxin"
+            )
+        }
     }
 
     private fun saveBookList() {
