@@ -803,6 +803,18 @@ abstract class BaseReadAloudService : BaseService(),
     private val phoneStateListener by lazy {
         ReadAloudPhoneStateListener()
     }
+    /**
+     * 当前段表（整章切分的段落列表 + 末尾那个 `" "` 章末占位段）。
+     *
+     * 12-12：补 `@Volatile`。**写入在 IO 线程**（`newReadAloud` 跑
+     * `execute(Dispatchers.IO)`，在 `:2234` 整体重建后一次性赋值，不就地改，
+     * 所以对引用加 volatile 就是正确的发布点），**读取在主线程**
+     * （`updateNextPos` / `onMediaItemTransition` / 各段号换算）。
+     * 缺这条时主线程可能长时间看到**旧章**的段表引用——与本轮修的
+     * 「段表没跟上切章」是同一类症状，只是成因在内存可见性而非调用顺序。
+     * 注：`nowSpeak` 等同样跨线程，属更早的既有形态，本笔不夹带。
+     */
+    @Volatile
     internal var contentList = emptyList<String>()
     internal var nowSpeak: Int = 0
     internal var readAloudNumber: Int = 0
@@ -947,6 +959,17 @@ abstract class BaseReadAloudService : BaseService(),
     @Volatile
     protected var contentListChapterIndex = -1
 
+    /**
+     * 段表所属的**书**（bookUrl）。12-12 补：只比章号不够。
+     *
+     * 换书后章号重新从 0 数，新旧书「第N章」可能恰好相等 ⇒ 只比章号的
+     * `isContentListStale()` 会把**旧书的段表**判成「没旧」→ 放过章末判定 →
+     * 连跳两章（正是本轮在治的病，只是触发条件从切章变成了换书）。
+     * 空串 = 还没建过表，或该章没有 bookUrl，此时退回只比章号。
+     */
+    @Volatile
+    protected var contentListBookUrl = ""
+
     /** 切章保护内已重发的次数（仅用于日志，上限由时间窗控制） */
     @Volatile
     private var chapterSwitchRetryCount = 0
@@ -971,6 +994,14 @@ abstract class BaseReadAloudService : BaseService(),
     private fun isContentListStale(): Boolean {
         val built = contentListChapterIndex
         if (built < 0) return false
+        // 12-12：**先比书，再比章号**。换书后章号会重新从 0 数，
+        // 旧书第5章与新书第5章章号相等，只比章号会判「段表没旧」→ 放过章末判定
+        // → 连跳两章。两边都有 bookUrl 才比（缺一边时退回只比章号，不误伤旧数据）。
+        val curBookUrl = ReadBook.book?.bookUrl ?: ""
+        val builtBookUrl = contentListBookUrl
+        if (builtBookUrl.isNotBlank() && curBookUrl.isNotBlank() &&
+            builtBookUrl != curBookUrl
+        ) return true
         // 必须用「段表建于第几章」，不能用 textChapter：后者在 newReadAloud 里
         // 先于 contentList 更新，会把这个窗口误判成「段表已跟上」（18:21 真机实证）。
         return built != ReadBook.durChapterIndex
@@ -2255,6 +2286,8 @@ abstract class BaseReadAloudService : BaseService(),
             // 段表真正换成了新章的内容，才把「段表属于第几章」跟着更新
             //（必须在赋值之后：isContentListStale 靠它区分「章节已换、段表没换」）
             contentListChapterIndex = textChapter.chapter.index
+            // 12-12：书也要跟着记——换书后章号会重新从 0 数，只比章号会误判「段表没旧」
+            contentListBookUrl = runCatching { textChapter.chapter.bookUrl }.getOrDefault("")
             // 换了内容就作废上一轮的分析任务：段落索引已指向新内容，
             // 继续跑会把旧章节的结果写进新章节的记录文件
             clearAiEffectRuntime()
