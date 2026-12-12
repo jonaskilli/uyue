@@ -812,11 +812,25 @@ abstract class BaseReadAloudService : BaseService(),
      * （`updateNextPos` / `onMediaItemTransition` / 各段号换算）。
      * 缺这条时主线程可能长时间看到**旧章**的段表引用——与本轮修的
      * 「段表没跟上切章」是同一类症状，只是成因在内存可见性而非调用顺序。
-     * 注：`nowSpeak` 等同样跨线程，属更早的既有形态，本笔不夹带。
+     * 同批把同样跨线程的 `nowSpeak` / `readAloudNumber` / `paragraphStartPos` 一并补上。
      */
     @Volatile
     internal var contentList = emptyList<String>()
+    /**
+     * 段号 / 章内已读字数。12-12 与 `contentList` 一并补 `@Volatile`。
+     *
+     * 三者的读写线程和 `contentList` 完全一样：`newReadAloud` 在 IO 线程（`execute(Dispatchers.IO)`)
+     * 落点计算时写（`:2269`/`:2312`/`:2433`），播放推进与各段号换算在主线程读写。
+     * 缺 `@Volatile` 时主线程可能读到**上一章遗留的段号**——段表已经换成新章、段号却还是旧的，
+     * 表现就是「从半截开始念」或「章末判定用错段」。
+     *
+     * ⚠️ `@Volatile` 只保证**可见性**，不保证「读—改—写」的原子性（`nowSpeak++` 仍非原子）。
+     * 这里不引入新锁：加锁要给整条播放链上锁，风险远大于收益；当前并发面是「IO 落点一次写 vs
+     * 主线程推进」，两者不会同时写同一段号，可见性问题才是实际会踩的那个。
+     */
+    @Volatile
     internal var nowSpeak: Int = 0
+    @Volatile
     internal var readAloudNumber: Int = 0
     internal var textChapter: TextChapter? = null
 
@@ -894,6 +908,8 @@ abstract class BaseReadAloudService : BaseService(),
     // 恢复首播改走「段首对齐整读」（与跨章回退同语义）；播放中的正向触发不受影响，
     // 规则1 照常生效（上半截确已读过）。
     private var firstPlaySinceServiceStart = true
+    /** 本段起播偏移（段内第 N 字起）。与 [nowSpeak] 同源跨线程，同批补 `@Volatile`。 */
+    @Volatile
     var paragraphStartPos = 0
 
     /**
