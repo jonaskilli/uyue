@@ -2629,7 +2629,25 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         // 与算合成进度）。只在段切换时写一次，不是定时写；失败静默。
                         // segText=本段正文前 60 字，UTTS 靠它匹配日志卡片（日志无段号字段）。
                         io.legado.app.help.ReadProgressFile.report(
-                            ReadBook.durChapterIndex, segNow,
+                            // ===== 12-12（用户报「日志章节判断不准、正在朗读对不上」）：章序与段表同源 =====
+                            //
+                            // 旧写 `ReadBook.durChapterIndex`：那是**当前播放章**，段表却可能还是
+                            // 上一章的（切章空窗——`resumeReadAloud()` 只发状态不重建段表）。
+                            // 于是这份快照四个字段互相打架：
+                            //   chapterIndex = 新章（如第5章）
+                            //   chapterTitle = 段表所属章（第3章）
+                            //   segIndex / segText / totalSegs = 第3章段表里的东西
+                            // UTTS 日志页拿 chapterIndex 画「第N章」（TtsLogScreen.kt:2876），
+                            // 又拿「段号+章名」去锚「正在朗读」卡（LogScreen.kt 的 matchesSeg）⇒
+                            // 显示第5章、锚的却是第3章的卡，就是用户看到的「对不上」；
+                            // 顺带 `synthChapterIndex != chapterIndex` 那几处交叉判断也会误判。
+                            //
+                            // 本函数其余字段全部来自 contentList / textChapter，章序也必须同源，
+                            // 统一取「段表建于第几章」；未建过表（-1）才退回当前章。
+                            // 正常播放时两者恒等，行为不变；只在切章窗口里有差别，而那正是要修的。
+                            if (contentListChapterIndex >= 0) contentListChapterIndex
+                            else ReadBook.durChapterIndex,
+                            segNow,
                             // 12-05：与 UTTS 日志分母同源（真实段数，不含末尾章末占位段）。
                             // 旧口径 contentList.size 把那个「 」占位段也算进总段数，
                             // UTTS 进度行的分母因此比日志卡上的分母大 1，两个数各拍一个。
