@@ -2359,6 +2359,29 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
                 return
             }
+            // ===== 12-12（真机 11:56:55 / 11:58:45 两连跳章）：接回切章保护闸 =====
+            //
+            // 12-12 上午用户报「读完第 3 章直接跳到第 5 章开头」，日志逐毫秒对得上：
+            //   11:58:45.247 第3章播完 → nextChapter() 切到第4章 + resumeReadAloud()
+            //   11:58:45.258 打出「章节末尾静音占位符」（播的是**第3章段表末尾那个 " "**，
+            //                因为 resumeReadAloud 只发状态、不重建 contentList）
+            //   11:58:45.542 空标记播完 → STATE_ENDED → 又判章末 → 再跳一次 → 第5章
+            // 第4章整章一个字没念。与 11-19 13:18:36 那次是同一个病。
+            //
+            // 真根因不是这套逻辑写错了，而是它**在 master 上从未接线**：
+            // BaseReadAloudService 里 chapterSwitchGuardUntilMs / tryRebuildAfterChapterSwitch()
+            // 都还在（8 处引用），但 TTS / Http 两个子类的 updateNextPos 末段与
+            // nextChapter 里那两处调用点在提交链上丢了——全仓 grep 只剩 Base 的定义，
+            // 一个调用方都没有，于是闸永远不判，日志里连「切章保护」一行都搜不到
+            //（12-12 全天 appLog 实测：0 行）。11-19 的两个 commit 落在另一条分支
+            //（6ce21228 不在首父链上），只有 e50b9ad3 的 Base 半截进了 master。
+            //
+            // 这里先问闸：段表章号 ≠ 当前章 ⇒ 不跳章、等 newReadAloud 把段表换掉。
+            if (tryRebuildAfterChapterSwitch()) {
+                // 不 cancel playIndexJob：那一轮已经播完（走到末段才会来这儿），
+                // 取消只会误伤 400ms 后补发的那次
+                return
+            }
             nextChapter()
             return
         }
@@ -2390,6 +2413,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         ReadBook.upReadTime()
         AppLog.putDebug("${currentChapter?.title} 朗读结束跳转下一章并朗读")
         isAutoSwitchingChapter = true
+        // 12-12：切章即开保护窗口（与 11-19 的原设计一致）。
+        // 这道窗口与上面 updateNextPos 里的判据配套：resumeReadAloud() 只发状态、
+        // 不重建 contentList，从这一刻到下一次 newReadAloud 之间，旧章段表末尾那个
+        // " "（章末标记）若被播完就会再判一次章末 → 连跳两章。开窗后该判定被拦住。
+        // 窗口只负责**上限**（5s 超时落回原逻辑），不会永久不跳章。
+        beginChapterSwitchGuard()
         val hasNext = ReadBook.moveToNextChapter(true)
 
         postEvent(EventBus.READ_ALOUD_CHAPTER_CHANGED, ReadBook.curTextChapter?.title ?: "")

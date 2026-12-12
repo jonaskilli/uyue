@@ -721,6 +721,11 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
             // 段落推进后检查是否触发AI生图切换
             checkAiImageTrigger(advancedLen)
         } else {
+            // 12-12：接回切章保护闸（与 TTSReadAloudService 同源，理由见那边的注释）。
+            // 段表仍属旧章时不判章末、不跳章，先让 newReadAloud 把段表换掉。
+            if (tryRebuildAfterChapterSwitch()) {
+                return
+            }
             nextChapter()
             return
         }
@@ -2526,6 +2531,8 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
         ReadBook.upReadTime()
         AppLog.putDebug("${currentChapter?.title} 朗读结束跳转下一章并朗读")
         isAutoSwitchingChapter = true
+        // 12-12：切章即开保护窗口（与 TTSReadAloudService 对齐，理由见那边的注释）
+        beginChapterSwitchGuard()
         val hasNext = ReadBook.moveToNextChapter(true)
 
         // 发送章节变化事件
