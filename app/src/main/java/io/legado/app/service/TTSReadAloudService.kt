@@ -2368,13 +2368,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             //   11:58:45.542 空标记播完 → STATE_ENDED → 又判章末 → 再跳一次 → 第5章
             // 第4章整章一个字没念。与 11-19 13:18:36 那次是同一个病。
             //
-            // 真根因不是这套逻辑写错了，而是它**在 master 上从未接线**：
+            // 真根因不是这套逻辑写错了，而是它**从未进入交付线首父链**：
             // BaseReadAloudService 里 chapterSwitchGuardUntilMs / tryRebuildAfterChapterSwitch()
             // 都还在（8 处引用），但 TTS / Http 两个子类的 updateNextPos 末段与
-            // nextChapter 里那两处调用点在提交链上丢了——全仓 grep 只剩 Base 的定义，
-            // 一个调用方都没有，于是闸永远不判，日志里连「切章保护」一行都搜不到
-            //（12-12 全天 appLog 实测：0 行）。11-19 的两个 commit 落在另一条分支
-            //（6ce21228 不在首父链上），只有 e50b9ad3 的 Base 半截进了 master。
+            // nextChapter 里那两处调用点一个都没有——全仓 grep 只剩 Base 的定义，
+            // 于是闸永远不判，日志里连「切章保护」一行都搜不到
+            //（12-12 全天 appLog 实测：0 行）。
+            //
+            // 为什么会这样（12-12 复核核实过的 git 事实，**别照旧注释那样说成「丢了」**）：
+            //   · 首父链上 -S 该符号只有本笔（0dc5b61c），此前计数恒为 0
+            //     ⇒ 没有「被删掉」的那一步，「丢失」这个说法不成立。
+            //   · 27cf58dd「merge: 把 master 历史并入交付线（-s ours，不取任何内容）」
+            //     两父 753dc2c5 / 6e86b7ec，树全取 p1；旧 master 侧（6e86b7ec）树里
+            //     TTS=3 / Http=1 处调用点是**接着的**，被这次 -s ours 剔出了树外。
+            //   · 6ce21228（接线那笔）不在首父链上，只经 27cf58dd 第二父进入历史；
+            //     e50b9ad3 本身**在**首父链上（pickaxe --first-parent 命中它），
+            //     只是它只改了 BaseReadAloudService.kt 一个文件（+104 行）——「半截」属实。
             //
             // 这里先问闸：段表章号 ≠ 当前章 ⇒ 不跳章、等 newReadAloud 把段表换掉。
             if (tryRebuildAfterChapterSwitch()) {

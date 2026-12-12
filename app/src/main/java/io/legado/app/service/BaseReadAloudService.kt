@@ -1013,7 +1013,10 @@ abstract class BaseReadAloudService : BaseService(),
         // 取消（play 一进来就 cancel synthesisTask / playIndexJob），既可能重复
         // 合成也可能两边都没播成。故先等一拍，确认仍没跟上再补发。
         lifecycleScope.launch(Dispatchers.Main) {
-            delay(400L)
+            // 12-12 复核：原写死 `delay(400L)`，与下面日志里的 CHAPTER_SWITCH_GUARD_RETRY_MS
+            // 是同一个数的两个源——改一处就脱钩（日志说 400ms、实际等别的数）。
+            // 统一取常量，日志与行为恒同源。
+            delay(CHAPTER_SWITCH_GUARD_RETRY_MS)
             if (chapterSwitchGuardUntilMs > 0L &&
                 System.currentTimeMillis() <= chapterSwitchGuardUntilMs &&
                 isContentListStale()
