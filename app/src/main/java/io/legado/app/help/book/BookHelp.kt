@@ -487,6 +487,17 @@ object BookHelp {
     }
 
     fun getImage(book: Book, src: String): File {
+        // ===== 12-12：统一在入口处理 `idata:` 短引用 =====
+        // saveContent 把内嵌 base64 图抽离成文件后，正文里留下的是 `idata:<md5>.<后缀>`。
+        // 那个名字**已经是最终文件名**，不能再 md5 一次（否则算出的文件永远不存在）。
+        // 真机教训：我只在 ImageProvider.cacheImage 里加了 idata 分支，
+        // 漏了 getImage 这条画图路径 ⇒ 进程内靠 LruCache 侥幸正常，
+        // **APP 重启后缓存清空 ⇒ 全部段评图变坏图**（用户 08:00 截图实证）。
+        // 现在收在入口一处，read 侧所有调用点（ImageProvider / ReadBookViewModel /
+        // PhotoDialog / ExportBookService）自动都能正确处理。
+        if (src.startsWith("idata:", ignoreCase = true)) {
+            return getImageFileByCacheName(book, src.substring(6))
+        }
         return downloadDir.getFile(
             cacheFolderName,
             book.getFolderName(),

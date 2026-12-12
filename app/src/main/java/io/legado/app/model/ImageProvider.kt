@@ -130,13 +130,11 @@ object ImageProvider {
         return withContext(IO) {
             val vFile = BookHelp.getImage(book, src)
             // ===== 12-12：`idata:` 短引用——正文里已抽离到缓存文件的 data URI 图片 =====
-            // BookHelp.saveContent 会把正文内嵌的 base64 图解码存盘，正文只留
-            // `idata:<md5>.<后缀>`（约 30 字节，原 base64 约 13KB/张，单章 27 张）。
-            // 这里直接按 md5 拼回真实缓存文件路径，命中就返回，**不走网络、不重试**。
-            // 文件缺失时返回该路径（后续 getImageSize/getImage 会走空图占位，不抛异常）。
+            // BookHelp.saveContent 把内嵌 base64 图解码存盘后，正文只留 `idata:<md5>.<后缀>`。
+            // 这里**必须提前返回**：文件已经存在，不能再走下面的 saveImage 下载逻辑
+            // （否则又会被当成 URL 去请求，抛 Expected URL scheme 'http' or 'https'）。
             if (src.startsWith("idata:", ignoreCase = true)) {
-                val name = src.substring(6)
-                return@withContext BookHelp.getImageFileByCacheName(book, name)
+                return@withContext vFile
             }
             if (!BookHelp.isImageExist(book, src)) {
                 // ===== 12-12：内嵌 data URI 图片（段评气泡底图等）就地解码落盘 =====
@@ -263,6 +261,9 @@ object ImageProvider {
             book.setUseReplaceRule(false)
             appCtx.toastOnUi(R.string.error_image_url_empty)
         }
+        // ===== 12-12：`idata:` 短引用由 BookHelp.getImage 入口统一处理 =====
+        // （真机教训：上一版只在 cacheImage 加分支、漏了这里 ⇒ 进程内靠 LruCache 侥幸正常，
+        //   APP 重启后缓存清空 ⇒ 全部段评图变坏图。现在收在 getImage 入口一处，见 BookHelp。）
         val vFile = BookHelp.getImage(book, src)
         if (!vFile.exists()) return errorBitmap
         //epub文件提供图片链接是相对链接，同时阅读多个epub文件，缓存命中错误
