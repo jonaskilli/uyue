@@ -775,11 +775,22 @@ class CharacterManagerDialog : DialogFragment() {
     // 2. 加载目标书籍数据（复刻JS版本）
     private fun useBook(bookName: String) {
         try {
+            // 13-13：先记下切换前的 cunfang，用来区分「切到另一本」与「同一本重载」
+            val prevCunfang = readTxtFile("cunfang.txt").ifEmpty { "默认" }.trim()
             writeTxtFile("cunfang.txt", bookName)
             val shumingFileName = "shuming.$bookName.json"
             var bookData = readTxtFile(shumingFileName)
             if (bookData.isEmpty()) {
-                bookData = "[]"
+                // 13-13：**"读不到存档"不等于"这本书没有角色"**。
+                // 旧写法一律当 [] → 随后 saveCharacters() 把主表写成 []，这就是
+                // 「列表被清空」在正常路径上的另一条入口。
+                // 判据：只有当这次是**切到另一本书**（prevCunfang ≠ 本笔书名）时，
+                // 空存档才等价于"新书首建"；若是**同一本重载**（本函数外的 autoSwitchToCurrentBook
+                // 就会这样调）而主表里还有内容，则沿用主表，绝不清空。
+                val masterRaw = readTxtFile("characterRecords.json")
+                bookData = if (prevCunfang == bookName.trim() &&
+                    masterRaw.trim().isNotEmpty() && masterRaw.trim() != "[]"
+                ) masterRaw else "[]"
             }
             val parsedData = try {
                 JSONArray(bookData)
@@ -814,8 +825,14 @@ class CharacterManagerDialog : DialogFragment() {
             }
             updateCharacterList()
             updateLabel()
-            updateSpinner()
-            toast("切换失败，已保持原数据未改动")
+            // ⚠️ 这里**不调 updateSpinner()**：若 safeBook 不在 bookList 里，indexOf=-1 不 setSelection，
+            // AdapterView 会落到第 0 项并异步回调 onItemSelected ⇒ 再走一次 saveCurrentBookBeforeSwitch
+            // ⇒ 静默切到另一本书。只刷列表与标签，不动 spinner 选择。
+            markedIndices.clear()
+            selectedIndex = -1
+            // 文案按事实写：:778 早已把 cunfang.txt 写成新书名，磁盘不是"未改动"，
+            // 已做的事是「按 cunfang 把内存重读回来、没有写任何角色表」。
+            toast("切换失败：已按当前书重新读取（未写角色表）")
         }
     }
 
@@ -1414,10 +1431,12 @@ class CharacterManagerDialog : DialogFragment() {
                     if (!bookList.contains(name)) {
                         bookList.add(name)
                         saveBookList()
-                        currentBook = name
-                        writeTxtFile("cunfang.txt", currentBook)
-                        characterRecords = JSONArray()
-                        saveCharacters()
+                        // 13-13：**先把当前书的主表备份进它自己的存档**，再切新书。
+                        // 旧写法直接 characterRecords=[] + saveCharacters()，会让主表变 []，
+                        // 而前一本的表既没进 shuming.<前书>.json、也没留底（只剩规则侧骤降副本可捞）。
+                        // saveCurrentBookBeforeSwitch 正是「备份当前书 → useBook(新书)」，
+                        // 新书无存档 ⇒ 主表按"新书全空"写入（合法首建）。
+                        saveCurrentBookBeforeSwitch(name)
                         updateSpinner()
                         markedIndices.clear()
                         selectedIndex = -1
@@ -1474,9 +1493,13 @@ class CharacterManagerDialog : DialogFragment() {
                         // 先清理这本书的 AI 关联数据（文件/数据库/设置），再删书籍本身
                         deleteBookAiData(bookToDelete)
                         if (bookToDelete == currentBook) {
-                            currentBook = bookList.filter { it != bookToDelete }.first()
-                            writeTxtFile("cunfang.txt", currentBook)
-                            loadCharacters()
+                            // 13-13：**必须走 useBook**，不能用 loadCharacters()。
+                            // loadCharacters 的判据是「currentBook==cunfang 就读主表」，而此刻主表里
+                            // 还是**被删那本**的角色 ⇒ 内存=被删书、cunfang=保留书 ⇒ 用户一保存就把
+                            // 被删书的角色写进保留书的主表与存档；规则随后还会把主表备份回
+                            // shuming.<被删书>.json，把刚删掉的存档"复活"。
+                            // useBook 会先写 cunfang、再读**保留书自己的存档**写回主表，一步对齐。
+                            useBook(bookList.filter { it != bookToDelete }.first())
                         }
                         bookList.remove(bookToDelete)
                         saveBookList()
@@ -1749,11 +1772,12 @@ class CharacterManagerDialog : DialogFragment() {
         val fileName = "shuming.$currentBook.json"
         // 13-13：**补归属校验**（与 CharacterVoiceHelper.saveCharacterVoice 同口径）。
         // 主表 characterRecords.json 归属的是 cunfang.txt 那本书，不是「我正在编辑的书」。
-        // 换书瞬间（阅读器已切到 B、cunfang 还是 A）无条件写主表会造成三连伤：
-        //   ① 主表被 B 的表顶掉，A 的角色整表消失（＝用户报的「列表被清空」）；
-        //   ② 规则随后把这张脏主表备份进 shuming.A.json，A 的存档被永久覆盖；
-        //   ③ gengxin.json 无书名标记，B 的表会被下游当成 A 的更新消费。
-        // CharacterVoiceHelper 早就有这道校验，本类（角色管理对话框）一直没有——补齐。
+        //
+        // ⚠️ 这道校验**不是**用来防本类自己的切书——本类所有改书路径都是「先写 cunfang 再保存」
+        //（useBook :778→:796、新建 :1418→:1420、删书 :1478），所以类内调用点 currentBook 恒等于
+        // cunfang，校验等于空转。它真正生效的场景是**别的写方在对话框开着时把 cunfang 改走了**
+        //（朗读规则 `ensureBookSynced` 切书、UTTS 角色页切书）——那正是跨包交错时
+        // 「A 的表被写进 B 的主表」的入口。别把这条注释当成"切书保护"，它的作用面是跨写方。
         val cunfang = readTxtFile("cunfang.txt").ifEmpty { "默认" }.trim()
         val isCurrentBook = currentBook.trim() == cunfang
         if (isCurrentBook) {
