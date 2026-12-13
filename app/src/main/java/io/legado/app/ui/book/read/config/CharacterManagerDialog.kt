@@ -753,6 +753,11 @@ class CharacterManagerDialog : DialogFragment() {
 
     // 1. 切换书籍前保存当前书籍数据（复刻JS版本）
     private fun saveCurrentBookBeforeSwitch(newBookName: String) {
+        // ⚠️ 已知边界（既有行为，非本轮引入）：这里把「主表内容」无条件写进 `shuming.<cunfang>`。
+        // 正常路径下 cunfang 就是主表归属那本 ⇒ 目标与内容同源、正确。
+        // 只有「cunfang 与主表内容不同源」的三方错位时才会写错目标；这种错位由 UTTS 侧
+        // `resolveMasterBook`（按主表内容与各书存档逐名比对实证归属）兜住，U阅 这边没有内容实证，
+        // 所以不要把它当成"跨包错位也安全"——需要时先对齐 cunfang 再调本函数。
         try {
             // 从 characterRecords.json 读取当前角色数据，或使用内存中的数据
             var characterData = readTxtFile("characterRecords.json")
@@ -807,7 +812,12 @@ class CharacterManagerDialog : DialogFragment() {
             saveCharacters()
             updateCharacterList()
             updateLabel()
-            updateSpinner()
+            // 13-13：**只有书在列表里才刷 spinner**。updateSpinner 每次新建 Adapter 再 setSelection，
+            // 而 indexOf(currentBook) < 0 时不 setSelection ⇒ AdapterView 落到第 0 项并异步回调
+            // onItemSelected ⇒ saveCurrentBookBeforeSwitch(bookList[0]) ⇒ 静默切到另一本书。
+            // 这条路径 autoSwitchToCurrentBook 会走（它用 useBook(阅读器书名) 打开"不在列表里的书"），
+            // 与 catch 里删掉 updateSpinner 是同一个副作用，两处必须同口径。
+            if (bookList.indexOf(currentBook) >= 0) updateSpinner()
             toast("已切换到书籍: $bookName")
         } catch (e: Exception) {
             e.printStackTrace()
@@ -1492,7 +1502,13 @@ class CharacterManagerDialog : DialogFragment() {
                     .setPositiveButton("删除") { _, _ ->
                         // 先清理这本书的 AI 关联数据（文件/数据库/设置），再删书籍本身
                         deleteBookAiData(bookToDelete)
-                        if (bookToDelete == currentBook) {
+                        // 13-13：判据用 **cunfang**，不能只用 currentBook（它只是打开对话框时的快照）。
+                        // 跨包交错时两者可以不同：用户删的正是 cunfang 那本，却因 currentBook 指向别处
+                        // 而不进重载分支 ⇒ 主表仍装着已删书的人、shuming.<被删书> 又被 deleteFile 删掉
+                        // ⇒ 规则内容实证失败、退回侧车 ⇒ 下一次搬表把主表备份回 shuming.<被删书>
+                        // ⇒ **已删书复活**。
+                        val cunfangNow = readTxtFile("cunfang.txt").ifEmpty { "默认" }.trim()
+                        if (bookToDelete == currentBook || bookToDelete.trim() == cunfangNow) {
                             // 13-13：**必须走 useBook**，不能用 loadCharacters()。
                             // loadCharacters 的判据是「currentBook==cunfang 就读主表」，而此刻主表里
                             // 还是**被删那本**的角色 ⇒ 内存=被删书、cunfang=保留书 ⇒ 用户一保存就把
