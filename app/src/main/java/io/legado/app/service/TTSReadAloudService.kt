@@ -2965,7 +2965,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 段表会被那一轮重建；给它一拍就不用白让一轮（等不到才真让路）。
         // 让路时把 `chapterFillDone` 还原成 false——语义必须如实「本章没备完」，
         // 否则 onPlaybackStateChanged 的自愈守卫会以为在备后面几章而不救这次切章。
-        var staleWaitedMs = 0
+        var staleWaitedMs = 0L
         while (contentListChapterIndex >= 0 &&
             contentListChapterIndex != ReadBook.durChapterIndex &&
             staleWaitedMs < PRELOAD_STALE_MAX_WAIT_MS
