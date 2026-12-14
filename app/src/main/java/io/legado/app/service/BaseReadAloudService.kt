@@ -258,7 +258,10 @@ abstract class BaseReadAloudService : BaseService(),
          * 应用内置音效替换规则，在文本中插入 (音效) 标记。
          * 若文本中已存在音效标记，则跳过，避免重复。
          * 根据当前书籍生效的音效模式选择不同的规则文件。
-         * 仅处理普通/全部音效；衔接音效由朗读脚本触发，不在这里追加。
+         * 普通/全部按模式选文件；衔接音效（ttsrv-replaces4）在最后恒追加——
+         * 章节标题的 (衔接标题音效)『第N章 章名』(衔接正文音效) 就由它生成。
+         * 12-14 复核：11-28 摘上游 dd62d01c 时把这一步删了、只留给预览，
+         * 但朗读链路没有任何地方解析「朗读脚本」插入的标记，删了就彻底没声。
          *
          * @param text 当前段落
          * @param prevText 上一段落。当前段落不足 [MIN_MATCH_CHARS] 字时，
@@ -296,7 +299,13 @@ abstract class BaseReadAloudService : BaseService(),
                 if (mainFileName != null) {
                     loadSoundEffectRules(mainFileName)?.let { result = applyCompiledRules(result, it) }
                 }
-                // 衔接音效只在预览里追加，由朗读脚本自行触发，不能在朗读服务里生成标记并后台播放。
+                // 衔接音效：章节转场（第N章→前后两个衔接音效）、时间/地点/心理转场等。
+                // 上游 dd62d01c 把它挪给「朗读脚本」，但 U阅 的 paragraphEffects 只认本函数的
+                // 替换结果，脚本插进合成文本的标记没有任何播放链路——本机只能在这里应用。
+                // 与 3/5 的主规则一样，混音导出取同一套标记，导出与实听保持一致。
+                loadSoundEffectRules("ttsrv-replaces4.json")?.let {
+                    result = applyCompiledRules(result, it)
+                }
 
                 // 只有"替换后确实配出了音效"才值得记一条：
                 // 规则跑完但没配上音效是常态，每段落打一条汇总会把有用的日志全淹掉
@@ -572,7 +581,7 @@ abstract class BaseReadAloudService : BaseService(),
 
         /**
          * 供合并流程使用：对文本应用当前模式的音效替换规则并提取音效标记。
-         * 不追加衔接音效规则（衔接音效由朗读脚本触发）。
+         * 与朗读实听同一套规则（含衔接音效），导出与听到的一致。
          * 返回 (去掉标记后的净文本, 音效列表)，不依赖播放时的 paragraphEffects 状态。
          * 可在无 service 实例时静态调用（如目录界面手动保存）。
          */
@@ -596,7 +605,8 @@ abstract class BaseReadAloudService : BaseService(),
          * 只在长按选段时展示本段可能命中的全部标记和规则名。
          * 额外返回本次真正匹配生效的规则名（含衔接规则、含未生成音效标记的清理规则）。
          * 复用同一份已编译规则缓存，不重复读取/解析规则文件。
-         * 衔接规则只在这里追加，不写回 [applySoundEffectRules]，因此不影响朗读和混音。
+         * 顺序与朗读一致（模式规则在前、衔接规则在后）；这里再跑一遍只是为了
+         * 拿到逐条命中的规则名——[applySoundEffectRules] 不回传命中信息。
          */
         fun extractSoundEffectsForPreview(
             text: String,
