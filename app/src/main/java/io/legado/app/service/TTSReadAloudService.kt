@@ -2965,21 +2965,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 段表会被那一轮重建；给它一拍就不用白让一轮（等不到才真让路）。
         // 让路时把 `chapterFillDone` 还原成 false——语义必须如实「本章没备完」，
         // 否则 onPlaybackStateChanged 的自愈守卫会以为在备后面几章而不救这次切章。
+        // ⚠️ 判据复用 Base.isContentListStale()，**不自己只比章号**。
+        // 12-14 复核实测抓到过这个缺口：换书后章号重新从 0 数，旧书第5章与新书第5章
+        // 章号相等 ⇒ 只比章号会误判「段表已跟上」，于是主循环扫旧书缓存秒回、又跳过整章，
+        // 与实报的病同一形态，只是触发面从「切章」变成「换书」。
+        // 那条判据在 Base 里本来是「先比书、再比章号」（12-12 就为这件事补过），
+        // 一份判据只能有一个定义处，故把 isContentListStale() 放宽成 protected 后直接复用。
         var staleWaitedMs = 0L
-        while (contentListChapterIndex >= 0 &&
-            contentListChapterIndex != ReadBook.durChapterIndex &&
-            staleWaitedMs < PRELOAD_STALE_MAX_WAIT_MS
-        ) {
+        while (isContentListStale() && staleWaitedMs < PRELOAD_STALE_MAX_WAIT_MS) {
             delay(PRELOAD_STALE_WAIT_MS)
             staleWaitedMs += PRELOAD_STALE_WAIT_MS
         }
-        if (contentListChapterIndex >= 0 &&
-            contentListChapterIndex != ReadBook.durChapterIndex
-        ) {
+        if (isContentListStale()) {
             AppLog.putDebug(
-                "跨章备货让路：段表仍属于第${contentListChapterIndex + 1}章" +
-                    "（当前第${ReadBook.durChapterIndex + 1}章），本章还没真正合成，" +
-                    "跳过本轮备货（已等 ${staleWaitedMs}ms）"
+                "跨章备货让路：段表属于「${contentListBookUrl}」第${contentListChapterIndex + 1}章，" +
+                    "当前是「${ReadBook.book?.bookUrl ?: ""}」第${ReadBook.durChapterIndex + 1}章，" +
+                    "本章还没真正合成，跳过本轮备货（已等 ${staleWaitedMs}ms）"
             )
             chapterFillDone = false
             return

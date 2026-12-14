@@ -1007,7 +1007,11 @@ abstract class BaseReadAloudService : BaseService(),
     }
 
     /** 段表所属章节是否**已经不是**当前正在读的章节（即 pg 表没跟上切章） */
-    private fun isContentListStale(): Boolean {
+    // 12-14：由 private 放宽到 protected —— TTS 子类的「跨章备货让路」闸要复用这**同一份**
+    // 判据。复核实测抓到过我只比章号没比书：换书后章号重新从 0 数，旧书第5章与新书第5章
+    // 章号相等 ⇒ 只比章号会误判「段表已跟上」，于是主循环扫旧书缓存秒回、又跳过整章。
+    // 一份判据只能有一个定义处，别在子类里另写一套。
+    protected fun isContentListStale(): Boolean {
         val built = contentListChapterIndex
         if (built < 0) return false
         // 12-12：**先比书，再比章号**。换书后章号会重新从 0 数，
