@@ -2332,9 +2332,12 @@ abstract class BaseReadAloudService : BaseService(),
             // 跳过段号定位，退回「页起点 + startPos」的老换算，跨页段就落错段
             //（真机 12-14 08:38 实锤：命令 seg=31 实际从 29/30 念起）。
             // 现在无条件认段号（toLast/gengxin 恢复仍让路，它们有自己的落点重算）。
-            if (startParagraph > 0 && startParagraph <= contentList.size &&
-                !toLast && pendingGengxinResumeIndex < 0
-            ) {
+            // 判据只有这一份，下方 12-14 的「权威落点」块复用同一个 val——
+            // 两处各写一套会出现「上面让路、下面强行覆盖」的自相矛盾（gengxin 恢复 /
+            // toLast 就是那两个让路场景）。12-14 复核实测抓到过这个不一致，别拆回去。
+            val explicitSeg = (startParagraph > 0 && startParagraph <= contentList.size &&
+                !toLast && pendingGengxinResumeIndex < 0)
+            if (explicitSeg) {
                 nowSpeak = startParagraph - 1
                 // 与下方段首对齐块同口径：段表累加得该段真实起点
                 readAloudNumber = paragraphStartPosOf(nowSpeak)
@@ -2437,12 +2440,12 @@ abstract class BaseReadAloudService : BaseService(),
             // 而 locatedPara 是由 readAloudNumber 再走一次 getParagraphNum 反查出来的，
             // 段落表与段表一旦差一（排版脏数据/跨页段边界），这次反查就可能给回
             // 段号-1 或 -1（被钳成章头）。不重新赋，段号定位的成果会被这个反查结果顶掉。
-            // ⚠️ 判据必须与上方「段号定位」块**逐字相同**（含 !toLast 与 gengxin 恢复让路）：
-            // 两处若各写一套，会出现「上面那块主动让路、下面这里又强行按段号覆盖」的自相矛盾
-            // ——gengxin 重启恢复与 toLast（回退上一章末段）正是那两个让路场景，
-            // 被这里强行覆盖就会把恢复位置/末段落点一起打歪。
-            val explicitSeg = (startParagraph > 0 && startParagraph <= contentList.size &&
-                !toLast && pendingGengxinResumeIndex < 0)
+            // explicitSeg 是上方「段号定位」块同一个 val（本函数内只此一份判据）。
+            // ⚠️ 它只覆盖**下面两件事**，不是「段号绝对不再被改」：
+            // 后面「半截段跳过」的 `nowSpeak++`（12-14 复核点名）仍按它自己的门
+            // （singleParagraphMode / continueFromParagraph）决定要不要跳——
+            // 命令入口 continueFromParagraph=true ⇒ 那个门恒关，落点不受影响；
+            // 续读入口不带该参数，落在半截段页时仍会 +1，属既有行为、非本次引入。
             if (explicitSeg) nowSpeakLoc = startParagraph - 1
             if (pageIndex > 0 && startPos == 0 && !explicitSeg && !toLast && locatedPara >= 0) {
                 val pageFirstParaIdx =

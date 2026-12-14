@@ -89,6 +89,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 不再靠「剩几段」这个阈值另起一条链。
 
         /**
+         * 12-14：跨章备货前「等段表跟上当前章」的轮询粒度与总上限（毫秒）。
+         *
+         * 切章瞬间 play() 起的合成协程拿到的是**上一章段表**，扫完旧章缓存命中就会
+         * 误判「本章已备完」→ 跨章跳到下下章（真机 08:35:43 第12章一段未备就提交了
+         * 第13章）。段表通常由紧随其后的那次 play()（UI 的 curPageChanged）重建，
+         * 所以先等一拍；等不到才让路，交给自愈守卫重拉。
+         *
+         * 上限取 1800ms：真机切章时 `newReadAloud` 走 IO 协程，常见 100~600ms 完成；
+         * 1800ms 足够覆盖「段表要重新解析正文」的慢盘，又不至于让备货白停太久。
+         */
+        private const val PRELOAD_STALE_WAIT_MS = 300L
+        private const val PRELOAD_STALE_MAX_WAIT_MS = 1800L
+
+        /**
          * 11-16：播放请求的「首回调看门狗」（毫秒）。
          *
          * 引擎提交返回 SUCCESS 却连 onStart 都不回调时，旧逻辑要等满
@@ -1066,9 +1080,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 12-05：日志归属用的**显示章名**；默认同 chapterTitle（跨章备货链传的本就是显示章名）。
         // 缓存键仍用 chapterTitle，与它无关。见 doSynthesizeText 的同名参数注释。
         logChapterTitle: String = chapterTitle,
-        // 12-14：本笔是否跨章备货（预下载）。默认 false=播放笔。
-        // 见 doSynthesizeText 的同名参数注释（规则据此不打【书章就绪】）。
-        isPreload: Boolean = false,
     ): File? {
         val cacheFile = getCacheFileForText(rawText, index, chapterTitle)
         if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
@@ -1186,8 +1197,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             synthChapterIdx = synthChapterIdx,
                             // 12-05：日志归属的显示章名一路透传给 Bundle（见同名参数注释）
                             logChapterTitle = logChapterTitle,
-                            // 12-14：备货标记一路透传到 Bundle（见同名参数注释）
-                            isPreload = isPreload,
                         )
                     } catch (e: CancellationException) {
                         // 11-14（方案 A）：取消不立即销账——留一个冷却记录，让紧接着的
@@ -1238,10 +1247,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 否则缓冲段数账本会把「预下载的第 N 章」记成「当前播放章」，
         // 跨章累加立刻错位（数出的段数比真实值大或小一整章）。
         synthChapterIdx: Int? = null,
-        // 12-14：本笔是否**跨章备货**（预下载，用户还没听到）。透传给 UTTS 与朗读规则，
-        // 让规则不要把「下一章就绪」当成「已读到下一章」播报（用户实报：还在第12章，
-        // 日志里已经出现第13章、第14章的【书章就绪】）。默认 false=播放笔，行为不变。
-        isPreload: Boolean = false,
         // 12-05：给 UTTS **日志归属**用的章名。与 [chapterTitle] 分开的原因：
         // 缓存键那条（chapterTitle）恒用**原始章名**（`synthesizeSingle` 注释：改它全量缓存失效），
         // 而日志另一侧写章名的是朗读规则——它从 U阅 处理后的正文取章名，
@@ -1335,10 +1340,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 //（TtsCacheFileName），UTTS 自己算不出，必须由这里递过去。
                 // cacheFile 已在上面算好（getCacheFileForText），直接取名字。
                 putString("cache_file_name", cacheFile.name)
-                // 12-14：备货标记随 Bundle 递给 UTTS（与书/章/段号同一次采样）。
-                // 规则 JS 的 `_isPreloadRequest` 与日志页的 isPreload 列都靠它，
-                // 否则规则会把预取的下一章当成「已读到下一章」打【书章就绪】。
-                if (isPreload) putBoolean("is_preload", true)
             }
 
             val result = tts.runCatching {
@@ -2941,6 +2942,48 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      */
     private suspend fun preloadSubsequentChapters() {
         val book = ReadBook.book ?: return
+        // ===== 12-14 修（用户实报「第12章还没合成完，日志就打第13章【书章就绪】」）=====
+        //
+        // ## 病象（真机 08:35:43 逐行对得上）
+        //   08:35:43.160 第11章播完 → moveToNextChapter 切到第12章 → play()
+        //   08:35:43.176 「章节末尾静音占位符」← 播的是**第11章段表**末尾那个 " "
+        //   08:35:43.322 提交 `PRELOAD_..._1_0 text=第13章 病态美丽` ← 第12章一段都没合成
+        //   08:35:43.425 「切章保护：段表仍属于第11章（当前第12章）」← 闸自己也认了没跟上
+        // 于是规则在合成「第13章标题」时宣告第13章，日志页把这条行归到第13章块，
+        // 吸顶跟着跳到第13章——而第12章 75 段只备了 3 段。
+        //
+        // ## 根因不是备货逻辑，是**它在本章还没真正开始合成时就被调用了**
+        // play() 起的合成协程拿到的是**上一章的段表**（contentList 尚未重建），
+        // 主循环 `for (i in nowSpeak until endIndex)` 扫的全是旧章缓存命中（秒回），
+        // 扫完就判「本章已备完」→ 直接跨章备货；而 `durChapterIndex` 已经是新章
+        // ⇒ currentIdx 取到新章、再 `+1` 就整整跳过一章。
+        //
+        // ## 修法：段表不属于当前章 ⇒ 让路（复用 countBufferedAhead 的同源判据）
+        // 该判据全仓已有（`contentListChapterIndex != ReadBook.durChapterIndex` 即
+        // 切章窗口内、数据不可用），这里不另造口径。
+        // 先**等一下**再判：切章时 UI 的 curPageChanged 往往已经发过一次 play()，
+        // 段表会被那一轮重建；给它一拍就不用白让一轮（等不到才真让路）。
+        // 让路时把 `chapterFillDone` 还原成 false——语义必须如实「本章没备完」，
+        // 否则 onPlaybackStateChanged 的自愈守卫会以为在备后面几章而不救这次切章。
+        var staleWaitedMs = 0
+        while (contentListChapterIndex >= 0 &&
+            contentListChapterIndex != ReadBook.durChapterIndex &&
+            staleWaitedMs < PRELOAD_STALE_MAX_WAIT_MS
+        ) {
+            delay(PRELOAD_STALE_WAIT_MS)
+            staleWaitedMs += PRELOAD_STALE_WAIT_MS
+        }
+        if (contentListChapterIndex >= 0 &&
+            contentListChapterIndex != ReadBook.durChapterIndex
+        ) {
+            AppLog.putDebug(
+                "跨章备货让路：段表仍属于第${contentListChapterIndex + 1}章" +
+                    "（当前第${ReadBook.durChapterIndex + 1}章），本章还没真正合成，" +
+                    "跳过本轮备货（已等 ${staleWaitedMs}ms）"
+            )
+            chapterFillDone = false
+            return
+        }
         val currentIdx = ReadBook.durChapterIndex
         val limitChapter = AppConfig.audioPreDownloadNum
 
@@ -3031,10 +3074,6 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     text, utteranceId, i, segmentTitle, rawText,
                     synthChapterIdx = currentIdx + offset,
                     synthTotalSegs = segments.size,
-                    // 12-14：跨章备货**必须**打标（用户实报「还在第12章，日志已经报第13章」）。
-                    // 没标记时规则会把预取的下一章当成「已读到下一章」打【书章就绪】，
-                    // 日志页吸顶/章列表跟着提前跳章。
-                    isPreload = true,
                 )
             }
         }
