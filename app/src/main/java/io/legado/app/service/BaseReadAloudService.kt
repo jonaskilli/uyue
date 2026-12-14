@@ -2322,8 +2322,18 @@ abstract class BaseReadAloudService : BaseService(),
             // 11-29 合并上游：补入 a33415ef 的 isParagraphComplete 判定（首段完整
             // 就不跳、直接从它读）。该能力与我方算法正交：它只回答「这一段的各行是否
             // 都落在同一页」，不参与落点换算，正好用在「小喇叭定位到某段」之后。
+            // ===== 12-14（用户实报「点从当前段朗读，有时不从当前段开始」）：放开 !readAloudByPage =====
+            //
+            // 旧条件里挡着 `!readAloudByPage`，理由是「按页朗读时段表是页切碎片，段号对不上」。
+            // 那个前提早已不成立：11-13 起 contentList **恒按整章段落切**（见下方
+            // `contentList = textChapter.getNeedReadAloud(0, false, 0)` 与它的注释），
+            // readAloudByPage 只影响页定位/页联动，不再影响切分粒度。
+            // 继续挡着它的代价是：开了「按页朗读」的用户，日志页点「从这段起读」会被
+            // 跳过段号定位，退回「页起点 + startPos」的老换算，跨页段就落错段
+            //（真机 12-14 08:38 实锤：命令 seg=31 实际从 29/30 念起）。
+            // 现在无条件认段号（toLast/gengxin 恢复仍让路，它们有自己的落点重算）。
             if (startParagraph > 0 && startParagraph <= contentList.size &&
-                !readAloudByPage && !toLast && pendingGengxinResumeIndex < 0
+                !toLast && pendingGengxinResumeIndex < 0
             ) {
                 nowSpeak = startParagraph - 1
                 // 与下方段首对齐块同口径：段表累加得该段真实起点
@@ -2413,7 +2423,28 @@ abstract class BaseReadAloudService : BaseService(),
             // 只纠 startPos==0（点朗读/翻页跟随）：startPos>0 是用户点行指定起点，不走这。
             // toLast（回退上一章落末段）在下方有自己的落点重算，这里必须让路。
             var nowSpeakLoc = locatedPara
-            if (pageIndex > 0 && startPos == 0 && !toLast && locatedPara >= 0) {
+            // ===== 12-14：显式段号（startParagraph>0）是**权威落点**，下面两条都让路 =====
+            //
+            // startParagraph 来自日志页「从这段起读」（ReadCommandWatcher），
+            // 它给的段号就是日志行上的 paraIndex，与段表同源、没有中间换算。
+            //   · 页首纠偏：救的是「页起点→段号」两级换算失败；段号定位没有那一级，
+            //     一旦 locatedPara 因段表/排版差一而偏小，纠偏会把它改成「本页首段」，更偏；
+            //   · 定位失败（locatedPara<0 被钳成 0）：会静默退回章头，
+            //     而段号本身已校验（1..contentList.size）。
+            // ⚠️ 这里**必须重新赋一次** nowSpeakLoc，不是多余动作：
+            // 上方「段号定位」块只改了 nowSpeak 与 readAloudNumber，而本函数后面那句
+            // `nowSpeak = nowSpeakLoc.coerceIn(...)` 会用 nowSpeakLoc **反过来覆盖**它；
+            // 而 locatedPara 是由 readAloudNumber 再走一次 getParagraphNum 反查出来的，
+            // 段落表与段表一旦差一（排版脏数据/跨页段边界），这次反查就可能给回
+            // 段号-1 或 -1（被钳成章头）。不重新赋，段号定位的成果会被这个反查结果顶掉。
+            // ⚠️ 判据必须与上方「段号定位」块**逐字相同**（含 !toLast 与 gengxin 恢复让路）：
+            // 两处若各写一套，会出现「上面那块主动让路、下面这里又强行按段号覆盖」的自相矛盾
+            // ——gengxin 重启恢复与 toLast（回退上一章末段）正是那两个让路场景，
+            // 被这里强行覆盖就会把恢复位置/末段落点一起打歪。
+            val explicitSeg = (startParagraph > 0 && startParagraph <= contentList.size &&
+                !toLast && pendingGengxinResumeIndex < 0)
+            if (explicitSeg) nowSpeakLoc = startParagraph - 1
+            if (pageIndex > 0 && startPos == 0 && !explicitSeg && !toLast && locatedPara >= 0) {
                 val pageFirstParaIdx =
                     (page.lines.firstOrNull { it.paragraphNum > 0 }?.paragraphNum ?: 0) - 1
                 if (pageFirstParaIdx > 0 && locatedPara < pageFirstParaIdx) {

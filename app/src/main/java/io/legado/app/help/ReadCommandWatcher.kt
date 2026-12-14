@@ -339,9 +339,31 @@ object ReadCommandWatcher {
                     AppLog.putDebug("朗读命令定位段落失败: seg=$segIndex pages=${textChapter.pageSize}")
                     return@launch
                 }
-                val pageStart = textChapter.getReadLength(pageIndex)
+                // ===== 12-14（用户实报「点从当前段朗读，有时不从当前段开始」）：改走段号定位 =====
+                //
+                // ## 旧写法为什么必然偶发落错（真机 12-14 08:38:38 实锤）
+                // 旧链路 = 「段号 → 所在页 → 页内偏移（paraStart − pageStart）→ 服务按
+                // 「页起点 + 偏移」反查段号」。只要目标段**从上一页跨过来**（半截段），
+                // 它的段首就在上一页：`paraStart − pageStart` 是**负数**，被 coerceAtLeast(0)
+                // 截成 0 ⇒ 落点变成「本页第一段」。日志实证：命令 seg=31，实际从 29、30 念起
+                // （`nowSpeak=29/30`，而命令行写着 seg=31 startPos=55）。
+                // 同一段点击两次还会一次落 29、一次落 30 —— 用户看到的就是「有时候不从当前段读」。
+                //
+                // ## 新写法：直接给「段号」，让服务用段表反算起点
+                // 服务里早就有这条权威通道（`startParagraph`，段落小喇叭一直用它）：
+                // `nowSpeak = startParagraph - 1; readAloudNumber = 段表累加`。
+                // 段表是整章段落的连续表，段号与日志里的 paraIndex 同口径（0-based），
+                // 不存在「页边界」这个中间层 ⇒ 跨页段也恒落在段首。
+                // pageIndex 仍按段首字符位置取（用于服务里的页联动/方案B），
+                // 取法用 getPageIndexByCharIndex(段首)，保证「页起点 ≤ 段起点」，
+                // 服务侧就不会把它判成半截段再往后跳一段。
                 val paraStart = paragraphStartPos(textChapter, segIndex)
-                val startPos = (paraStart - pageStart).coerceAtLeast(0)
+                val pageStart = textChapter.getReadLength(pageIndex)
+                val startPos = 0
+                // 段首所在页（不是「含该段任意一行」的页）：跨页段取段首那一页，
+                // 这样服务里的「半截段」判据（页起点 > 段起点）恒不成立。
+                val startPage = textChapter.getPageIndexByCharIndex(paraStart)
+                    .takeIf { it >= 0 } ?: pageIndex
 
                 // ===== 12-09（点卡起读）：查旁挂表，把「该笔起点毫秒」算出来 =====
                 // 表键 = 该段缓存文件名。**必须与写入侧完全同源**：
@@ -390,17 +412,21 @@ object ReadCommandWatcher {
                     ReadAloud.play(
                         context = appCtx,
                         play = true,
-                        pageIndex = pageIndex,
+                        pageIndex = startPage,
                         startPos = startPos,
                         singleParagraph = singleParagraph,
                         continueFromParagraph = !singleParagraph,
                         startAtMs = startAtMs,
+                        // 12-14：段号定位（1-based，与 TextLine.paragraphNum 同口径）。
+                        // 这是「从当前段朗读」落点唯一权威的入口，见上方注释。
+                        startParagraph = segIndex + 1,
                     )
                 }
                 started.set(true)
                 AppLog.putDebug(
                     "朗读命令已执行: $book / $chapterTitle seg=$segIndex " +
-                        "page=$pageIndex startPos=$startPos single=$singleParagraph startAtMs=$startAtMs"
+                        "page=$startPage paraStart=$paraStart pageStart=$pageStart " +
+                        "single=$singleParagraph startAtMs=$startAtMs"
                 )
             }.onFailure {
                 AppLog.putDebug("朗读命令执行失败: ${it.localizedMessage}")

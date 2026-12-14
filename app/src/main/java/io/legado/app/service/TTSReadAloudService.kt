@@ -1066,6 +1066,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 12-05：日志归属用的**显示章名**；默认同 chapterTitle（跨章备货链传的本就是显示章名）。
         // 缓存键仍用 chapterTitle，与它无关。见 doSynthesizeText 的同名参数注释。
         logChapterTitle: String = chapterTitle,
+        // 12-14：本笔是否跨章备货（预下载）。默认 false=播放笔。
+        // 见 doSynthesizeText 的同名参数注释（规则据此不打【书章就绪】）。
+        isPreload: Boolean = false,
     ): File? {
         val cacheFile = getCacheFileForText(rawText, index, chapterTitle)
         if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
@@ -1183,6 +1186,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             synthChapterIdx = synthChapterIdx,
                             // 12-05：日志归属的显示章名一路透传给 Bundle（见同名参数注释）
                             logChapterTitle = logChapterTitle,
+                            // 12-14：备货标记一路透传到 Bundle（见同名参数注释）
+                            isPreload = isPreload,
                         )
                     } catch (e: CancellationException) {
                         // 11-14（方案 A）：取消不立即销账——留一个冷却记录，让紧接着的
@@ -1233,6 +1238,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 否则缓冲段数账本会把「预下载的第 N 章」记成「当前播放章」，
         // 跨章累加立刻错位（数出的段数比真实值大或小一整章）。
         synthChapterIdx: Int? = null,
+        // 12-14：本笔是否**跨章备货**（预下载，用户还没听到）。透传给 UTTS 与朗读规则，
+        // 让规则不要把「下一章就绪」当成「已读到下一章」播报（用户实报：还在第12章，
+        // 日志里已经出现第13章、第14章的【书章就绪】）。默认 false=播放笔，行为不变。
+        isPreload: Boolean = false,
         // 12-05：给 UTTS **日志归属**用的章名。与 [chapterTitle] 分开的原因：
         // 缓存键那条（chapterTitle）恒用**原始章名**（`synthesizeSingle` 注释：改它全量缓存失效），
         // 而日志另一侧写章名的是朗读规则——它从 U阅 处理后的正文取章名，
@@ -1326,6 +1335,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 //（TtsCacheFileName），UTTS 自己算不出，必须由这里递过去。
                 // cacheFile 已在上面算好（getCacheFileForText），直接取名字。
                 putString("cache_file_name", cacheFile.name)
+                // 12-14：备货标记随 Bundle 递给 UTTS（与书/章/段号同一次采样）。
+                // 规则 JS 的 `_isPreloadRequest` 与日志页的 isPreload 列都靠它，
+                // 否则规则会把预取的下一章当成「已读到下一章」打【书章就绪】。
+                if (isPreload) putBoolean("is_preload", true)
             }
 
             val result = tts.runCatching {
@@ -2613,6 +2626,25 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         if (subtitleSyncJob?.isActive == true) return
         subtitleSyncJob = lifecycleScope.launch {
             while (isActive) {
+                // ===== 12-14（用户实报「正在朗读那条日志偶尔会消失」）：心跳挪到「未暂停」门 =====
+                //
+                // 旧结构整个循环体都挂在 `exoPlayer.isPlaying` 上，于是**播放器没在出声的
+                // 时段**（等下一段合成、缓冲、切章排版）循环体整块跳过 ⇒ `readProgress.json`
+                // 的 `at` 不再刷新。UTTS 侧 `read()` 的判据是 `playing && now-at <= 15s`，
+                // 一旦这段等待超过 15 秒就判过期 ⇒「正在朗读」高亮、跟随锚点、复位浮钮
+                // 一起消失，直到下一段真正出声才回来。这正是用户说的「偶尔消失、不清楚
+                // 怎么触发」——它取决于这一段合成花了多久（真机本场 12 次 >10s、1 次 17s）。
+                //
+                // 现在：字幕/音效这类**只能跟着声音走**的逻辑仍挂在 isPlaying 上；
+                // 心跳单独挂在 `isPlay()`（=已开始朗读且未暂停）上——只要用户没停，
+                // 就让读方知道「我还在读，只是这段还在准备」。
+                if (!pause && isPlay()) {
+                    val nowHb = System.currentTimeMillis()
+                    if (nowHb - lastProgressHeartbeatMs >= PROGRESS_HEARTBEAT_MS) {
+                        io.legado.app.help.ReadProgressFile.touch()
+                        lastProgressHeartbeatMs = nowHb
+                    }
+                }
                 if (!pause && exoPlayer.isPlaying) {
                     // ===== 12-07 复核修（must-fix ②）：段号只读一次 =====
                     //
@@ -2658,7 +2690,20 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             // bookUrl 对不上时为空串=UTTS 不显示黄条）；chapterTitle 就是
                             // 本服务段表所属那一章的标题，不再让读方另读 ReadBook.curTextChapter。
                             readAloudBookName,
-                            textChapter?.chapter?.title ?: textChapter?.title ?: "",
+                            // ===== 12-14（用户实报「正在朗读那条日志偶尔消失」）：章名改用显示章名 =====
+                            //
+                            // 旧值取 `textChapter.chapter.title`（**原始**章名），而日志行那一侧的
+                            // 章名是 `displayTitleOfCurrentChapter()`（替换规则 + 引号修复后的
+                            // **显示**章名，见 12-05 那次同源修复）。
+                            // UTTS 侧 matchesSeg 的判据是「段号相等 **且** 章名相等」——
+                            // 只要这本书配了改标题的替换规则（或开了引号修复），两个字符串
+                            // 就不相等 ⇒ 当前段一张卡都匹配不上 ⇒「正在朗读」高亮、跟随锚点、
+                            // 复位浮钮一起消失，且**只在有替换规则的书上复现**，正是用户说的
+                            // 「偶尔消失、不清楚怎么触发」。
+                            // 缓存键仍用原始章名（改它会让全量缓存失效，见 synthesizeSingle），
+                            // 这里只统一**上报给日志页**的那一份。
+                            displayTitleOfCurrentChapter()
+                                .ifBlank { textChapter?.chapter?.title ?: textChapter?.title ?: "" },
                             // 12-04 补回：段切换时同步刷新缓冲段数。
                             // 不传的话数字会卡在旧值上，而 UTTS 是拿它往**新播放位置**上画的，
                             // 越听越偏（长段更明显，只靠 15s touch() 续命时整段纹丝不动）。
@@ -2689,17 +2734,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         lastNowSpeak = segNow
                         lastProgressHeartbeatMs = System.currentTimeMillis()
                     } else if (isPlay()) {
-                        // 11-15 心跳：长段播超过 STALE_MS(15s) 时，[report] 不会再写
-                        //（它只在段切换时写），读的人（UTTS 日志页）就会判定过期——
-                        // 「正在朗读」行与「合成进度」行整块消失，要等下一段切换才回来
-                        //（用户实报「有时候正在朗读日志不显示，有时候合成进度也不显示」）。
-                        // 这里每 loop（200ms）检查一次，节流到 10 秒刷新一回 `at`
-                        //（留 5 秒余量）。暂停/停止不刷：读的人本就该判过期。
-                        val now = System.currentTimeMillis()
-                        if (now - lastProgressHeartbeatMs >= PROGRESS_HEARTBEAT_MS) {
-                            io.legado.app.help.ReadProgressFile.touch()
-                            lastProgressHeartbeatMs = now
-                        }
+                        // 11-15 那版心跳**已上移**到循环开头（12-14），这里不再重复刷 `at`。
+                        // 一个信号只能有一个源：两处并存时，循环开头那处（isPlay 门）
+                        // 恒先执行并把 lastProgressHeartbeatMs 推到 now ⇒ 本处节流恒不成立，
+                        // 留着就是一条**永不生效**的死分支，还会让后人以为心跳仍挂 isPlaying。
                         // ===== 12-09（点卡起读）：段内笔变化时单独更新 subIndex =====
                         // report() 只在段切换写一次、幂等拦掉段内更新，而声音在段内
                         // 逐笔推进，「正在朗读」的卡要跟着挪 → 这里每 200ms 算一次
@@ -2993,6 +3031,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     text, utteranceId, i, segmentTitle, rawText,
                     synthChapterIdx = currentIdx + offset,
                     synthTotalSegs = segments.size,
+                    // 12-14：跨章备货**必须**打标（用户实报「还在第12章，日志已经报第13章」）。
+                    // 没标记时规则会把预取的下一章当成「已读到下一章」打【书章就绪】，
+                    // 日志页吸顶/章列表跟着提前跳章。
+                    isPreload = true,
                 )
             }
         }
