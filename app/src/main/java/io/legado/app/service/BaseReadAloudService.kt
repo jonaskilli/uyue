@@ -258,10 +258,14 @@ abstract class BaseReadAloudService : BaseService(),
          * 应用内置音效替换规则，在文本中插入 (音效) 标记。
          * 若文本中已存在音效标记，则跳过，避免重复。
          * 根据当前书籍生效的音效模式选择不同的规则文件。
-         * 普通/全部按模式选文件；衔接音效（ttsrv-replaces4）在最后恒追加——
+         * 普通/全部按模式选文件；衔接音效（ttsrv-replaces4）在最后追加——
          * 章节标题的 (衔接标题音效)『第N章 章名』(衔接正文音效) 就由它生成。
          * 12-14 复核：11-28 摘上游 dd62d01c 时把这一步删了、只留给预览，
-         * 但朗读链路没有任何地方解析「朗读脚本」插入的标记，删了就彻底没声。
+         * 但外置引擎链路没有任何地方解析脚本插入的标记，删了就彻底没声。
+         *
+         * 两条通道必须分开（12-14 用户令）：内置TTS插件 + 「音效(替换规则)背景+」
+         * 脚本会自己把 (xx音效) 拼进合成音频，这时本函数不再追衔接规则，
+         * 否则同一处响两遍。判据见 [isEngineConsumingSfxMarkers]。
          *
          * @param text 当前段落
          * @param prevText 上一段落。当前段落不足 [MIN_MATCH_CHARS] 字时，
@@ -300,11 +304,13 @@ abstract class BaseReadAloudService : BaseService(),
                     loadSoundEffectRules(mainFileName)?.let { result = applyCompiledRules(result, it) }
                 }
                 // 衔接音效：章节转场（第N章→前后两个衔接音效）、时间/地点/心理转场等。
-                // 上游 dd62d01c 把它挪给「朗读脚本」，但 U阅 的 paragraphEffects 只认本函数的
-                // 替换结果，脚本插进合成文本的标记没有任何播放链路——本机只能在这里应用。
-                // 与 3/5 的主规则一样，混音导出取同一套标记，导出与实听保持一致。
-                loadSoundEffectRules("ttsrv-replaces4.json")?.let {
-                    result = applyCompiledRules(result, it)
+                // 引擎自己消费 (xx音效) 时（内置TTS插件 + 音效脚本），衔接规则由引擎那边跑，
+                // 这里跳过；外置引擎（UTTS 等）不认标记，必须由 App 自己生成并播放。
+                // 混音导出走同一判定：导出与实听一致，且不会把引擎已拼进音频的音效再加一遍。
+                if (!isEngineConsumingSfxMarkers()) {
+                    loadSoundEffectRules("ttsrv-replaces4.json")?.let {
+                        result = applyCompiledRules(result, it)
+                    }
                 }
 
                 // 只有"替换后确实配出了音效"才值得记一条：
@@ -319,6 +325,48 @@ abstract class BaseReadAloudService : BaseService(),
             } catch (e: Exception) {
                 AppLog.put("[ttsrv] 整体异常: ${e.message}")
                 text
+            }
+        }
+
+        /**
+         * 内置「音效(替换规则)背景+」脚本的 id（与 assets/defaultData/ttsScripts.json 一致）。
+         * 它绑到哪个引擎，那个引擎就自己把 (xx音效) 切成音效字节拼进合成音频。
+         */
+        private const val ENGINE_SFX_SCRIPT_ID = 1787387158029L
+
+        /**
+         * 当前朗读引擎是否自己消费 (xx音效) 标记。
+         *
+         * 是 = 内置TTS插件（`@js:` 引擎，JS 里有音效提取）且「音效(替换规则)背景+」
+         * 脚本启用、绑的就是当前引擎：脚本插标记 → 引擎切标记 → 音效字节进合成音频。
+         * 此时 App 侧再应用衔接规则就是同一处响两遍，必须跳过（12-14 用户令：两条通道要分开）。
+         *
+         * 否 = 外置引擎（UTTS 等不认标记，或脚本没绑到它）：衔接音效只能由
+         * App 的 paragraphEffects 播放。系统 TTS 通道永远走这一支。
+         */
+        @JvmStatic
+        fun isEngineConsumingSfxMarkers(): Boolean {
+            val ttsEngine = ReadAloud.ttsEngine
+            if (ttsEngine.isNullOrBlank() || !StringUtils.isNumeric(ttsEngine)) return false
+            val engineName = "http:$ttsEngine"
+            return try {
+                val engine = appDb.httpTTSDao.get(ttsEngine.toLong()) ?: return false
+                // 只有 @js 引擎的脚本会自己切 (xx音效)（内置TTS插件的 JS 里就是这段）。
+                // 光看「脚本绑了哪个引擎」不够：用户把脚本误绑到外置引擎时，
+                // 外置引擎不认标记，这时仍应由 App 播，不能跟着跳过。
+                val jsUrl = engine.url.orEmpty()
+                if (!jsUrl.startsWith("@js:") || !jsUrl.contains("音效")) return false
+                appDb.ttsScriptDao.all.any { script ->
+                    script.isEnabled &&
+                            // 内置脚本认 id；用户自己重写/重建的脚本按内容识别
+                            (script.id == ENGINE_SFX_SCRIPT_ID ||
+                                    script.code.contains("ttsrv-replaces4.json")) &&
+                            script.bindTtsEngines.split(',', '，')
+                                .map { it.trim() }
+                                .any { it.isNotEmpty() && it == engineName }
+                }
+            } catch (e: Exception) {
+                false
             }
         }
 
@@ -581,7 +629,7 @@ abstract class BaseReadAloudService : BaseService(),
 
         /**
          * 供合并流程使用：对文本应用当前模式的音效替换规则并提取音效标记。
-         * 与朗读实听同一套规则（含衔接音效），导出与听到的一致。
+         * 与朗读实听同一套规则；引擎自己消费标记时衔接音效已拼进音频，这里不再加，避免导出重响。
          * 返回 (去掉标记后的净文本, 音效列表)，不依赖播放时的 paragraphEffects 状态。
          * 可在无 service 实例时静态调用（如目录界面手动保存）。
          */
