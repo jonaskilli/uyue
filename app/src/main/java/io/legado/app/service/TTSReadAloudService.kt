@@ -1766,6 +1766,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 让那次本该执行的 stop()+代次自增被跳过（在途合成没被掐、代次没变，
             // 旧段 -3 会被误判成新段的真失败）。见 lastActionWasStop 注释。
             lastActionWasStop = false
+            // 12-15 复核：prev/next/seek 已改成「不清进度再 play」，但这里早退后
+            // 没有循环在跑，文件会停在 playing=true ⇒ 读方要等 15 秒才收。
+            io.legado.app.help.ReadProgressFile.clear()
             return
         }
         pendingPlay = false
@@ -1783,15 +1786,23 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         exoPlayer.clearMediaItems()
         if (!requestFocus()) {
             lastActionWasStop = false
+            // 12-15：拿不到焦点也早退，同上——立刻标「不在播了」
+            io.legado.app.help.ReadProgressFile.clear()
             return
         }
         if (contentList.isEmpty()) {
             AppLog.putDebug("朗读列表为空")
             lastActionWasStop = false
+            io.legado.app.help.ReadProgressFile.clear()
             ReadBook.readAloud()
             return
         }
         super.play(affectBgm)
+        // 12-15 复核：lastNowSpeak 原来只在 stopSubtitleSync 复位；经 onStartCommand(play)
+        // 换书/换章或变速重启时，若新段号恰好等于旧段号，段报告整段不写、4s 心跳只给旧
+        // 快照续命 ⇒ 整段显示旧书/旧章。play() 是「重新起播」的权威入口，这里复位一次
+        //（代价只是多写一次进度文件）。
+        lastNowSpeak = -1
         // 12-15：播放一起就把字幕/心跳循环拉起来——合成等待期间 exoPlayer 还没出声，
         // 但心跳必须先跑，否则「正在朗读」在等首段时就会过期消失。
         // startSubtitleSync 自带 isActive 守卫，重复调用无副作用。
@@ -2075,6 +2086,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 if (exoPlayer.playbackState == Player.STATE_READY) {
                     exoPlayer.play()
                     upPlayPos()
+                    // 12-15：暂停恢复走这里（不经 play()），同段恢复要立刻重报一次，
+                    // 否则 lastNowSpeak 没复位、段号没变，要等 4s 心跳（touch 会复活但更慢）。
+                    lastNowSpeak = -1
                     startSubtitleSync()
                 } else {
                     play()
@@ -2647,15 +2661,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         lastProgressHeartbeatMs = System.currentTimeMillis()
                     }
                     // 心跳：4 秒一跳（读方 STALE_MS=15s，留 11 秒余量）。
-                    // revive=true：暂停时 clear() 只把 playing 置 false、保留段字段，
-                    // 恢复后靠这里立刻复活，不必等下一段 report。
+                    // 主路径是首轮 report 重写 playing=true（play()/resume 都会复位
+                    // lastNowSpeak）；revive=true 是兜底——report 写失败/文件被外部删时
+                    // 靠它复活（见 ReadProgressFile.touch 注释）。
                     val nowHb = System.currentTimeMillis()
                     if (nowHb - lastProgressHeartbeatMs >= PROGRESS_HEARTBEAT_MS) {
                         if (!io.legado.app.help.ReadProgressFile.touch(revive = true)) {
                             // 文件被清/写失败时 touch 补不回来，而段号没变又不会再走
-                            // 上面的 report 分支——这里直接用当前段补写一次
-                            //（report 的 lastPlaying 去重允许这种「同段复活」）。
-                            reportProgress(segNow)
+                            // 上面的 report 分支——这里直接用当前段强制补写一次
+                            //（force=true 跳过同段去重，否则 touch 失败后 report 也会被挡）。
+                            reportProgress(segNow, force = true)
                         }
                         lastProgressHeartbeatMs = nowHb
                     }
@@ -2691,7 +2706,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 段切换与心跳补写**共用这一份参数**——章序/总段数/正文/书章/缓冲/笔号必须逐项一致；
      * 各写一套必然漂移（历史教训：章序与段表不同源，导致「正在朗读」对不上卡）。
      */
-    private fun reportProgress(segNow: Int) {
+    private fun reportProgress(segNow: Int, force: Boolean = false) {
         io.legado.app.help.ReadProgressFile.report(
             // ===== 12-12（用户报「日志章节判断不准、正在朗读对不上」）：章序与段表同源 =====
             //
@@ -2762,6 +2777,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             currentSubIndex(segNow).also { lastSubIndex = it },
             // 12-09（复核建议 ⑨）：本段笔数，UTTS 只点亮最后一轮那几张卡
             currentPenCount(segNow),
+            // 12-15：心跳兜底强制重写（跳过同段去重）
+            force = force,
         )
     }
 

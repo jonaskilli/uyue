@@ -58,14 +58,21 @@ object ReadProgressFile {
      */
     private fun writeAtomic(f: File, text: String) {
         val tmp = File(f.parentFile, f.name + ".tmp")
-        tmp.writeText(text)
-        // POSIX rename(2) 会原子替换目标；Android/FUSE 上 File.renameTo 走的就是它。
-        if (tmp.renameTo(f)) return
-        // ⚠️ 失败时**不要**先 delete(f) 再 rename：删目标会出现「文件不存在」的窗口，
-        // 读方（UTTS 日志页）正好读到就会把「正在朗读」整块闪没——这正是要修的毛病。
-        // 退回原地覆盖（非原子，但不会让文件消失），tmp 随后清掉。
-        f.writeText(text)
-        tmp.delete()
+        try {
+            tmp.writeText(text)
+            // POSIX rename(2) 会原子替换目标；Android/FUSE 上 File.renameTo 走的就是它。
+            if (tmp.renameTo(f)) return
+            // ⚠️ 失败时**不要**先 delete(f) 再 rename：删目标会出现「文件不存在」的窗口，
+            // 读方（UTTS 日志页）正好读到就会把「正在朗读」整块闪没——这正是要修的毛病。
+            // 退回原地覆盖（非原子，但不会让文件消失）。
+            f.writeText(text)
+        } finally {
+            // 12-15 复核：原地覆盖抛异常时 tmp 会留在共享目录里，这里统一清掉。
+            // ⚠️ 不能写 `if (tmp.exists()) tmp.delete()`：rename 成功后旧 tmp 路径不存在，
+            // exists() 为 false 看着无害，但某些 FUSE 的 stat 有延迟，留个兜底 delete 更稳；
+            // delete 不存在文件只返回 false，无副作用。
+            tmp.delete()
+        }
     }
 
     /** 读的人可以用它判断数据新鲜度：超过这个时间视为没有在朗读 */
@@ -149,13 +156,17 @@ object ReadProgressFile {
         //（正文一模一样，但那张不是正在念的卡，跟随滚动也会跳到旧卡）。
         // UTTS 拿 `penCount` 取 `takeLast(penCount)` 就是"只认最后一轮"，无需猜轮次。
         penCount: Int = -1,
+        // 12-15 复核：true=跳过同段去重，强制重写（心跳兜底时 touch 失败后的补写用）。
+        force: Boolean = false,
     ) {
         // 同一段重复上报直接跳过：字幕同步循环 200ms 一跳，不挡会产生大量无谓写盘。
         // ⚠️ 12-15：去重必须带 lastPlaying——暂停时 clear() 只把 playing 置 false、
         // 保留 lastBook/lastSeg（见 clear 注释），若这里只看段号，恢复播放时同一段
         // 会被去重直接 return，playing 再也回不来（「正在朗读」整段消失的第二个成因）。
         val book = bookName
-        if (lastPlaying && book == lastBook && chapterIndex == lastChapterIdx && segIndex == lastSeg) return
+        if (!force && lastPlaying && book == lastBook && chapterIndex == lastChapterIdx &&
+            segIndex == lastSeg
+        ) return
         // 12-15：last* 改到**写成功之后**再更新。旧写法先记账后写盘，一旦这次写失败，
         // 后续同一段的 report 会被幂等挡掉，进度就永久卡住（要等下一段才自愈）。
         var written = false
@@ -174,6 +185,16 @@ object ReadProgressFile {
                 val json = if (f.exists()) {
                     runCatching { JSONObject(f.readText()) }.getOrElse { JSONObject() }
                 } else JSONObject()
+                // 12-15 复核：换了书，文件里还留着上一本书的合成前沿——clear() 现在保留
+                // 字段，UTTS 吸顶「合成进度」行（readRaw 宽限 30 分钟）会在停读 A 书→
+                // 立刻开 B 书的空窗里挂 A 书的进度，直到 B 书首笔提交（不成则挂半小时）。
+                // 换书时把合成前沿清掉，只留播放组（新书的合成前沿由 reportSynthFront 重写）。
+                if (book != json.optString("book") && json.optInt("synthChapterIndex", -1) >= 0) {
+                    json.remove("synthChapterIndex")
+                    json.remove("synthSegIndex")
+                    json.remove("synthChapterTitle")
+                    json.remove("synthTotalSegs")
+                }
                 json.put("book", book)
                 json.put("chapterTitle", chapterTitle)
                 // 播放组：UTTS 用它定位「正在朗读」那条卡
@@ -273,11 +294,10 @@ object ReadProgressFile {
                 val json = runCatching { JSONObject(f.readText()) }.getOrElse { return false }
                 val playing = json.optBoolean("playing", false)
                 if (!playing) {
-                    // ===== 12-15：复活 =====
-                    // 心跳只在「服务在播且未暂停」时调用（见 TTSReadSubtitleSync），
-                    // 此时文件里的 playing=false 只可能来自暂停/播放侧重启窗口的 clear()。
-                    // 旧实现一律拒绝复活，于是恢复播放后要等下一段 report 才回来——
-                    // 长段/慢合成时「正在朗读」就整段消失。
+                    // ===== 12-15：复活（兜底路径）=====
+                    // 心跳只在「服务在播且未暂停」时调用。正常情况下恢复播放会先经首轮
+                    // report 把 playing 写回 true（play()/resume 都复位 lastNowSpeak），
+                    // 走不到这里；只有 report 写失败/文件被外部删时 revive 才有意义。
                     // 复活前要求文件里仍有可用的段信息，避免写出「空书章但正在朗读」。
                     if (!revive) return false
                     if (json.optString("book").isEmpty() || json.optInt("segIndex", -1) < 0) {
@@ -393,8 +413,8 @@ object ReadProgressFile {
      *
      * 旧实现写一份瘦身 JSON（只有 playing/at），把 book/chapterTitle/segIndex/正文
      * 以及**合成前沿字段**全抹掉。两个后果：
-     *   ① 暂停→恢复时，[touch] 没有段信息可复活（现在 revive 路径要求 book/segIndex），
-     *      「正在朗读」要等下一段 report 才回来——长段/慢合成时整段消失；
+     *   ① 暂停→恢复时，首轮 report 若还没跑到（或写失败），[touch] 的 revive 兜底
+     *      没有段信息可用；保留字段后它才救得回来（主路径仍是 report 重写）；
      *   ② UTTS 吸顶「合成进度」行依赖合成前沿字段，停止后本来要照显示，
      *      瘦身文件会让它整行空掉（12-11 那边只能靠 1 秒迟滞兜，治标）。
      * 保留字段后：playing=false 仍能立刻让读方判「不在播了」，同时数据不丢。
