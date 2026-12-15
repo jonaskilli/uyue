@@ -24,7 +24,10 @@ import java.io.File
  * 这里只落 index，显示层的「第N章」由读的人现拼——与墨听 PanelLog 的章节锚同思路。
  *
  * ## 写入频率
- * 只在**段落切换**时写一次（不是定时写），一段通常 3~5 秒，开销可以忽略。
+ * · 段落切换写一次完整快照；
+ * · 播放中每 4 秒一次心跳（只改 `at`，供读方判「还在播」，12-15 从 10s 压到 4s）；
+ * · 合成前沿每提交一笔、缓冲数每次刷新各一次。
+ * 全部是小文件原子写（tmp+rename），读写并发时读方不会拿到半截 JSON。
  * 失败一律静默：这是辅助信息，绝不能因为它出错而影响朗读。
  */
 object ReadProgressFile {
@@ -44,6 +47,27 @@ object ReadProgressFile {
      */
     private val ioLock = Any()
 
+    /**
+     * 12-15：原子落盘（tmp + rename）。
+     *
+     * 旧写法 `f.writeText(json)` 是先截断再写：UTTS 侧日志页用 FileObserver 事件驱动，
+     * 每次写都会立刻读盘；若恰好读在「已截断、还没写完」的窗口里，JSONObject 解析失败
+     * 返回 null ⇒ `playingSnap=null` ⇒「正在朗读」高亮、跟随锚点、复位浮钮一起闪没，
+     * 下一秒再读回来 —— 用户实报「正在朗读标记还是会突然消失」的写入侧根因。
+     * tmp+rename 让读方要么看到旧完整文件、要么看到新完整文件，不存在半截。
+     */
+    private fun writeAtomic(f: File, text: String) {
+        val tmp = File(f.parentFile, f.name + ".tmp")
+        tmp.writeText(text)
+        // POSIX rename(2) 会原子替换目标；Android/FUSE 上 File.renameTo 走的就是它。
+        if (tmp.renameTo(f)) return
+        // ⚠️ 失败时**不要**先 delete(f) 再 rename：删目标会出现「文件不存在」的窗口，
+        // 读方（UTTS 日志页）正好读到就会把「正在朗读」整块闪没——这正是要修的毛病。
+        // 退回原地覆盖（非原子，但不会让文件消失），tmp 随后清掉。
+        f.writeText(text)
+        tmp.delete()
+    }
+
     /** 读的人可以用它判断数据新鲜度：超过这个时间视为没有在朗读 */
     const val STALE_MS = 15_000L
 
@@ -53,6 +77,18 @@ object ReadProgressFile {
     private var lastChapterIdx = -1
     @Volatile
     private var lastSeg = -1
+
+    /**
+     * 12-15：上一次写入时是否 playing=true。
+     *
+     * 用于两件事：
+     *  ① [report] 的幂等去重必须带上它——`clear()` 只把 playing 置 false、
+     *    不再清 lastBook/lastSeg（为了让 [touch] 能复活），若去重不带这个标志，
+     *     暂停后同一段恢复播放时 report 会直接 return，playing 永远回不来；
+     *  ② [touch] 的复活路径判断。
+     */
+    @Volatile
+    private var lastPlaying = false
 
     /**
      * 段落开始朗读时调用。
@@ -114,12 +150,15 @@ object ReadProgressFile {
         // UTTS 拿 `penCount` 取 `takeLast(penCount)` 就是"只认最后一轮"，无需猜轮次。
         penCount: Int = -1,
     ) {
-        // 同一段重复上报直接跳过：字幕同步循环 200ms 一跳，不挡会产生大量无谓写盘
+        // 同一段重复上报直接跳过：字幕同步循环 200ms 一跳，不挡会产生大量无谓写盘。
+        // ⚠️ 12-15：去重必须带 lastPlaying——暂停时 clear() 只把 playing 置 false、
+        // 保留 lastBook/lastSeg（见 clear 注释），若这里只看段号，恢复播放时同一段
+        // 会被去重直接 return，playing 再也回不来（「正在朗读」整段消失的第二个成因）。
         val book = bookName
-        if (book == lastBook && chapterIndex == lastChapterIdx && segIndex == lastSeg) return
-        lastBook = book
-        lastChapterIdx = chapterIndex
-        lastSeg = segIndex
+        if (lastPlaying && book == lastBook && chapterIndex == lastChapterIdx && segIndex == lastSeg) return
+        // 12-15：last* 改到**写成功之后**再更新。旧写法先记账后写盘，一旦这次写失败，
+        // 后续同一段的 report 会被幂等挡掉，进度就永久卡住（要等下一段才自愈）。
+        var written = false
         runCatching {
             val dir = File(EngineDataDir.baseDir())
             if (!dir.exists()) dir.mkdirs()
@@ -160,11 +199,18 @@ object ReadProgressFile {
                     json.put("bufferedAheadAtChapter", chapterIndex)
                 }
                 json.put("at", System.currentTimeMillis())
-                f.writeText(json.toString())
+                writeAtomic(f, json.toString())
+                written = true
             }
         }.onFailure {
             // 辅助信息，失败不打扰用户，只在 AppLog 留痕
             AppLog.putDebug("朗读进度写入失败: ${it.localizedMessage}")
+        }
+        if (written) {
+            lastBook = book
+            lastChapterIdx = chapterIndex
+            lastSeg = segIndex
+            lastPlaying = true
         }
     }
 
@@ -195,7 +241,7 @@ object ReadProgressFile {
                 ) return
                 json.put("subIndex", subIdx)
                 if (penCount > 0) json.put("penCount", penCount)
-                f.writeText(json.toString())
+                writeAtomic(f, json.toString())
             }
         }.onFailure {
             AppLog.putDebug("朗读进度笔号写入失败: ${it.localizedMessage}")
@@ -215,7 +261,7 @@ object ReadProgressFile {
      *
      * @return true=真的写了盘（调用方节流用）
      */
-    fun touch(): Boolean {
+    fun touch(revive: Boolean = false): Boolean {
         // 有在播的段才刷：从没 report 过（lastSeg<0）就不该写出 playing=true
         if (lastSeg < 0) return false
         val dir = File(EngineDataDir.baseDir())
@@ -225,11 +271,24 @@ object ReadProgressFile {
                 val f = File(dir, FILE_NAME)
                 if (!f.exists()) return false
                 val json = runCatching { JSONObject(f.readText()) }.getOrElse { return false }
-                // 已停（clear 写过 playing=false）就别把它救活
-                if (!json.optBoolean("playing", false)) return false
+                val playing = json.optBoolean("playing", false)
+                if (!playing) {
+                    // ===== 12-15：复活 =====
+                    // 心跳只在「服务在播且未暂停」时调用（见 TTSReadSubtitleSync），
+                    // 此时文件里的 playing=false 只可能来自暂停/播放侧重启窗口的 clear()。
+                    // 旧实现一律拒绝复活，于是恢复播放后要等下一段 report 才回来——
+                    // 长段/慢合成时「正在朗读」就整段消失。
+                    // 复活前要求文件里仍有可用的段信息，避免写出「空书章但正在朗读」。
+                    if (!revive) return false
+                    if (json.optString("book").isEmpty() || json.optInt("segIndex", -1) < 0) {
+                        return false
+                    }
+                    json.put("playing", true)
+                }
                 json.put("at", System.currentTimeMillis())
-                f.writeText(json.toString())
+                writeAtomic(f, json.toString())
             }
+            lastPlaying = true
             true
         }.getOrElse { false }
     }
@@ -260,7 +319,7 @@ object ReadProgressFile {
                 json.put("synthChapterTitle", chapterTitle)
                 // 前沿章总段数：UTTS 进度行「第x章 3/25」的分母（该章已完成段数的上限）
                 json.put("synthTotalSegs", totalSegs)
-                f.writeText(json.toString())
+                writeAtomic(f, json.toString())
             }
         }.onFailure {
             AppLog.putDebug("合成前沿写入失败: ${it.localizedMessage}")
@@ -320,27 +379,41 @@ object ReadProgressFile {
                 json.put("bufferedAheadAtChapter", json.optInt("chapterIndex", -1))
                 if (seq >= 0) json.put("bufferedAheadSeq", seq)
                 json.put("at", System.currentTimeMillis())
-                f.writeText(json.toString())
+                writeAtomic(f, json.toString())
             }
         }.onFailure {
             AppLog.putDebug("缓冲数刷新写入失败: ${it.localizedMessage}")
         }
     }
 
-    /** 停止/暂停朗读时调用：让读的人立刻知道「不在播了」，不必等 STALE_MS 超时 */
+    /**
+     * 停止/暂停朗读时调用：让读的人立刻知道「不在播了」，不必等 STALE_MS 超时。
+     *
+     * ===== 12-15 改：只把 playing 置 false，**保留其余字段** =====
+     *
+     * 旧实现写一份瘦身 JSON（只有 playing/at），把 book/chapterTitle/segIndex/正文
+     * 以及**合成前沿字段**全抹掉。两个后果：
+     *   ① 暂停→恢复时，[touch] 没有段信息可复活（现在 revive 路径要求 book/segIndex），
+     *      「正在朗读」要等下一段 report 才回来——长段/慢合成时整段消失；
+     *   ② UTTS 吸顶「合成进度」行依赖合成前沿字段，停止后本来要照显示，
+     *      瘦身文件会让它整行空掉（12-11 那边只能靠 1 秒迟滞兜，治标）。
+     * 保留字段后：playing=false 仍能立刻让读方判「不在播了」，同时数据不丢。
+     */
     fun clear() {
-        lastBook = ""
-        lastChapterIdx = -1
-        lastSeg = -1
+        // ⚠️ 不重置 lastBook/lastChapterIdx/lastSeg：它们要与文件里的字段一起保留，
+        // 供 [touch] 复活；用 lastPlaying=false 表达「当前没在播」。
+        lastPlaying = false
         runCatching {
             val dir = File(EngineDataDir.baseDir())
             if (!dir.exists()) dir.mkdirs()
-            val json = JSONObject().apply {
-                put("playing", false)
-                put("at", System.currentTimeMillis())
-            }
             synchronized(ioLock) {
-                File(dir, FILE_NAME).writeText(json.toString())
+                val f = File(dir, FILE_NAME)
+                val json = if (f.exists()) {
+                    runCatching { JSONObject(f.readText()) }.getOrElse { JSONObject() }
+                } else JSONObject()
+                json.put("playing", false)
+                json.put("at", System.currentTimeMillis())
+                writeAtomic(f, json.toString())
             }
         }
     }

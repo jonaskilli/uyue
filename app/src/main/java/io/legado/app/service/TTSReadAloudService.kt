@@ -781,11 +781,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 if (n < 0) return@runCatching
                 // 12-04 复核备注：cancel 是 best-effort——正在跑的 countBufferedAhead 是
                 // 阻塞式（旧实现 File.exists 链），取消信号中途不会打断它，算完仍会走到这里。
-                // stopSubtitleSync 里 cancel 之后 ReadProgressFile.clear() 已经把进度文件清空，
-                // 若这笔恰好在清空后才 reportBufferedAhead，就会把 bufferedAheadSegs 写回去
-                // ⇒ 日志页那条「正在朗读」幽灵行偶发复活（纯显示、自愈、不崩）。
-                // 自查一次 isActive 挡掉绝大多数窗口；剩下的窄窗口靠 reportBufferedAhead
-                // 内部的「文件不存在就 return」兜底（clear() 会把文件内容清掉）。
+                // stopSubtitleSync 里 cancel 之后 ReadProgressFile.clear() 已把 playing 置 false
+                // （12-15 起保留其余字段），若这笔恰好在清空后才 reportBufferedAhead，
+                // 它只会改缓冲字段、**不会**把 playing 写回 true，所以不会让「正在朗读」复活。
+                // 自查一次 isActive 挡掉绝大多数无谓写盘。
                 if (!isActive) return@runCatching
                 // 12-06：把「算这个 n 时的段号」一起落盘，读方据此校验是否过期。
                 // 12-07：seq 用来挡「旧序号覆盖新值」（见上方注释）。
@@ -1793,6 +1792,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             return
         }
         super.play(affectBgm)
+        // 12-15：播放一起就把字幕/心跳循环拉起来——合成等待期间 exoPlayer 还没出声，
+        // 但心跳必须先跑，否则「正在朗读」在等首段时就会过期消失。
+        // startSubtitleSync 自带 isActive 守卫，重复调用无副作用。
+        startSubtitleSync()
         val sysTtsPkg = AppConfig.sysTtsPackageName
         if (!sysTtsPkg.isNullOrBlank()) {
             TtsEngineActivator.activateTtsEngine(this, sysTtsPkg)
@@ -2031,7 +2034,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         synthesisTask?.cancel()
         playIndexJob?.cancel()
         silentPlayCheckJob?.cancel()
-        stopSubtitleSync()
+        // 12-15：playStop 的调用方（prevP/nextP）紧接着会 play()，不清进度文件（见 stopSubtitleSync 注释）
+        stopSubtitleSync(clearProgress = false)
         // 11-13 S1/S2 实锤：nextP() 先走 playStop() 再进 play()，代次自增却只挂在
         // play() 里——stop() 掐出的 -3 回调抢先到达，合成协程查代次未变，
         // 把「自己掐的」误判成真失败 → 原段 _retry 重合成（白付一次 API），
@@ -2627,140 +2631,141 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         if (subtitleSyncJob?.isActive == true) return
         subtitleSyncJob = lifecycleScope.launch {
             while (isActive) {
-                // ===== 12-14（用户实报「正在朗读那条日志偶尔会消失」）：心跳挪到「未暂停」门 =====
+                // ===== 12-15（用户实报「正在朗读标记仍会突然消失」）：段报告挪出「出声」门 =====
                 //
-                // 旧结构整个循环体都挂在 `exoPlayer.isPlaying` 上，于是**播放器没在出声的
-                // 时段**（等下一段合成、缓冲、切章排版）循环体整块跳过 ⇒ `readProgress.json`
-                // 的 `at` 不再刷新。UTTS 侧 `read()` 的判据是 `playing && now-at <= 15s`，
-                // 一旦这段等待超过 15 秒就判过期 ⇒「正在朗读」高亮、跟随锚点、复位浮钮
-                // 一起消失，直到下一段真正出声才回来。这正是用户说的「偶尔消失、不清楚
-                // 怎么触发」——它取决于这一段合成花了多久（真机本场 12 次 >10s、1 次 17s）。
-                //
-                // 现在：字幕/音效这类**只能跟着声音走**的逻辑仍挂在 isPlaying 上；
-                // 心跳单独挂在 `isPlay()`（=已开始朗读且未暂停）上——只要用户没停，
-                // 就让读方知道「我还在读，只是这段还在准备」。
+                // 旧结构把 report() 放在 `if (!pause && exoPlayer.isPlaying)` 里：暂停恢复、
+                // 跳段/切章后，新段要等第一帧音频**真正出声**才写盘；这段等待可能好几秒
+                // （等合成/缓冲），读方（UTTS）15 秒判过期后「正在朗读」高亮/跟随/复位键
+                // 就整段消失。现在只要服务在播且未暂停：段号一变就报，不等声音；
+                // 字幕更新/音效这类只能跟声音走的逻辑仍留在 isPlaying 门内。
                 if (!pause && isPlay()) {
-                    val nowHb = System.currentTimeMillis()
-                    if (nowHb - lastProgressHeartbeatMs >= PROGRESS_HEARTBEAT_MS) {
-                        io.legado.app.help.ReadProgressFile.touch()
-                        lastProgressHeartbeatMs = nowHb
-                    }
-                }
-                if (!pause && exoPlayer.isPlaying) {
-                    // ===== 12-07 复核修（must-fix ②）：段号只读一次 =====
-                    //
-                    // `nowSpeak` 不是常量：`newReadAloud()` 在 IO 线程（`execute(Dispatchers.IO)`）
-                    // 里会重设它。而下面 `report(...)` 与 `countBufferedAhead(...)` 原本
-                    // **各自独立读一次** `nowSpeak` —— 两次读之间若被切章改掉，
-                    // 就会拿「新段号 + 按旧段号算的缓冲数」写盘，正是要治的那个错位。
-                    // 读一次存局部变量，两处都用它，顺带保证 report 内部 segIndex 与
-                    // bufferedAhead 出自同一个段号。
                     val segNow = nowSpeak
                     if (segNow != lastNowSpeak) {
                         prepareSubtitles()
-                        // 11-14：段落切换即上报播放进度（供 UTTS 日志页定位「正在朗读」
-                        // 与算合成进度）。只在段切换时写一次，不是定时写；失败静默。
-                        // segText=本段正文前 60 字，UTTS 靠它匹配日志卡片（日志无段号字段）。
-                        io.legado.app.help.ReadProgressFile.report(
-                            // ===== 12-12（用户报「日志章节判断不准、正在朗读对不上」）：章序与段表同源 =====
-                            //
-                            // 旧写 `ReadBook.durChapterIndex`：那是**当前播放章**，段表却可能还是
-                            // 上一章的（切章空窗——`resumeReadAloud()` 只发状态不重建段表）。
-                            // 于是这份快照四个字段互相打架：
-                            //   chapterIndex = 新章（如第5章）
-                            //   chapterTitle = 段表所属章（第3章）
-                            //   segIndex / segText / totalSegs = 第3章段表里的东西
-                            // UTTS 日志页拿 chapterIndex 画「第N章」（TtsLogScreen.kt:2876），
-                            // 又拿「段号+章名」去锚「正在朗读」卡（LogScreen.kt 的 matchesSeg）⇒
-                            // 显示第5章、锚的却是第3章的卡，就是用户看到的「对不上」；
-                            // 顺带 `synthChapterIndex != chapterIndex` 那几处交叉判断也会误判。
-                            //
-                            // 本函数其余字段全部来自 contentList / textChapter，章序也必须同源，
-                            // 统一取「段表建于第几章」；未建过表（-1）才退回当前章。
-                            // 正常播放时两者恒等，行为不变；只在切章窗口里有差别，而那正是要修的。
-                            if (contentListChapterIndex >= 0) contentListChapterIndex
-                            else ReadBook.durChapterIndex,
-                            segNow,
-                            // 12-05：与 UTTS 日志分母同源（真实段数，不含末尾章末占位段）。
-                            // 旧口径 contentList.size 把那个「 」占位段也算进总段数，
-                            // UTTS 进度行的分母因此比日志卡上的分母大 1，两个数各拍一个。
-                            (contentList.size - 1).coerceAtLeast(0),
-                            contentList.getOrNull(segNow).orEmpty(),
-                            // 11-23 21:5x：书名/章名与段表同源（黄条指错书的根治）。
-                            // bookName 来自 readAloudBookName（与 textChapter 同一次快照，
-                            // bookUrl 对不上时为空串=UTTS 不显示黄条）；chapterTitle 就是
-                            // 本服务段表所属那一章的标题，不再让读方另读 ReadBook.curTextChapter。
-                            readAloudBookName,
-                            // ===== 12-14（用户实报「正在朗读那条日志偶尔消失」）：章名改用显示章名 =====
-                            //
-                            // 旧值取 `textChapter.chapter.title`（**原始**章名），而日志行那一侧的
-                            // 章名是 `displayTitleOfCurrentChapter()`（替换规则 + 引号修复后的
-                            // **显示**章名，见 12-05 那次同源修复）。
-                            // UTTS 侧 matchesSeg 的判据是「段号相等 **且** 章名相等」——
-                            // 只要这本书配了改标题的替换规则（或开了引号修复），两个字符串
-                            // 就不相等 ⇒ 当前段一张卡都匹配不上 ⇒「正在朗读」高亮、跟随锚点、
-                            // 复位浮钮一起消失，且**只在有替换规则的书上复现**，正是用户说的
-                            // 「偶尔消失、不清楚怎么触发」。
-                            // 缓存键仍用原始章名（改它会让全量缓存失效，见 synthesizeSingle），
-                            // 这里只统一**上报给日志页**的那一份。
-                            displayTitleOfCurrentChapter()
-                                .ifBlank { textChapter?.chapter?.title ?: textChapter?.title ?: "" },
-                            // 12-04 补回：段切换时同步刷新缓冲段数。
-                            // 不传的话数字会卡在旧值上，而 UTTS 是拿它往**新播放位置**上画的，
-                            // 越听越偏（长段更明显，只靠 15s touch() 续命时整段纹丝不动）。
-                            // 算不出来时 countBufferedAhead 返回 -1 = 保持旧值不动。
-                            //
-                            // ===== 12-06 修：**同步算好，与播放位置同一次写盘** =====
-                            //
-                            // 旧写法这里传 -1（=本笔不动这个字段），数字靠另一笔异步
-                            // `reportBufferedAhead()` 补写。于是有一个必然的错位窗口：
-                            // 段号先跳到新段、缓冲数还停在上一个段号算出来的值 ⇒
-                            // UTTS 拿「新播放位置 + 旧缓冲数」画，**数字永远偏小一段**。
-                            // 用户报的「缓冲段数总是有误差」有一半来自这里。
-                            //
-                            // 口径重定后 countBufferedAhead 已是 O(1) 减法，12-04 时代
-                            // 「扫 400+ 次 stat 会卡主线程 0.5~2 秒」的前提已不存在，
-                            // 直接算完随 report 一起落盘，两字段天然同一时刻。
-                            // 返回 -1（算不出）时 report 内部仍按「本笔没算」处理，保持旧值。
-                            countBufferedAhead(segNow),
-                            // 12-09（点卡起读）：当前播到本段**第几笔**。
-                            // 按播放毫秒位置对照旁挂表（SegMapFile）：落在哪一笔的
-                            // [startMs, endMs) 区间就是第几笔。表缺失/单笔段 = 0（段首笔）。
-                            // UTTS 日志页按 (segIndex, subIndex) 只点亮那一张卡，
-                            // 不再整段全亮。缓存文件名与写入侧同键（getCacheFileForText 口径）。
-                            currentSubIndex(segNow).also { lastSubIndex = it },
-                            // 12-09（复核建议 ⑨）：本段笔数，UTTS 只点亮最后一轮那几张卡
-                            currentPenCount(segNow),
-                        )
+                        reportProgress(segNow)
                         lastNowSpeak = segNow
                         lastProgressHeartbeatMs = System.currentTimeMillis()
-                    } else if (isPlay()) {
-                        // 11-15 那版心跳**已上移**到循环开头（12-14），这里不再重复刷 `at`。
-                        // 一个信号只能有一个源：两处并存时，循环开头那处（isPlay 门）
-                        // 恒先执行并把 lastProgressHeartbeatMs 推到 now ⇒ 本处节流恒不成立，
-                        // 留着就是一条**永不生效**的死分支，还会让后人以为心跳仍挂 isPlaying。
-                        // ===== 12-09（点卡起读）：段内笔变化时单独更新 subIndex =====
-                        // report() 只在段切换写一次、幂等拦掉段内更新，而声音在段内
-                        // 逐笔推进，「正在朗读」的卡要跟着挪 → 这里每 200ms 算一次
-                        // 当前笔，变了才写盘（reportSubIndex 只改 subIndex 一个字段）。
-                        val subNow = currentSubIndex(segNow)
-                        if (subNow != lastSubIndex) {
-                            lastSubIndex = subNow
-                            io.legado.app.help.ReadProgressFile.reportSubIndex(
-                                ReadBook.durChapterIndex, segNow, subNow, currentPenCount(segNow)
-                            )
-                        }
                     }
-                    updateSubtitle()
-                    // 检查并触发音效
-                    checkAndPlayEffects(exoPlayer.duration, exoPlayer.currentPosition)
+                    // 心跳：4 秒一跳（读方 STALE_MS=15s，留 11 秒余量）。
+                    // revive=true：暂停时 clear() 只把 playing 置 false、保留段字段，
+                    // 恢复后靠这里立刻复活，不必等下一段 report。
+                    val nowHb = System.currentTimeMillis()
+                    if (nowHb - lastProgressHeartbeatMs >= PROGRESS_HEARTBEAT_MS) {
+                        if (!io.legado.app.help.ReadProgressFile.touch(revive = true)) {
+                            // 文件被清/写失败时 touch 补不回来，而段号没变又不会再走
+                            // 上面的 report 分支——这里直接用当前段补写一次
+                            //（report 的 lastPlaying 去重允许这种「同段复活」）。
+                            reportProgress(segNow)
+                        }
+                        lastProgressHeartbeatMs = nowHb
+                    }
+                    if (exoPlayer.isPlaying) {
+                        // 段内笔变化 → 只刷新 subIndex（整段字段上面已写过）
+                        if (segNow == lastNowSpeak) {
+                            val subNow = currentSubIndex(segNow)
+                            if (subNow != lastSubIndex) {
+                                lastSubIndex = subNow
+                                io.legado.app.help.ReadProgressFile.reportSubIndex(
+                                    // 12-15：章序与 report() 同源（段表属于哪一章），
+                                    // 旧值用 ReadBook.durChapterIndex，切章窗口里会与
+                                    // report 写的章号打架，subIndex 因此被读方丢弃。
+                                    if (contentListChapterIndex >= 0) contentListChapterIndex
+                                    else ReadBook.durChapterIndex,
+                                    segNow, subNow, currentPenCount(segNow)
+                                )
+                            }
+                        }
+                        updateSubtitle()
+                        // 检查并触发音效
+                        checkAndPlayEffects(exoPlayer.duration, exoPlayer.currentPosition)
+                    }
                 }
                 delay(200)
             }
         }
     }
 
-    private fun stopSubtitleSync() {
+    /**
+     * 12-15：把「当前段播放进度」整体写盘。
+     *
+     * 段切换与心跳补写**共用这一份参数**——章序/总段数/正文/书章/缓冲/笔号必须逐项一致；
+     * 各写一套必然漂移（历史教训：章序与段表不同源，导致「正在朗读」对不上卡）。
+     */
+    private fun reportProgress(segNow: Int) {
+        io.legado.app.help.ReadProgressFile.report(
+            // ===== 12-12（用户报「日志章节判断不准、正在朗读对不上」）：章序与段表同源 =====
+            //
+            // 旧写 `ReadBook.durChapterIndex`：那是**当前播放章**，段表却可能还是
+            // 上一章的（切章空窗——`resumeReadAloud()` 只发状态不重建段表）。
+            // 于是这份快照四个字段互相打架：
+            //   chapterIndex = 新章（如第5章）
+            //   chapterTitle = 段表所属章（第3章）
+            //   segIndex / segText / totalSegs = 第3章段表里的东西
+            // UTTS 日志页拿 chapterIndex 画「第N章」（TtsLogScreen.kt:2876），
+            // 又拿「段号+章名」去锚「正在朗读」卡（LogScreen.kt 的 matchesSeg）⇒
+            // 显示第5章、锚的却是第3章的卡，就是用户看到的「对不上」；
+            // 顺带 `synthChapterIndex != chapterIndex` 那几处交叉判断也会误判。
+            //
+            // 本函数其余字段全部来自 contentList / textChapter，章序也必须同源，
+            // 统一取「段表建于第几章」；未建过表（-1）才退回当前章。
+            // 正常播放时两者恒等，行为不变；只在切章窗口里有差别，而那正是要修的。
+            if (contentListChapterIndex >= 0) contentListChapterIndex
+            else ReadBook.durChapterIndex,
+            segNow,
+            // 12-05：与 UTTS 日志分母同源（真实段数，不含末尾章末占位段）。
+            // 旧口径 contentList.size 把那个「 」占位段也算进总段数，
+            // UTTS 进度行的分母因此比日志卡上的分母大 1，两个数各拍一个。
+            (contentList.size - 1).coerceAtLeast(0),
+            contentList.getOrNull(segNow).orEmpty(),
+            // 11-23 21:5x：书名/章名与段表同源（黄条指错书的根治）。
+            // bookName 来自 readAloudBookName（与 textChapter 同一次快照，
+            // bookUrl 对不上时为空串=UTTS 不显示黄条）；chapterTitle 就是
+            // 本服务段表所属那一章的标题，不再让读方另读 ReadBook.curTextChapter。
+            readAloudBookName,
+            // ===== 12-14（用户实报「正在朗读那条日志偶尔消失」）：章名改用显示章名 =====
+            //
+            // 旧值取 `textChapter.chapter.title`（**原始**章名），而日志行那一侧的
+            // 章名是 `displayTitleOfCurrentChapter()`（替换规则 + 引号修复后的
+            // **显示**章名，见 12-05 那次同源修复）。
+            // UTTS 侧 matchesSeg 的判据是「段号相等 **且** 章名相等」——
+            // 只要这本书配了改标题的替换规则（或开了引号修复），两个字符串
+            // 就不相等 ⇒ 当前段一张卡都匹配不上 ⇒「正在朗读」高亮、跟随锚点、
+            // 复位浮钮一起消失，且**只在有替换规则的书上复现**，正是用户说的
+            // 「偶尔消失、不清楚怎么触发」。
+            // 缓存键仍用原始章名（改它会让全量缓存失效，见 synthesizeSingle），
+            // 这里只统一**上报给日志页**的那一份。
+            displayTitleOfCurrentChapter()
+                .ifBlank { textChapter?.chapter?.title ?: textChapter?.title ?: "" },
+            // 12-04 补回：段切换时同步刷新缓冲段数。
+            // 不传的话数字会卡在旧值上，而 UTTS 是拿它往**新播放位置**上画的，
+            // 越听越偏（长段更明显，只靠 15s touch() 续命时整段纹丝不动）。
+            // 算不出来时 countBufferedAhead 返回 -1 = 保持旧值不动。
+            //
+            // ===== 12-06 修：**同步算好，与播放位置同一次写盘** =====
+            //
+            // 旧写法这里传 -1（=本笔不动这个字段），数字靠另一笔异步
+            // `reportBufferedAhead()` 补写。于是有一个必然的错位窗口：
+            // 段号先跳到新段、缓冲数还停在上一个段号算出来的值 ⇒
+            // UTTS 拿「新播放位置 + 旧缓冲数」画，**数字永远偏小一段**。
+            // 用户报的「缓冲段数总是有误差」有一半来自这里。
+            //
+            // 口径重定后 countBufferedAhead 已是 O(1) 减法，12-04 时代
+            // 「扫 400+ 次 stat 会卡主线程 0.5~2 秒」的前提已不存在，
+            // 直接算完随 report 一起落盘，两字段天然同一时刻。
+            // 返回 -1（算不出）时 report 内部仍按「本笔没算」处理，保持旧值。
+            countBufferedAhead(segNow),
+            // 12-09（点卡起读）：当前播到本段**第几笔**。
+            // 按播放毫秒位置对照旁挂表（SegMapFile）：落在哪一笔的
+            // [startMs, endMs) 区间就是第几笔。表缺失/单笔段 = 0（段首笔）。
+            // UTTS 日志页按 (segIndex, subIndex) 只点亮那一张卡，
+            // 不再整段全亮。缓存文件名与写入侧同键（getCacheFileForText 口径）。
+            currentSubIndex(segNow).also { lastSubIndex = it },
+            // 12-09（复核建议 ⑨）：本段笔数，UTTS 只点亮最后一轮那几张卡
+            currentPenCount(segNow),
+        )
+    }
+
+    private fun stopSubtitleSync(clearProgress: Boolean = true) {
         subtitleSyncJob?.cancel()
         subtitleSyncJob = null
         effectCalcJob?.cancel()
@@ -2775,9 +2780,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         currentSubtitles = emptyList()
         currentSubtitleCharRanges = emptyList()
         currentParagraphTotalChars = 0
-        // 11-14：停止/暂停时立刻清掉播放进度文件——否则 UTTS 要等 15 秒超时
+        // 11-14：停止/暂停时立刻把 playing 置 false——否则 UTTS 要等 15 秒超时
         // 才知道「不在播了」，日志页那条「正在朗读」会挂着旧内容不动。
-        io.legado.app.help.ReadProgressFile.clear()
+        // 12-15：内部重启（prev/next 段落、进度条 seek）**不清**——它们紧接着 play()，
+        // 清一次会让「正在朗读」在等新段出声的整段时间里消失（用户实报的突然消失）。
+        // 真正的停止走 onDestroy（clearProgress=true），暂停走 pauseReadAloud（true）。
+        if (clearProgress) io.legado.app.help.ReadProgressFile.clear()
     }
 
     private fun prepareSubtitles() {
@@ -3534,7 +3542,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
         playIndexJob?.cancel()
         silentPlayCheckJob?.cancel()
-        stopSubtitleSync()
+        // 12-15：进度条 seek 也是「马上重新 play」，不清进度文件（见 stopSubtitleSync 注释）
+        stopSubtitleSync(clearProgress = false)
         playErrorNo = 0
 
         nowSpeak = targetParagraph
