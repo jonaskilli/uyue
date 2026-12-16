@@ -147,6 +147,45 @@ abstract class BaseReadAloudService : BaseService(),
         }
 
         /**
+         * 12-17（用户实报「正在朗读时点进阅读，就从当前章开头重新读了」）：
+         * 朗读**正停在当前章**时，界面排版完成不能当成「用户翻页」。
+         *
+         * ## 症状与根因
+         * 03:10:20 真机日志：点进阅读页 → `ReadBookActivity onCreate` → 排版完成走
+         * `curPageChanged()` → 命中「翻页跟随」分支 → `readAloud(fromPageTurn=true)`，
+         * 传的 pageIndex 是**界面当时的页号**（那一刻还是 0/旧值，28ms 后才被
+         * TTS_PROGRESS 推成第 4 页）⇒ `getReadLength(0)=0` ⇒ `nowSpeak=0`
+         * ⇒ 从本章第一段重读（同一秒两行：`朗读翻页对齐(方案B): readAloudNumber=0`
+         * 与 `BaseReadAloudService nowSpeak=0`，随后 index=0/1/2 缓存命中）。
+         *
+         * 页号偏小就退到本页开头、退到章首只是极端值——所以症状有时是「从章首」，
+         * 有时是「退几段」，用户感受都是「回到前面重读」。
+         *
+         * ## 判据
+         * 「翻页跟随」的语义是：**页变了，声音跟过去**。进页面时方向相反——
+         * 应该是**声音不动、页面跟过来**（`syncPageToReadAloudNumber` / TTS_PROGRESS）。
+         * 故这里给出「服务正在读的就是界面当前这本书这一章」的判据：属实时
+         * `curPageChanged` 只更新界面，不重发 play。
+         *
+         * 必须带书身份：换书后章号从 0 重数，只比章号会把「新书第 N 章」误判成
+         * 「同一章」（与 [isContentListStale] 同一教训）。
+         * 段表为空/章号未知时返回 false（退回旧行为，不加新限制）。
+         */
+        @JvmStatic
+        fun isReadingCurrentChapter(): Boolean {
+            if (!isRun) return false
+            val svc = instance ?: return false
+            val built = svc.contentListChapterIndex
+            if (built < 0) return false
+            if (svc.contentList.isEmpty()) return false
+            if (built != ReadBook.durChapterIndex) return false
+            val builtBookUrl = svc.contentListBookUrl
+            val curBookUrl = ReadBook.book?.bookUrl ?: return false
+            if (builtBookUrl.isBlank() || curBookUrl.isBlank()) return false
+            return builtBookUrl == curBookUrl
+        }
+
+        /**
          * 11-15：朗读进度心跳间隔。
          *
          * 背景：U阅 侧的 readProgress.json 只在**段切换**时由 [ReadProgressFile.report]

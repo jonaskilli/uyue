@@ -675,8 +675,26 @@ object ReadBook : CoroutineScope by MainScope() {
 
     /**
      * 当前页面变化
+     *
+     * @param fromLayoutFinish 这次「页面变化」是**排版完成**顺带触发的，不是用户翻页。
+     *
+     * 12-17 修（用户实报「朗读中点进阅读，就从当前章开头重新读了」）：排版完成
+     * （[contentLoadFinish] / [contentLoadFinishAwait] 末尾）也会调本函数，而它原来
+     * 与手动翻页**共用**「翻页跟随」分支 ⇒ 一进页面就按「界面当时的页号」重算朗读落点。
+     * 那一刻页号往往是 0/旧值（界面还没收到 TTS_PROGRESS，真机日志里迟了 28ms），
+     * `getReadLength(0)=0` ⇒ 从本章第一段重读（03:10:20 实锤：`readAloudNumber=0`
+     * 与 `nowSpeak=0` 同一秒出现）。
+     *
+     * 进页面时方向本来就与翻页相反：该让**页面跟声音**（TTS_PROGRESS /
+     * syncPageToReadAloudNumber），不是让声音跟页面。故：
+     *   · 排版完成 + 服务正读当前章 ⇒ 只刷新界面，不重发 play；
+     *   · 排版完成但服务读的是**别的章**（自动切章后新章排好）⇒ 仍走翻页跟随，
+     *     保留「切章后从新章起播」这条既有链路。
      */
-    private fun curPageChanged(pageChanged: Boolean = false) {
+    private fun curPageChanged(
+        pageChanged: Boolean = false,
+        fromLayoutFinish: Boolean = false
+    ) {
         // 先消费一次性标记：下面无论走哪个分支都必须清掉，否则残留会让
         // 之后某次真正的翻页跟随被误跳过（例如滚动模式走的是 pause 分支）。
         val suppressReadAloud = suppressNextPageTurnReadAloud
@@ -691,6 +709,13 @@ object ReadBook : CoroutineScope by MainScope() {
                     // 这次翻页是「点朗读后为对齐段首」自己翻的：落点已由服务端定在
                     // 段首，不能再按新页页首重新定位（那样会从上一段的尾巴念起）。
                     AppLog.putDebug("翻页跟随抑制: 方案B对齐段首页的这次翻页，跳过重定位")
+                } else if (fromLayoutFinish && BaseReadAloudService.isReadingCurrentChapter()) {
+                    // 12-17：排版完成、服务正读本章 ⇒ 不是翻页，别拿当前页号重算落点。
+                    // 界面位置由随后的 TTS_PROGRESS / republishTtsProgress 拉过来。
+                    AppLog.putDebug(
+                        "翻页跟随抑制: 排版完成且朗读正在本章" +
+                            "（第${durChapterIndex + 1}章），改由进度推送给页面定位"
+                    )
                 } else {
                     // 翻页跟随：落点段还没读过，必须从段首照读（不再跳过当前段）
                     readAloud(!BaseReadAloudService.pause, fromPageTurn = true)
@@ -986,7 +1011,8 @@ object ReadBook : CoroutineScope by MainScope() {
                         callBack?.onLayoutPageCompleted(index, page)
                     }
                     if (upContent) callBack?.upContent(offset, !available && resetPageOffset)
-                    curPageChanged()
+                    // 12-17：排版完成不是翻页，别按当前页号反推朗读落点（见 curPageChanged 注释）
+                    curPageChanged(fromLayoutFinish = true)
                     callBack?.contentLoadFinish()
                     loadRoleAnnotations(textChapter)
                     loadAudioCacheIndicators(textChapter)
@@ -1116,7 +1142,8 @@ object ReadBook : CoroutineScope by MainScope() {
                         callBack?.onLayoutPageCompleted(index, page)
                     }
                     if (upContent) callBack?.upContent(offset, !available && resetPageOffset)
-                    curPageChanged()
+                    // 12-17：同上，await 路径（含从目录/书签打开）也不能当翻页
+                    curPageChanged(fromLayoutFinish = true)
                     callBack?.contentLoadFinish()
                 }
 
