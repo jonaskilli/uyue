@@ -2069,7 +2069,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         super.pauseReadAloud(false)
         playIndexJob?.cancel()
         silentPlayCheckJob?.cancel()
-        stopSubtitleSync()
+        // 12-17：暂停 —— 保留读数（`paused=true`），吸顶进度行继续显示。
+        // 备货照常进行（用户 12-17 明确「备货是一直要有的」），缓冲数仍在涨。
+        stopSubtitleSync(stoppingForGood = false)
         exoPlayer.pause()
         BgmManager.pause()
     }
@@ -2782,7 +2784,21 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         )
     }
 
-    private fun stopSubtitleSync(clearProgress: Boolean = true) {
+    /**
+     * 停掉字幕/心跳循环。
+     *
+     * @param clearProgress 是否动 `readProgress.json`（内部重启如 prev/next/seek 传 false）
+     * @param stoppingForGood 12-17：`clearProgress=true` 时，这次是**真停止**（true）还是
+     *   **暂停**（false）。两者对读方的含义完全不同：
+     *   · 停止 → 读数作废，吸顶进度行立刻收；
+     *   · 暂停 → 读数保留，吸顶进度行继续显示（标「已暂停」）。
+     *   调用点只有两个，各自显式传：`onDestroy` 传 true、`pauseReadAloud` 传 false。
+     *   默认 true = 停止（更保守：宁可收掉，也不让过期读数挂在吸顶）。
+     */
+    private fun stopSubtitleSync(
+        clearProgress: Boolean = true,
+        stoppingForGood: Boolean = true,
+    ) {
         subtitleSyncJob?.cancel()
         subtitleSyncJob = null
         effectCalcJob?.cancel()
@@ -2802,7 +2818,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 12-15：内部重启（prev/next 段落、进度条 seek）**不清**——它们紧接着 play()，
         // 清一次会让「正在朗读」在等新段出声的整段时间里消失（用户实报的突然消失）。
         // 真正的停止走 onDestroy（clearProgress=true），暂停走 pauseReadAloud（true）。
-        if (clearProgress) io.legado.app.help.ReadProgressFile.clear()
+        //
+        // ===== 12-17（用户口径「暂停保持，不朗读就不要」）：两个语义分开写 =====
+        // 传入 clearProgress=true 的调用点只有两个，语义本来就不同：
+        //   · pauseReadAloud() → 暂停，读数要留着（吸顶进度行继续显示）；
+        //   · onDestroy()      → 停止，读数作废（吸顶进度行立刻收）。
+        // 由调用方显式声明是哪一个，别在这一层猜。
+        if (clearProgress) {
+            if (stoppingForGood) io.legado.app.help.ReadProgressFile.clear()
+            else io.legado.app.help.ReadProgressFile.pause()
+        }
     }
 
     private fun prepareSubtitles() {

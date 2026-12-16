@@ -199,6 +199,10 @@ object ReadProgressFile {
                 json.put("chapterTitle", chapterTitle)
                 // 播放组：UTTS 用它定位「正在朗读」那条卡
                 json.put("playing", true)
+                // 12-17：恢复/开始播放必须把暂停标记撤掉，否则读方会一直当「暂停中」显示。
+                // report 是「新一段开始念」的唯一权威入口（play()/resume 都会走到），
+                // 在这里统一复位，比在两个恢复路径各写一次更不容易漏。
+                json.put("paused", false)
                 json.put("chapterIndex", chapterIndex)
                 json.put("segIndex", segIndex)
                 json.put("totalSegs", totalSegs)
@@ -304,6 +308,8 @@ object ReadProgressFile {
                         return false
                     }
                     json.put("playing", true)
+                    // 12-17：复活路径同样撤掉暂停标记——它表达的是「又开始念了」。
+                    json.put("paused", false)
                 }
                 json.put("at", System.currentTimeMillis())
                 writeAtomic(f, json.toString())
@@ -407,21 +413,32 @@ object ReadProgressFile {
     }
 
     /**
-     * 停止/暂停朗读时调用：让读的人立刻知道「不在播了」，不必等 STALE_MS 超时。
+     * **停止**朗读时调用：这一轮读完了，读数作废，只留书章给日志页做归属。
      *
-     * ===== 12-15 改：只把 playing 置 false，**保留其余字段** =====
+     * ===== 12-17 改（用户口径「暂停保持，不朗读就不要」）=====
      *
-     * 旧实现写一份瘦身 JSON（只有 playing/at），把 book/chapterTitle/segIndex/正文
-     * 以及**合成前沿字段**全抹掉。两个后果：
-     *   ① 暂停→恢复时，首轮 report 若还没跑到（或写失败），[touch] 的 revive 兜底
-     *      没有段信息可用；保留字段后它才救得回来（主路径仍是 report 重写）；
-     *   ② UTTS 吸顶「合成进度」行依赖合成前沿字段，停止后本来要照显示，
-     *      瘦身文件会让它整行空掉（12-11 那边只能靠 1 秒迟滞兜，治标）。
-     * 保留字段后：playing=false 仍能立刻让读方判「不在播了」，同时数据不丢。
+     * ## 12-15 那版为什么不够
+     * 12-15 把「暂停」与「停止」都收敛成同一个 [clear]（只写 playing=false、
+     * 其余字段全保留）。当时的理由是「停止后 UTTS 的合成进度行本来要照显示」。
+     * 但真机上读方**因此无法区分**两者，只能靠 `RAW_STALE_MS`（30 分钟）硬兜：
+     * 「点了停止、也没在念，吸顶那行还挂十几二十分钟」就是这么来的。
+     *
+     * ## 现在两个函数各写一件明确的事
+     *   · [clear]  = 停止 → `playing=false` + **删掉全部读数**（只留书名/章名/章序）；
+     *   · [pause]  = 暂停 → `playing=false` + `paused=true` + **读数全留**。
+     *
+     * 读方据此三态渲染：朗读中显示 / 暂停显示（标「已暂停」） / 停止立刻收。
+     *
+     * ## 为什么停止时仍保留 book/chapterTitle
+     * 用户明确「上下滑日志还是得显示书名章节名」。这两列是**日志归属**，
+     * 不是「正在朗读」的证据；会过期的东西（段号/进度/缓冲/合成前沿）一律删干净。
+     * 删掉它们还有一个附带好处：UTTS 的 `hasProgressRow` 单看字段就判 false，
+     * 即使有晚到的写入把某个字段补回来，那边还有 `paused=false` 这道硬门。
+     *
+     * ## 为什么不重置 lastBook/lastChapterIdx/lastSeg
+     * 它们要与文件里保留的书章一致，供 [touch] 复活；用 lastPlaying=false 表达「没在播」。
      */
     fun clear() {
-        // ⚠️ 不重置 lastBook/lastChapterIdx/lastSeg：它们要与文件里的字段一起保留，
-        // 供 [touch] 复活；用 lastPlaying=false 表达「当前没在播」。
         lastPlaying = false
         runCatching {
             val dir = File(EngineDataDir.baseDir())
@@ -432,6 +449,59 @@ object ReadProgressFile {
                     runCatching { JSONObject(f.readText()) }.getOrElse { JSONObject() }
                 } else JSONObject()
                 json.put("playing", false)
+                // 12-17：显式写 false（不是 omit）——读方要能区分「明确停止」与「老版本没这列」
+                json.put("paused", false)
+                // 播放组里会过期的读数
+                json.remove("segIndex")
+                json.remove("totalSegs")
+                json.remove("segText")
+                json.remove("subIndex")
+                json.remove("penCount")
+                // 缓冲段数（吸顶「缓冲 N 段」的数据源）
+                json.remove("bufferedAheadSegs")
+                json.remove("bufferedAheadAtSeg")
+                json.remove("bufferedAheadAtChapter")
+                json.remove("bufferedAheadSeq")
+                // 合成前沿
+                json.remove("synthChapterIndex")
+                json.remove("synthSegIndex")
+                json.remove("synthChapterTitle")
+                json.remove("synthTotalSegs")
+                json.put("at", System.currentTimeMillis())
+                writeAtomic(f, json.toString())
+            }
+        }
+    }
+
+    /**
+     * **暂停**朗读时调用（12-17 新增）：只把 `playing` 置 false、`paused` 置 true，
+     * **全部读数保留**。
+     *
+     * 用户 12-17：「暂停保持」——暂停通常是马上还要接着听，而暂停期间备货照常进行，
+     * 缓冲段数是真的在涨。吸顶那条「章名 + 进度条 + 缓冲 N 段」正是唯一能看到
+     * 「恢复后还能连听多久」的地方，收掉反而要等恢复才看得到。
+     *
+     * ## 与 [clear] 只差三件事
+     * ① `paused=true`（读方据此继续显示、并标「已暂停」）；
+     * ② 一个字段都不删；
+     * ③ 不动 `at` 之外的任何值。
+     *
+     * ## 为什么单开一个函数而不是给 [clear] 加 boolean
+     * 服务侧这两个动作本来就是两件事（`pauseReadAloud` vs `onDestroy`），
+     * 拆开后调用处读起来就是它实际要做的事，不会有人误传一个布尔把暂停写成停止。
+     */
+    fun pause() {
+        lastPlaying = false
+        runCatching {
+            val dir = File(EngineDataDir.baseDir())
+            if (!dir.exists()) dir.mkdirs()
+            synchronized(ioLock) {
+                val f = File(dir, FILE_NAME)
+                // 从没 report 过（没读过书）就没有可保留的读数，不写空壳
+                if (!f.exists()) return@runCatching
+                val json = runCatching { JSONObject(f.readText()) }.getOrElse { return@runCatching }
+                json.put("playing", false)
+                json.put("paused", true)
                 json.put("at", System.currentTimeMillis())
                 writeAtomic(f, json.toString())
             }
