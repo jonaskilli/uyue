@@ -1778,10 +1778,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         val engineAlive = engineRebuildToken == lastPlayRebuildToken
         lastPlaySegIndex = nowSpeak
         lastPlayRebuildToken = engineRebuildToken
-        // 12-09（点卡起读）：把待消费的起播偏移绑定到**本次**落点段。
-        // 只在 play() 入口绑一次（此时 nowSpeak 才是落点段）；已绑定过的同一次点击
-        // 不重复覆盖，避免队列重建时把归属段改到别处。
-        if (startAtMs > 0 && startAtMsSeg < 0) startAtMsSeg = nowSpeak
+        // 12-17：起读偏移的归属段由调用方（ReadCommandWatcher）显式给出、并在
+        // BaseReadAloudService 的唯一落点处校验后绑定；服务这里不再用当时的 nowSpeak
+        // 盲目补绑——并发到来的翻页 play 会先把偏移绑到自己的段（如段 0 章名段）。
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         if (!requestFocus()) {
@@ -1803,6 +1802,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 快照续命 ⇒ 整段显示旧书/旧章。play() 是「重新起播」的权威入口，这里复位一次
         //（代价只是多写一次进度文件）。
         lastNowSpeak = -1
+        // 12-17：段内笔号变化检测必须复位：同一段连点两次不同的笔时，旧值若与
+        // 本次起播笔号相同，字幕循环的 `subNow != lastSubIndex` 会恒不成立，
+        // UTTS 高亮就停在上一次那张卡。
+        lastSubIndex = -1
         // 12-15：播放一起就把字幕/心跳循环拉起来——合成等待期间 exoPlayer 还没出声，
         // 但心跳必须先跑，否则「正在朗读」在等首段时就会过期消失。
         // startSubtitleSync 自带 isActive 守卫，重复调用无副作用。
@@ -2134,22 +2137,42 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 if (startAtMs > 0 && startAtMsSeg == nowSpeak &&
                     exoPlayer.currentMediaItemIndex == 0
                 ) {
-                    // ===== 12-09 复核修：按实际音频时长 clamp =====
-                    // 表里的 startMs 是按字节数换算的，若缓存被人替换/截断（换引擎重合成、
-                    // 缓存清理后重写），它会**大于真实时长**。直接 seek 过去会落到段尾并
-                    // 触发 STATE_ENDED 自愈 ⇒ 整段被跳过（听感：这句完全没念）。
-                    // 留 200ms 余量，避免正好停在结尾被判成播完。
+                    // ===== 12-17（用户实报「偏移 3599ms 在 2395ms 的段上被 clamp 成 2195，
+                    // 从章名尾巴开始念」）：表值超出实际时长 ⇒ 偏移已过期/绑错段，
+                    // 必须放弃 seek 从段首整段读，绝不再钳到片尾。
+                    // 旧写法 coerceAtMost(dur-200) 会把越界值钳成"片尾前 200ms"，
+                    // 听感就是一句完全没念、从尾巴起播。留 200ms 余量防正好停在结尾。
                     val durMs = exoPlayer.duration
-                    val safeStartMs = if (durMs > 0) {
-                        startAtMs.toLong().coerceAtMost((durMs - 200L).coerceAtLeast(0L))
-                    } else startAtMs.toLong()
-                    AppLog.putDebug(
-                        "点卡起读: 段$nowSpeak 从 ${safeStartMs}ms 起播（跳过前面几笔，" +
-                            "表值=${startAtMs}ms 时长=${if (durMs > 0) "${durMs}ms" else "未知"}）"
-                    )
-                    exoPlayer.seekTo(safeStartMs)
-                    startAtMs = 0
-                    startAtMsSeg = -1
+                    val offsetOutOfRange = durMs > 0 &&
+                        startAtMs > durMs - 200L
+                    if (offsetOutOfRange) {
+                        AppLog.putDebug(
+                            "点卡起读: 段$nowSpeak 表值=${startAtMs}ms 超出时长=${durMs}ms，" +
+                                "放弃 seek 从段首整段播（pen=$startPenIndex）"
+                        )
+                        startAtMs = 0
+                        startAtMsSeg = -1
+                        startPenIndex = -1
+                    } else {
+                        AppLog.putDebug(
+                            "点卡起读: 段$nowSpeak 从 ${startAtMs}ms 起播（跳过前面几笔，" +
+                                "表值=${startAtMs}ms 时长=${if (durMs > 0) "${durMs}ms" else "未知"} " +
+                                "pen=$startPenIndex）"
+                        )
+                        exoPlayer.seekTo(startAtMs.toLong())
+                        // seek 后按命令笔号立刻补报一次，高亮不等 200ms 轮询的毫秒反推。
+                        if (startPenIndex >= 0) {
+                            lastSubIndex = startPenIndex
+                            io.legado.app.help.ReadProgressFile.reportSubIndex(
+                                if (contentListChapterIndex >= 0) contentListChapterIndex
+                                else ReadBook.durChapterIndex,
+                                nowSpeak, startPenIndex, currentPenCount(nowSpeak)
+                            )
+                        }
+                        startAtMs = 0
+                        startAtMsSeg = -1
+                        startPenIndex = -1
+                    }
                 }
                 exoPlayer.play()
                 upPlayPos()
@@ -2776,7 +2799,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // [startMs, endMs) 区间就是第几笔。表缺失/单笔段 = 0（段首笔）。
             // UTTS 日志页按 (segIndex, subIndex) 只点亮那一张卡，
             // 不再整段全亮。缓存文件名与写入侧同键（getCacheFileForText 口径）。
-            currentSubIndex(segNow).also { lastSubIndex = it },
+            // 12-17：起播笔号以命令为准（startPenIndex）；毫秒反推只在没有命令笔号时用。
+            // 起播瞬间 position=0，反推恒得 0 → UTTS 先亮第 1 张再跳到实际那笔。
+            (if (startAtMs > 0 && startAtMsSeg == segNow && startPenIndex >= 0) {
+                startPenIndex
+            } else currentSubIndex(segNow)).also { lastSubIndex = it },
             // 12-09（复核建议 ⑨）：本段笔数，UTTS 只点亮最后一轮那几张卡
             currentPenCount(segNow),
             // 12-15：心跳兜底强制重写（跳过同段去重）

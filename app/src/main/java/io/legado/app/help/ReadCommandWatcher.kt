@@ -417,6 +417,10 @@ object ReadCommandWatcher {
                         singleParagraph = singleParagraph,
                         continueFromParagraph = !singleParagraph,
                         startAtMs = startAtMs,
+                        // 12-17：偏移归属段 + 笔序显式随命令传下去（见 ReadAloud.play 注释）。
+                        // 服务侧不再自行绑定、也不再用播放位置反推笔号起播高亮。
+                        penIndex = penIndex,
+                        startAtMsSeg = segIndex,
                         // 12-14：段号定位（1-based，与 TextLine.paragraphNum 同口径）。
                         // 这是「从当前段朗读」落点唯一权威的入口，见上方注释。
                         startParagraph = segIndex + 1,
@@ -424,9 +428,9 @@ object ReadCommandWatcher {
                 }
                 started.set(true)
                 AppLog.putDebug(
-                    "朗读命令已执行: $book / $chapterTitle seg=$segIndex " +
+                    "朗读命令已执行: $book / $chapterTitle seg=$segIndex pen=$penIndex " +
                         "page=$startPage paraStart=$paraStart pageStart=$pageStart " +
-                        "single=$singleParagraph startAtMs=$startAtMs"
+                        "single=$singleParagraph startAtMs=$startAtMs startAtMsSeg=$segIndex"
                 )
             }.onFailure {
                 AppLog.putDebug("朗读命令执行失败: ${it.localizedMessage}")

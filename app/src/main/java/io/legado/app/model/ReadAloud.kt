@@ -79,7 +79,18 @@ object ReadAloud {
          * 12-09（点卡起读）：落点段从该毫秒起播（段内第 N 笔的起点，来自旁挂表）。
          * 0 = 从段首播（正常路径）。只对落点段生效一次。
          */
-        startAtMs: Int = 0
+        startAtMs: Int = 0,
+        /**
+         * 12-17：日志页「点卡起读」的笔序（0-based，段内第几笔；-1=没给）。
+         * 高亮笔号以它为权威起播值，不再只靠播放毫秒反推（反推在起播瞬间恒是 0）。
+         */
+        penIndex: Int = -1,
+        /**
+         * 12-17：[startAtMs] 归属的段号（0-based，与日志 paraIndex 同口径；-1=没给）。
+         * 必须由调用方显式给出：旧实现由 play() 用当时的 nowSpeak 自动绑定，
+         * 并发到来的翻页 play 会把另一条命令的偏移绑到自己的段上（12-17 真机实锤）。
+         */
+        startAtMsSeg: Int = -1
     ) {
         postEvent(EventBus.READ_ALOUD_STARTING, true)
         val intent = Intent(context, aloudClass)
@@ -92,6 +103,8 @@ object ReadAloud {
         intent.putExtra("fromPageTurn", fromPageTurn)
         intent.putExtra("startParagraph", startParagraph)
         intent.putExtra("startAtMs", startAtMs)
+        intent.putExtra("penIndex", penIndex)
+        intent.putExtra("startAtMsSeg", startAtMsSeg)
         LogUtils.d("ReadAloud", intent.toString())
         try {
             context.startForegroundServiceCompat(intent)

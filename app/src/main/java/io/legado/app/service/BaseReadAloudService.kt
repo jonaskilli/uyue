@@ -1030,6 +1030,23 @@ abstract class BaseReadAloudService : BaseService(),
     var startAtMs = 0
 
     /**
+     * 12-17：本次起读命令指定的**笔序**（0-based，段内第几笔；-1=未指定）。
+     * reportProgress 在起播瞬间（ExoPlayer 还没 seek、position=0）就写 progress，
+     * 旧实现只能靠 [currentSubIndex] 按毫秒反推 → 恒得 0，UTTS 先亮第 1 张卡再跳；
+     * 现在起播笔号直接以命令为准，STATE_READY seek 后也按它补写一次。
+     */
+    @Volatile
+    var startPenIndex = -1
+
+    /**
+     * 12-17：起读命令的序号（单调递增）。同一次 onStartCommand(play) 分配一个，
+     * newReadAloud 的落点/绑定/play() 都在主线程执行前检查自己是否仍是**最新**一条
+     * ——旧实现里并发到来的翻页 play 会用当时的 nowSpeak 绑定另一条命令的
+     * [startAtMs]，真机 12-17 04:29:52 实锤：命令 seg=1 pen=2 被绑到段 0（章名段）。
+     */
+    protected val playRequestSeq = java.util.concurrent.atomic.AtomicLong(0)
+
+    /**
      * 12-09（点卡起读）：[startAtMs] 归属的**段号**（落点段，-1 = 没有待消费的偏移）。
      *
      * 为什么必须绑定段号：`currentMediaItemIndex == 0` 只说明「这是本次队列的首项」，
@@ -2283,17 +2300,21 @@ abstract class BaseReadAloudService : BaseService(),
             IntentAction.play -> {
                 singleParagraphMode = intent.getBooleanExtra("singleParagraph", false)
                 continueFromParagraph = intent.getBooleanExtra("continueFromParagraph", false)
-                // 12-09（点卡起读）：落点段从该毫秒起播（日志页点第 N 笔 → SegMapFile 查表）。
-                // 新意图一律重设两个字段（每次点击都是全新的一次机会）；0 = 从段首（正常路径）。
-                // 归属段号由 play() 在段表就绪后绑定（那时 nowSpeak 才是落点段）。
-                startAtMs = intent.getIntExtra("startAtMs", 0)
-                startAtMsSeg = -1
+                // 12-17：起读命令的参数全部走**局部值**传入 newReadAloud，不在 onStartCommand
+                // 里写共享字段——两条 play 意图并发时，后到的会覆盖先到的值，先到那条
+                // 协程反而把别人的 startAtMs 绑到自己段上（12-17 04:29:52 真机实锤）。
+                // 目标段号（startAtMsSeg）/笔序（penIndex）由调用方显式给出，服务不再自行绑定。
+                val reqSeq = playRequestSeq.incrementAndGet()
                 newReadAloud(
                     intent.getBooleanExtra("play", true),
                     intent.getIntExtra("pageIndex", ReadBook.durPageIndex),
                     intent.getIntExtra("startPos", 0),
                     intent.getBooleanExtra("fromPageTurn", false),
-                    intent.getIntExtra("startParagraph", 0)
+                    intent.getIntExtra("startParagraph", 0),
+                    reqSeq = reqSeq,
+                    startAtMsReq = intent.getIntExtra("startAtMs", 0),
+                    startAtMsSegReq = intent.getIntExtra("startAtMsSeg", -1),
+                    penIndexReq = intent.getIntExtra("penIndex", -1)
                 )
             }
 
@@ -2316,7 +2337,11 @@ abstract class BaseReadAloudService : BaseService(),
         pageIndex: Int,
         startPos: Int,
         fromPageTurn: Boolean = false,
-        startParagraph: Int = 0
+        startParagraph: Int = 0,
+        reqSeq: Long = playRequestSeq.incrementAndGet(),
+        startAtMsReq: Int = 0,
+        startAtMsSegReq: Int = -1,
+        penIndexReq: Int = -1
     ) {
         execute(executeContext = Dispatchers.IO) {
             var textChapter = ReadBook.curTextChapter ?: return@execute
@@ -2754,10 +2779,27 @@ abstract class BaseReadAloudService : BaseService(),
                 AppLog.putDebug("恢复首播落点判定完成（本次豁免规则1），后续正向触发恢复跳章")
             }
             launch(Dispatchers.Main) {
+                // 12-17：只允许**最新**一条 play 请求落点/播放。并发到来的旧请求
+                //（典型：点卡起读的同时翻页跟随触发了 play）若继续执行，会把共享的
+                // startAtMs/nowSpeak 覆盖掉，或把偏移绑到错误段上。这里直接丢弃。
+                if (reqSeq != playRequestSeq.get()) {
+                    AppLog.putDebug(
+                        "朗读落点请求已过期，跳过: reqSeq=$reqSeq latest=${playRequestSeq.get()} " +
+                            "nowSpeak=$nowSpeak startParagraph=$startParagraph"
+                    )
+                    return@launch
+                }
                 // 11-20 边界：play=false（暂停态翻页跟随）时跳章标志不消费，
                 // 就地清除——否则残留到之后某次播放会意外跳章。此时用户只是
                 // 翻页看看，没要播；恢复播放走的是 resume，不重算落点。
-                if (!play) skipToNextChapter = false
+                if (!play) {
+                    skipToNextChapter = false
+                    // 翻页跟随只动排版、不起播：清掉上一条命令遗留的待消费偏移，
+                    // 免得暂停态恢复时那笔毫秒偏移被 seek 进当前段。
+                    startAtMs = 0
+                    startAtMsSeg = -1
+                    startPenIndex = -1
+                }
                 if (play) {
                     LogUtils.d(TAG, "nowSpeak=$nowSpeak")
                     // ===== 11-20 规则1 消费点：纯尾巴页 → 跳下一章 =====
@@ -2811,6 +2853,29 @@ abstract class BaseReadAloudService : BaseService(),
                     // 用 setPageIndex 而非 moveToNext/Prev——一次到位，不逐页动画。
                     syncPageToReadAloudNumber(textChapter)
                     upTtsProgress(readAloudNumber + 1)
+                    // 12-17：在此**唯一落点**处把起读偏移绑定到段表实算出来的段号。
+                    // 只认调用方显式给的 startAtMsSeg（0-based）；对不上 nowSpeak 就放弃
+                    // 偏移（宁可整段从段首读，也不把毫秒 seek 进别的段）。
+                    val hasOffset = startAtMsReq > 0 && startAtMsSegReq >= 0
+                    if (hasOffset && startAtMsSegReq == nowSpeak) {
+                        startAtMs = startAtMsReq
+                        startAtMsSeg = startAtMsSegReq
+                        startPenIndex = penIndexReq
+                        AppLog.putDebug(
+                            "起读偏移绑定: 段=$nowSpeak startAtMs=$startAtMsReq pen=$penIndexReq " +
+                                "reqSeq=$reqSeq"
+                        )
+                    } else {
+                        if (hasOffset) {
+                            AppLog.putDebug(
+                                "起读偏移段号不匹配，放弃 seek: 命令段=$startAtMsSegReq " +
+                                    "实际落点段=$nowSpeak startAtMs=$startAtMsReq pen=$penIndexReq"
+                            )
+                        }
+                        startAtMs = 0
+                        startAtMsSeg = -1
+                        startPenIndex = -1
+                    }
                     play()
                     // 仅用于启动定位，播完当前段要继续后续段落，故在此复位，
                     // 避免影响之后恢复播放、翻章等逻辑
