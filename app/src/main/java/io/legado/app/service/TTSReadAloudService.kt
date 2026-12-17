@@ -2005,6 +2005,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         val mediaItem = MediaItem.Builder()
                             .setMediaId("$i")
                             .setUri(Uri.fromFile(file))
+                            // 12-18：媒体项带上建队列时的落点序号。切章/翻页后
+                            // 旧队列排队到达的媒体事件靠这个 tag 被丢弃。
+                            .setTag(landedPlaySeq)
                             .build()
                         exoPlayer.addMediaItem(mediaItem)
                     }
@@ -2041,6 +2044,29 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     // 朗读播放音量增益实时生效：由 BaseReadAloudService 事件监听触发
     override fun updateVolumeGain(gain: Float) {
         gainAudioProcessor.setGain(gain)
+    }
+
+    /**
+     * 12-18：新落点开始，立刻停掉旧段/旧页的进度跟随任务。
+     * 它们若继续跑，会在新落点计算期间按旧章 readAloudNumber 调
+     * followPageFor → 翻动界面，并把旧进度推给界面。
+     */
+    override fun onNewPlayLandingStarted() {
+        playIndexJob?.cancel()
+        silentPlayCheckJob?.cancel()
+    }
+
+    /**
+     * 12-18：该媒体项是否属于当前落点。
+     *
+     * 旧队列里已经排好的媒体项带着**建队列时**的 landedPlaySeq；切章/翻页后
+     * 若还有它的切换/状态事件排队到达，tag 对不上就丢弃，绝不能拿旧段号去
+     * syncToParagraph 改新落点。tag 为 null 的（理论上没有）按“无法判断”放行，
+     * 保持旧行为，不冒误杀当前队列的险。
+     */
+    private fun isMediaFromCurrentLanding(mediaItem: MediaItem?): Boolean {
+        val tag = mediaItem?.localConfiguration?.tag as? Long ?: return true
+        return tag == landedPlaySeq
     }
 
     override fun playStop(affectBgm: Boolean) {
@@ -2119,8 +2145,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     override fun onPlaybackStateChanged(playbackState: Int) {
         super.onPlaybackStateChanged(playbackState)
+        // 12-18：落点在途时旧播放仍在跑，它的 READY/ENDED 回调不许再推进段号、
+        // 更不许触发自动切章。新落点完成前一切以 newReadAloud 为准。
+        if (isPlaybackLandingPending()) {
+            AppLog.putDebug("落点在途，忽略旧播放状态回调: state=$playbackState")
+            return
+        }
         when (playbackState) {
             Player.STATE_READY -> {
+                if (!isMediaFromCurrentLanding(exoPlayer.currentMediaItem)) {
+                    AppLog.putDebug(
+                        "旧落点播放状态丢弃: state=READY " +
+                            "tag=${exoPlayer.currentMediaItem?.localConfiguration?.tag} " +
+                            "landed=$landedPlaySeq"
+                    )
+                    return
+                }
                 if (pause) return
                 // ===== 12-09（点卡起读）：落点段从指定笔的起点起播 =====
                 // 三个条件缺一不可：
@@ -2184,6 +2224,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
             }
             Player.STATE_ENDED -> {
+                if (!isMediaFromCurrentLanding(exoPlayer.currentMediaItem)) {
+                    AppLog.putDebug(
+                        "旧落点播放状态丢弃: state=ENDED " +
+                            "tag=${exoPlayer.currentMediaItem?.localConfiguration?.tag} " +
+                            "landed=$landedPlaySeq"
+                    )
+                    return
+                }
                 playIndexJob?.cancel()
                 silentPlayCheckJob?.cancel()
                 playErrorNo = 0
@@ -2241,6 +2289,21 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        // 12-18：同上。旧媒体切换会 syncToParagraph 改共享段号（真机实锤把
+        // 新章落点该是 0 的 readAloudNumber 改成了上一章的 3073）。
+        if (isPlaybackLandingPending()) {
+            AppLog.putDebug("落点在途，忽略旧媒体切换: mediaId=${mediaItem?.mediaId}")
+            return
+        }
+        // 12-18：落点完成后仍可能有旧队列的切换事件排队到达；媒体项 tag 是
+        // 建队列时的落点序号，对不上就丢弃，不能拿旧段号改新落点。
+        if (!isMediaFromCurrentLanding(mediaItem)) {
+            AppLog.putDebug(
+                "旧落点媒体切换丢弃: mediaId=${mediaItem?.mediaId} " +
+                    "tag=${mediaItem?.localConfiguration?.tag} landed=$landedPlaySeq"
+            )
+            return
+        }
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) return
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
             playErrorNo = 0
@@ -2274,6 +2337,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     override fun onPlayerError(error: PlaybackException) {
         super.onPlayerError(error)
+        if (isPlaybackLandingPending()) {
+            AppLog.putDebug("落点在途，忽略旧播放错误: ${error.localizedMessage}")
+            return
+        }
         AppLog.put("TTS播放错误", error)
         playIndexJob?.cancel()
         silentPlayCheckJob?.cancel()
@@ -2366,6 +2433,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     // ====== 状态推进 ======
 
     private fun updateNextPos() {
+        if (isPlaybackLandingPending()) return
         val advancedLen = contentList[nowSpeak].length + 1 - paragraphStartPos
         readAloudNumber += advancedLen
         paragraphStartPos = 0
@@ -2519,8 +2587,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     private fun upPlayPos() {
         playIndexJob?.cancel()
+        if (isPlaybackLandingPending()) return
         val textChapter = textChapter ?: return
         playIndexJob = lifecycleScope.launch {
+            if (isPlaybackLandingPending()) return@launch
             upTtsProgress(readAloudNumber + 1)
             if (exoPlayer.duration <= 0) {
                 return@launch
@@ -2562,6 +2632,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 线性估算**只留给 followPageFor 翻页**：页跟随本来就该平滑，且页翻错
             // 会被下一 tick 立即拉回，用户不盯页看红字，漂移无感。
             while (isActive) {
+                if (isPlaybackLandingPending()) break
                 val position = exoPlayer.currentPosition
                 val duration = exoPlayer.duration
                 if (duration <= 0) break

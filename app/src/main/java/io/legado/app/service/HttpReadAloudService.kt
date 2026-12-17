@@ -698,6 +698,14 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
         gainAudioProcessor.setGain(gain)
     }
 
+    /** 12-18：新落点开始，停掉旧段/旧页的进度跟随与预下载任务 */
+    override fun onNewPlayLandingStarted() {
+        playIndexJob?.cancel()
+        silentPlayCheckJob?.cancel()
+        preDownloadJob?.cancel()
+        downloadTask?.cancel()
+    }
+
     override fun playStop(affectBgm: Boolean) {
         // 【关键修复】playStop 必须立即生效，改回直接调用
         exoPlayer.stop()
@@ -711,6 +719,7 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
     }
 
     private fun updateNextPos() {
+        if (isPlaybackLandingPending()) return
         val advancedLen = contentList[nowSpeak].length + 1 - paragraphStartPos
         readAloudNumber += advancedLen
         paragraphStartPos = 0
@@ -2171,8 +2180,10 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
 
     private fun upPlayPos() {
         playIndexJob?.cancel()
+        if (isPlaybackLandingPending()) return
         val textChapter = textChapter ?: return
         playIndexJob = lifecycleScope.launch(Dispatchers.Main) {
+            if (isPlaybackLandingPending()) return@launch
             upTtsProgress(readAloudNumber + 1)
             if (exoPlayer.duration <= 0) {
                 return@launch
@@ -2184,6 +2195,7 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
             val sleep = exoPlayer.duration / speakTextLength
             val start = (speakTextLength * exoPlayer.currentPosition / exoPlayer.duration).toInt()
             for (i in start..contentList[nowSpeak].length) {
+                if (isPlaybackLandingPending()) break
                 if (pageIndex + 1 < textChapter.pageSize && readAloudNumber + i > textChapter.getReadLength(pageIndex + 1) ) {
                     pageIndex++
                     ReadBook.moveToNextPage()
@@ -2351,6 +2363,10 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
 
     override fun onPlaybackStateChanged(playbackState: Int) {
         super.onPlaybackStateChanged(playbackState)
+        if (isPlaybackLandingPending()) {
+            AppLog.putDebug("落点在途，忽略旧播放状态回调: state=$playbackState")
+            return
+        }
         when (playbackState) {
             Player.STATE_READY -> {
                 if (pause) return
@@ -2422,6 +2438,10 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        if (isPlaybackLandingPending()) {
+            AppLog.putDebug("落点在途，忽略旧媒体切换: mediaId=${mediaItem?.mediaId}")
+            return
+        }
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) return
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
             playErrorNo = 0
@@ -2457,6 +2477,10 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
 
     override fun onPlayerError(error: PlaybackException) {
         super.onPlayerError(error)
+        if (isPlaybackLandingPending()) {
+            AppLog.putDebug("落点在途，忽略旧播放错误: ${error.localizedMessage}")
+            return
+        }
         AppLog.put("朗读错误\n${contentList[nowSpeak]}", error)
         playErrorNo++
         if (playErrorNo >= 5) {

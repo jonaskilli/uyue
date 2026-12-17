@@ -85,6 +85,7 @@ import io.legado.app.model.AiImageGenerator
 import io.legado.app.model.BookCover
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
+import io.legado.app.model.TtsProgress
 import io.legado.app.service.AiEffectDownloader
 import io.legado.app.service.AiEffectIndex
 import io.legado.app.model.analyzeRule.AnalyzeRule
@@ -3105,10 +3106,30 @@ class ReadBookActivity : BaseReadBookActivity(),
         // 0.4s / 2.4s / 6.7s / 7.3s / 49.3s / 101.7s —— 差别全看「进来时离
         // 下一次段切换还有多久」，正是 sticky 缺失的指纹。
         // 改回 sticky：注册即补发最后一笔进度，打开正文立刻画上红字。
-        observeEventSticky<Int>(EventBus.TTS_PROGRESS) { chapterStart ->
+        observeEventSticky<TtsProgress>(EventBus.TTS_PROGRESS) { progressEvent ->
             lifecycleScope.launch(IO) {
                 if (BaseReadAloudService.isPlay()) {
+                    // 12-18：旧章/旧落点的进度一律不许改页。真机 04:33:25 手翻
+                    // 到第16章后，第15章旧播放推来 3074，旧代码把它当第16章位置
+                    // 反查出第17页（章末），随后新落点又拉回第0页 —— 用户看到的
+                    // 「先跳章末再跳章首」。校验口径见 TtsProgress / isProgressEventCurrent。
+                    val svc = BaseReadAloudService.instance
+                    if (svc == null || !svc.isProgressEventCurrent(progressEvent)) {
+                        return@launch
+                    }
                     ReadBook.curTextChapter?.let { textChapter ->
+                        if (progressEvent.chapterIndex != ReadBook.durChapterIndex ||
+                            progressEvent.chapterIndex != textChapter.chapter.index
+                        ) {
+                            return@launch
+                        }
+                        val curBookUrl = textChapter.chapter.bookUrl
+                        if (progressEvent.bookUrl.isNotBlank() && curBookUrl.isNotBlank() &&
+                            progressEvent.bookUrl != curBookUrl
+                        ) {
+                            return@launch
+                        }
+                        val chapterStart = progressEvent.progress
                         // 记录跟随前的页码。滚动模式下如果朗读位置仍在同一页，
                         // 保持当前滚动偏移、只刷新高亮，避免从“半页中间”跳回页首的割裂感。
                         val pageBefore = ReadBook.durPageIndex

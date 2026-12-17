@@ -55,6 +55,7 @@ import io.legado.app.model.SceneEffectReady
 import io.legado.app.model.SceneEffectStore
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
+import io.legado.app.model.TtsProgress
 import io.legado.app.receiver.MediaButtonReceiver
 import io.legado.app.ui.book.read.ReadBookActivity
 import io.legado.app.ui.book.read.page.entities.TextChapter
@@ -1067,6 +1068,72 @@ abstract class BaseReadAloudService : BaseService(),
 
     @Volatile
     protected var pendingOffsetAt = 0L
+
+    /**
+     * 12-18：**落点在途**。非 0 表示已经收到一条新的 play 请求、但它的
+     * `newReadAloud` 还没在主线程落点完成。
+     *
+     * 窗口内旧章/旧页播放的回调（媒体切换、STATE_ENDED、upPlayPos tick）不许
+     * 再改共享的 nowSpeak / readAloudNumber / pageIndex，也不许推 TTS_PROGRESS
+     * ——否则新落点会读到被旧回调改过的数值（12-18 04:33:25 实锤：
+     * `newReadAloud定位失败 readAloudNumber=3073`，本应是 0），界面也会先被
+     * 旧进度拉到章末、再被新落点拉回章首。
+     */
+    @Volatile
+    protected var pendingLandingSeq = 0L
+
+    /**
+     * 12-18：**当前落点请求序号**。落点被接受时写成该次 reqSeq，之后所有
+     * TTS_PROGRESS 都带这个序号；界面据此拒绝旧落点排队的进度事件。
+     */
+    @Volatile
+    protected var landedPlaySeq = 0L
+
+    /** 落点是否仍在计算（界面/回调据此暂停旧进度） */
+    fun isPlaybackLandingPending(): Boolean = pendingLandingSeq != 0L
+
+    /** 该请求若仍是最新请求，就解除「落点在途」；否则交给更新的请求负责 */
+    protected fun clearPendingLanding(reqSeq: Long) {
+        if (pendingLandingSeq == reqSeq) {
+            pendingLandingSeq = 0L
+        }
+    }
+
+    /**
+     * 新落点请求已开始。子类在这里立刻停掉旧播放的**进度/跟随任务**，
+     * 避免它们在新落点计算期间继续推页码或改共享段号。
+     */
+    protected open fun onNewPlayLandingStarted() {}
+
+    /**
+     * 该请求是否已被更新的 play 请求取代。点卡起读命令（带偏移、3 秒让路窗口内）
+     * 按既有约定仍要执行，不算被取代。
+     */
+    private fun isPlayRequestSuperseded(reqSeq: Long): Boolean {
+        if (reqSeq == playRequestSeq.get()) return false
+        val commandInWindow = pendingOffsetReqSeq != 0L &&
+            System.currentTimeMillis() - pendingOffsetAt < PENDING_OFFSET_WINDOW_MS
+        return !(commandInWindow && reqSeq == pendingOffsetReqSeq)
+    }
+
+    /**
+     * 界面校验：这条进度是否属于**当前已落点的播放**。
+     *
+     * 12-18：必须同时满足「落点不在途」「序号是当前落点序号」「书/章与
+     * 段表同源」三条，缺一条都可能把旧章/旧页的字符位置画到新章页表上。
+     */
+    fun isProgressEventCurrent(event: TtsProgress): Boolean {
+        if (pendingLandingSeq != 0L) return false
+        if (landedPlaySeq == 0L || event.landedSeq != landedPlaySeq) return false
+        val chapter = textChapter?.chapter ?: return false
+        if (event.chapterIndex != chapter.index) return false
+        if (event.bookUrl.isNotBlank() && chapter.bookUrl.isNotBlank() &&
+            event.bookUrl != chapter.bookUrl
+        ) {
+            return false
+        }
+        return true
+    }
 
     /**
      * 12-09（点卡起读）：[startAtMs] 归属的**段号**（落点段，-1 = 没有待消费的偏移）。
@@ -2327,6 +2394,10 @@ abstract class BaseReadAloudService : BaseService(),
                 // 协程反而把别人的 startAtMs 绑到自己段上（12-17 04:29:52 真机实锤）。
                 // 目标段号（startAtMsSeg）/笔序（penIndex）由调用方显式给出，服务不再自行绑定。
                 val reqSeq = playRequestSeq.incrementAndGet()
+                // 12-18：新请求一到就先关门——旧播放的进度/状态回调在新落点
+                // 完成前全部失效，避免把旧章坐标写进新章（见 pendingLandingSeq 注释）
+                pendingLandingSeq = reqSeq
+                onNewPlayLandingStarted()
                 val startAtMsReq = intent.getIntExtra("startAtMs", 0)
                 // 带偏移 = 用户点了日志页某张卡 ⇒ 登记让路窗口（见 pendingOffsetReqSeq 注释）
                 if (startAtMsReq > 0) {
@@ -2371,8 +2442,16 @@ abstract class BaseReadAloudService : BaseService(),
         startAtMsSegReq: Int = -1,
         penIndexReq: Int = -1
     ) {
+        // 直接走 observeEvent(READ_ALOUD_PLAY) 的路径不经过 onStartCommand，
+        // 这里再兜一次底，保证任何入口都有「落点在途」窗口。
+        pendingLandingSeq = reqSeq
+        onNewPlayLandingStarted()
         execute(executeContext = Dispatchers.IO) {
-            var textChapter = ReadBook.curTextChapter ?: return@execute
+            var textChapter = ReadBook.curTextChapter
+            if (textChapter == null) {
+                clearPendingLanding(reqSeq)
+                return@execute
+            }
             // 11-19 20:5x 加：段表必须与「当前章」同源，否则不建。
             // 真机 20:17:00 现场：目录点了第11章（durChapterIndex=10），
             // 但 curTextChapter 还是第8章（TOC 跳章后按 index 走 loadContent，
@@ -2395,6 +2474,7 @@ abstract class BaseReadAloudService : BaseService(),
                             "当前章=${ReadBook.durChapterIndex + 1}，已等${alignWait * 50}ms，" +
                             "放弃本次建表（等排版跟上后重新 play）"
                     )
+                    clearPendingLanding(reqSeq)
                     return@execute
                 }
                 AppLog.putDebug(
@@ -2406,9 +2486,19 @@ abstract class BaseReadAloudService : BaseService(),
             if (!textChapter.isCompleted) {
                 if (textChapter.pages.isEmpty()) {
                     AppLog.putDebug("newReadAloud: TextChapter 排版未完成且 pages 为空，等待排版完成")
+                    clearPendingLanding(reqSeq)
                     return@execute
                 }
                 AppLog.putDebug("newReadAloud: TextChapter 排版未完成，使用已排版部分继续朗读")
+            }
+            // 12-18：写共享段表/章对象之前再确认一次没被更新的请求取代，
+            // 避免旧请求的中间值落进新请求的落点窗口。
+            if (isPlayRequestSuperseded(reqSeq)) {
+                AppLog.putDebug(
+                    "newReadAloud落点已过期（写入段表前），放弃: reqSeq=$reqSeq " +
+                        "latest=${playRequestSeq.get()}"
+                )
+                return@execute
             }
             this@BaseReadAloudService.pageIndex = pageIndex
             this@BaseReadAloudService.textChapter = textChapter
@@ -2442,10 +2532,28 @@ abstract class BaseReadAloudService : BaseService(),
                         "已等${pageWait * 50}ms，按最后一页起点换算（可能落点偏前）"
                 )
             }
-            readAloudNumber = textChapter.getReadLength(pageIndex) + startPos
+            // 12-18：落盘会阻塞数百毫秒，旧实现在这段时间里已经把 readAloudNumber
+            // 写好了，旧播放回调趁隙就能把它改成上一章的 3073。现在改成
+            // 「先落盘、再写共享落点变量」，并且落盘后若已被新请求取代就直接放弃，
+            // 不再让旧请求的中间值覆盖新请求。
+            if (isPlayRequestSuperseded(reqSeq)) {
+                AppLog.putDebug(
+                    "newReadAloud落点已过期（落盘前），放弃: reqSeq=$reqSeq " +
+                        "latest=${playRequestSeq.get()}"
+                )
+                return@execute
+            }
             // 强制刷新：章节刚加载时后续章节常未下载，写入内容不完整，
             // 若沿用节流则开始朗读时拿不到完整的预加载章节
             ReadBook.saveTtsTextJson(force = true)
+            if (isPlayRequestSuperseded(reqSeq)) {
+                AppLog.putDebug(
+                    "newReadAloud落点已过期（落盘后），放弃: reqSeq=$reqSeq " +
+                        "latest=${playRequestSeq.get()}"
+                )
+                return@execute
+            }
+            readAloudNumber = textChapter.getReadLength(pageIndex) + startPos
             readAloudByPage = getPrefBoolean(PreferKey.readAloudByPage)
             // 11-13 S3 实锤（用户截图）：按页朗读时 contentList 本身就是被页边界
             // 切出来的碎片（跨页段两半都是半句），页首半截段必然从半句起读，
@@ -2834,6 +2942,10 @@ abstract class BaseReadAloudService : BaseService(),
                         return@launch
                     }
                 }
+                // 12-18：这条落点已成为当前权威状态：解除「落点在途」抑制，
+                // 并把节拍号记到当前播放上。之后界面只认这个序号的事件。
+                pendingLandingSeq = 0L
+                landedPlaySeq = reqSeq
                 // 11-20 边界：play=false（暂停态翻页跟随）时跳章标志不消费，
                 // 就地清除——否则残留到之后某次播放会意外跳章。此时用户只是
                 // 翻页看看，没要播；恢复播放走的是 resume，不重算落点。
@@ -2935,6 +3047,7 @@ abstract class BaseReadAloudService : BaseService(),
                 }
             }
         }.onError {
+            clearPendingLanding(reqSeq)
             AppLog.put("启动朗读出错\n${it.localizedMessage}", it, true)
         }
     }
@@ -3033,7 +3146,22 @@ abstract class BaseReadAloudService : BaseService(),
     abstract fun upSpeechRate(reset: Boolean = false)
 
     fun upTtsProgress(progress: Int) {
-        postEvent(EventBus.TTS_PROGRESS, progress)
+        // 12-18：落点在途时旧播放回调还在跑，这一笔进度不许再推给界面，
+        // 否则界面会先按旧章坐标翻页，等新落点出来才纠正（用户看到闪一下）。
+        if (pendingLandingSeq != 0L) {
+            AppLog.putDebug("朗读进度抑制: 落点在途 reqSeq=$pendingLandingSeq progress=$progress")
+            return
+        }
+        val chapter = textChapter?.chapter
+        postEvent(
+            EventBus.TTS_PROGRESS,
+            TtsProgress(
+                progress = progress,
+                bookUrl = chapter?.bookUrl ?: "",
+                chapterIndex = chapter?.index ?: -1,
+                landedSeq = landedPlaySeq
+            )
+        )
     }
 
     /**
