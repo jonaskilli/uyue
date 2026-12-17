@@ -1106,6 +1106,31 @@ abstract class BaseReadAloudService : BaseService(),
     protected open fun onNewPlayLandingStarted() {}
 
     /**
+     * 12-18：**跨章落点**——这条 play 请求要落到的章节已经不是段表所属的那一章。
+     *
+     * 自动切章（`nextChapter()`）本来就会 `exoPlayer.stop()`；但**手动翻页跨章、
+     * 目录跳章**不会，旧章的声音会继续放到新落点建好为止。真机 12-18 04:33:25
+     * 实测：界面 25.346 已翻到第16章，旧章还在念「毕竟 她可算不得良善」直到
+     * 25.587 —— 眼睛和耳朵错位 0.6 秒，且这段时间旧章回调还在改共享段号。
+     *
+     * 判据只在「章/书真的变了」时成立，同章翻页保持现状（不停播，翻页听感不断）。
+     */
+    protected open fun onChapterSwitchedLanding(prevChapterIndex: Int, newChapterIndex: Int) {}
+
+    /**
+     * 这条 play 请求是不是跨章（含换书）落点。段表还没建过（-1）时无旧章可停，
+     * 返回 false，保持旧行为。
+     */
+    private fun isLandingOnOtherChapter(): Boolean {
+        val built = contentListChapterIndex
+        if (built < 0) return false
+        if (built != ReadBook.durChapterIndex) return true
+        val builtBookUrl = contentListBookUrl
+        val curBookUrl = ReadBook.book?.bookUrl ?: ""
+        return builtBookUrl.isNotBlank() && curBookUrl.isNotBlank() && builtBookUrl != curBookUrl
+    }
+
+    /**
      * 该请求是否已被更新的 play 请求取代。点卡起读命令（带偏移、3 秒让路窗口内）
      * 按既有约定仍要执行，不算被取代。
      */
@@ -2398,6 +2423,10 @@ abstract class BaseReadAloudService : BaseService(),
                 // 完成前全部失效，避免把旧章坐标写进新章（见 pendingLandingSeq 注释）
                 pendingLandingSeq = reqSeq
                 onNewPlayLandingStarted()
+                // 12-18：跨章落点先把旧章的声音停掉，别让上一章念到新落点就位为止
+                if (isLandingOnOtherChapter()) {
+                    onChapterSwitchedLanding(contentListChapterIndex, ReadBook.durChapterIndex)
+                }
                 val startAtMsReq = intent.getIntExtra("startAtMs", 0)
                 // 带偏移 = 用户点了日志页某张卡 ⇒ 登记让路窗口（见 pendingOffsetReqSeq 注释）
                 if (startAtMsReq > 0) {

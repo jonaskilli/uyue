@@ -706,6 +706,22 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
         downloadTask?.cancel()
     }
 
+    /** 12-18：跨章落点立刻停旧章播放，别让上一章念到新落点就位为止 */
+    override fun onChapterSwitchedLanding(prevChapterIndex: Int, newChapterIndex: Int) {
+        AppLog.putDebug(
+            "跨章落点：立刻停旧章播放 第${prevChapterIndex + 1}章→第${newChapterIndex + 1}章"
+        )
+        // 代次自增：在途的下载/合成循环下一轮即自行退出，不再往新队列加旧章的段
+        playGeneration++
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        playIndexJob?.cancel()
+        silentPlayCheckJob?.cancel()
+        preDownloadJob?.cancel()
+        downloadTask?.cancel()
+        stopSubtitleSync()
+    }
+
     override fun playStop(affectBgm: Boolean) {
         // 【关键修复】playStop 必须立即生效，改回直接调用
         exoPlayer.stop()

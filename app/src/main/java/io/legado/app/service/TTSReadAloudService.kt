@@ -2057,6 +2057,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     }
 
     /**
+     * 12-18：手动翻页跨章 / 目录跳章时，旧章的声音立刻停、队列清空。
+     *
+     * 自动切章走 `nextChapter()`，那条链自己已经 stop；这里覆盖的是它没管到的入口。
+     * `stopSubtitleSync(clearProgress = false)` 与 playStop 同口径：紧接着就会 play()，
+     * 不能把「正在朗读」读数清掉（否则等新段出声的整段时间里进度行会消失）。
+     */
+    override fun onChapterSwitchedLanding(prevChapterIndex: Int, newChapterIndex: Int) {
+        AppLog.putDebug(
+            "跨章落点：立刻停旧章播放 第${prevChapterIndex + 1}章→第${newChapterIndex + 1}章"
+        )
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        playIndexJob?.cancel()
+        silentPlayCheckJob?.cancel()
+        stopSubtitleSync(clearProgress = false)
+    }
+
+    /**
      * 12-18：该媒体项是否属于当前落点。
      *
      * 旧队列里已经排好的媒体项带着**建队列时**的 landedPlaySeq；切章/翻页后
