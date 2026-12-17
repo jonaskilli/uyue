@@ -237,6 +237,13 @@ abstract class BaseReadAloudService : BaseService(),
         const val AUDIO_CACHE_MAX_DURATION_MS = 60_000L
 
         /**
+         * 12-17：点卡起读命令的"让路窗口"。命令到达后这段时间内，翻页跟随不落点，
+         * 保证用户点的那张卡一定被读到。3 秒大于「命令到达 → 排版就绪 → 落点」的
+         * 正常耗时（真机 ~50~300ms），又短到不会误伤紧随其后的正常翻页阅读。
+         */
+        const val PENDING_OFFSET_WINDOW_MS = 3_000L
+
+        /**
          * 生成指定时长的静音 WAV 文件字节数组
          * 默认 50ms，8000Hz 单声道 16bit PCM
          */
@@ -1045,6 +1052,21 @@ abstract class BaseReadAloudService : BaseService(),
      * [startAtMs]，真机 12-17 04:29:52 实锤：命令 seg=1 pen=2 被绑到段 0（章名段）。
      */
     protected val playRequestSeq = java.util.concurrent.atomic.AtomicLong(0)
+
+    /**
+     * 12-17：**点卡起读命令**（带毫秒偏移的那条 play）的请求序号 + 到达时刻。
+     *
+     * 为什么需要它：落点协程只认「最新一条 play」之后，翻页跟随（排版完成/手翻页
+     * 触发的 `fromPageTurn` play）只要晚到一步就会把用户的点卡命令挤掉——命令被丢弃，
+     * 而 UTTS 已经收到「已通知 U阅：从本段起读」的回执，用户看到的是「点了没反应」。
+     * 现口径：命令带偏移 ⇒ 记在这里（3 秒窗口内有效）；窗口内的翻页跟随**让路**，
+     * 命令那条即使被后到者超号也照样落点（它自带段号，绑定是安全的）。
+     */
+    @Volatile
+    protected var pendingOffsetReqSeq = 0L
+
+    @Volatile
+    protected var pendingOffsetAt = 0L
 
     /**
      * 12-09（点卡起读）：[startAtMs] 归属的**段号**（落点段，-1 = 没有待消费的偏移）。
@@ -2305,6 +2327,12 @@ abstract class BaseReadAloudService : BaseService(),
                 // 协程反而把别人的 startAtMs 绑到自己段上（12-17 04:29:52 真机实锤）。
                 // 目标段号（startAtMsSeg）/笔序（penIndex）由调用方显式给出，服务不再自行绑定。
                 val reqSeq = playRequestSeq.incrementAndGet()
+                val startAtMsReq = intent.getIntExtra("startAtMs", 0)
+                // 带偏移 = 用户点了日志页某张卡 ⇒ 登记让路窗口（见 pendingOffsetReqSeq 注释）
+                if (startAtMsReq > 0) {
+                    pendingOffsetReqSeq = reqSeq
+                    pendingOffsetAt = System.currentTimeMillis()
+                }
                 newReadAloud(
                     intent.getBooleanExtra("play", true),
                     intent.getIntExtra("pageIndex", ReadBook.durPageIndex),
@@ -2312,7 +2340,7 @@ abstract class BaseReadAloudService : BaseService(),
                     intent.getBooleanExtra("fromPageTurn", false),
                     intent.getIntExtra("startParagraph", 0),
                     reqSeq = reqSeq,
-                    startAtMsReq = intent.getIntExtra("startAtMs", 0),
+                    startAtMsReq = startAtMsReq,
                     startAtMsSegReq = intent.getIntExtra("startAtMsSeg", -1),
                     penIndexReq = intent.getIntExtra("penIndex", -1)
                 )
@@ -2779,15 +2807,32 @@ abstract class BaseReadAloudService : BaseService(),
                 AppLog.putDebug("恢复首播落点判定完成（本次豁免规则1），后续正向触发恢复跳章")
             }
             launch(Dispatchers.Main) {
-                // 12-17：只允许**最新**一条 play 请求落点/播放。并发到来的旧请求
-                //（典型：点卡起读的同时翻页跟随触发了 play）若继续执行，会把共享的
-                // startAtMs/nowSpeak 覆盖掉，或把偏移绑到错误段上。这里直接丢弃。
-                if (reqSeq != playRequestSeq.get()) {
-                    AppLog.putDebug(
-                        "朗读落点请求已过期，跳过: reqSeq=$reqSeq latest=${playRequestSeq.get()} " +
-                            "nowSpeak=$nowSpeak startParagraph=$startParagraph"
-                    )
-                    return@launch
+                // 12-17：落点只允许**一条**执行，但"最新优先"必须给用户点卡让路——
+                // 否则翻页跟随（排版完成/手翻页）晚到一步就把点卡命令挤掉，而 UTTS 已回执
+                // 「已从本段起读」，用户看到的是「点了没反应」。三条判据：
+                //   ① 自己就是那条带偏移的命令（pendingOffsetReqSeq 且 3 秒内）⇒ 一律执行，
+                //      哪怕后面来了更新的 play（它自带段号，绑定安全；后到的由它自己再落点）；
+                //   ② 自己是翻页跟随、而窗口内有未消费的命令 ⇒ **让路**，不落点、不改 nowSpeak；
+                //   ③ 其余情况仍按"最新优先"丢弃旧请求。
+                val nowSeq = playRequestSeq.get()
+                val commandInWindow = pendingOffsetReqSeq != 0L &&
+                    System.currentTimeMillis() - pendingOffsetAt < PENDING_OFFSET_WINDOW_MS
+                val isCommandOffset = commandInWindow && reqSeq == pendingOffsetReqSeq
+                if (!isCommandOffset) {
+                    if (reqSeq != nowSeq) {
+                        AppLog.putDebug(
+                            "朗读落点请求已过期，跳过: reqSeq=$reqSeq latest=$nowSeq " +
+                                "nowSpeak=$nowSpeak startParagraph=$startParagraph"
+                        )
+                        return@launch
+                    }
+                    if (fromPageTurn && commandInWindow) {
+                        AppLog.putDebug(
+                            "翻页跟随让路：点卡起读偏移待消费（reqSeq=$pendingOffsetReqSeq），" +
+                                "跳过本次翻页落点 reqSeq=$reqSeq"
+                        )
+                        return@launch
+                    }
                 }
                 // 11-20 边界：play=false（暂停态翻页跟随）时跳章标志不消费，
                 // 就地清除——否则残留到之后某次播放会意外跳章。此时用户只是
@@ -2799,6 +2844,7 @@ abstract class BaseReadAloudService : BaseService(),
                     startAtMs = 0
                     startAtMsSeg = -1
                     startPenIndex = -1
+                    pendingOffsetReqSeq = 0L
                 }
                 if (play) {
                     LogUtils.d(TAG, "nowSpeak=$nowSpeak")
@@ -2876,6 +2922,8 @@ abstract class BaseReadAloudService : BaseService(),
                         startAtMsSeg = -1
                         startPenIndex = -1
                     }
+                    // 让路窗口到此结束：命令已落点（绑定或放弃），后续翻页跟随照常生效。
+                    if (isCommandOffset) pendingOffsetReqSeq = 0L
                     play()
                     // 仅用于启动定位，播完当前段要继续后续段落，故在此复位，
                     // 避免影响之后恢复播放、翻章等逻辑
