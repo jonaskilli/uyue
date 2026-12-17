@@ -1781,6 +1781,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 12-17：起读偏移的归属段由调用方（ReadCommandWatcher）显式给出、并在
         // BaseReadAloudService 的唯一落点处校验后绑定；服务这里不再用当时的 nowSpeak
         // 盲目补绑——并发到来的翻页 play 会先把偏移绑到自己的段（如段 0 章名段）。
+        // 12-18 复核 C：**先掐合成循环、再清队列**。旧顺序是先 clearMediaItems
+        // 后 cancel，旧协程若正停在 addMediaItem 那一刻，会把**旧落点 tag** 的
+        // 媒体项塞进刚清空的队列；之后它的回调又因 tag 对不上被丢弃 ⇒
+        // 该段不推进、不翻页（且 onTimelineChanged 会 prepare 起播）。
+        synthesisTask?.cancel()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         if (!requestFocus()) {
@@ -1816,7 +1821,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         }
         // BGM移到onPlaybackStateChanged(STATE_READY)中触发，避免和朗读启动争抢资源
 
-        synthesisTask?.cancel()
+        // 12-18 复核 C：synthesisTask 已在上面（清队列之前）掐掉，此处不重复。
         playIndexJob?.cancel()
         // 12-05：跨章备货已并入上面这条合成协程（见 preloadSubsequentChapters），
         // 取消它即可，不再有独立的预加载协程需要单独 cancel。
@@ -1889,6 +1894,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // ⇒ 紧随其后的自愈守卫会再拉一次 play()，把新章第 0 段提交两遍
         //（11-18 修过的「章首被合成两遍」正是这种重入）。
         chapterFillDone = false
+        // 12-18 复核 C：这条队列属于哪个落点。循环里每加一项前都比一次，
+        // 防止被取代的旧循环把旧章段塞进新队列（只靠 cancel 有时间窗）。
+        val queueLandingSeq = landedPlaySeq
         synthesisTask = lifecycleScope.launch(Dispatchers.IO) {
             // 11-19：正常开播（段表已重建）时清零「只有章名」的重播计数，
             // 否则计数会跨章累积，遇到下一章偶发未就绪就直接判死不再自愈。
@@ -2001,6 +2009,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
 
                 if (file != null && file.exists()) {
+                    // 落点已换人 ⇒ 这一步属于旧队列，丢掉（见 queueLandingSeq 注释）
+                    if (landedPlaySeq != queueLandingSeq) {
+                        AppLog.putDebug(
+                            "旧落点合成段丢弃: index=$i 队列落点=$queueLandingSeq " +
+                                "当前落点=$landedPlaySeq"
+                        )
+                        return@launch
+                    }
                     withContext(Dispatchers.Main) {
                         val mediaItem = MediaItem.Builder()
                             .setMediaId("$i")
@@ -2071,6 +2087,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         exoPlayer.clearMediaItems()
         playIndexJob?.cancel()
         silentPlayCheckJob?.cancel()
+        // 12-18 复核 E：**必须连合成循环一起掐**。只停播放器的话，旧章的合成
+        // 循环还在往刚清空的队列里塞段，onTimelineChanged 一遇 IDLE+非空就
+        // prepare() ⇒ 旧章声音立刻又响，「立刻停旧章」被整个回填掉。
+        // Http 侧有 playGeneration++ 兜住，TTS 侧没有等价物。
+        synthesisTask?.cancel()
         stopSubtitleSync(clearProgress = false)
     }
 

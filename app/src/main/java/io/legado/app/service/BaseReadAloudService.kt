@@ -1100,6 +1100,41 @@ abstract class BaseReadAloudService : BaseService(),
     }
 
     /**
+     * 12-18 复核 B（阻塞级）：**放弃落点**的统一出口。
+     *
+     * 必须集中收口，原因是当初就漏了一处：`翻页跟随让路` 那条 return 时
+     * `reqSeq == 最新请求`，**没有任何后来的请求会替它清** pendingLandingSeq，
+     * 于是 isPlaybackLandingPending() 恒真 ⇒ upPlayPos 早退、所有播放回调被丢、
+     * upTtsProgress 全部抑制、Http 侧 downloadTask 也被取消 ⇒ 当前队列播完就静默，
+     * 暂停再恢复依旧静默，只能等下一次 play 意图。比原 bug 更严重。
+     *
+     * 转调用 clearPendingLanding（只在仍是自己那条时才清），因此旧请求放弃时
+     * 不会误清新请求的门。
+     *
+     * @param stoppedOldChapter 本次落点是否已经为「跨章」把旧章停掉了。
+     *   停了又放弃 ⇒ 旧章已无声、新章没落点，必须补一次重播，否则纯静默
+     *   （旧行为是继续念旧章，反而有声）。
+     */
+    private fun abandonLanding(
+        reqSeq: Long,
+        reason: String,
+        stoppedOldChapter: Boolean = false
+    ) {
+        AppLog.putDebug("$reason: reqSeq=$reqSeq latest=${playRequestSeq.get()}")
+        clearPendingLanding(reqSeq)
+        if (!stoppedOldChapter) return
+        if (pause) return
+        // 400ms 后补发一次：让「放弃这次建表」的调用栈先跑完，避免和自己抢
+        lifecycleScope.launch(Dispatchers.Main) {
+            delay(CHAPTER_SWITCH_GUARD_RETRY_MS)
+            if (!pause && isContentListStale()) {
+                AppLog.putDebug("跨章落点被放弃后补发重播（旧章已停，避免纯静默）")
+                ReadAloud.play(appCtx, play = true, pageIndex = 0, startPos = 0)
+            }
+        }
+    }
+
+    /**
      * 新落点请求已开始。子类在这里立刻停掉旧播放的**进度/跟随任务**，
      * 避免它们在新落点计算期间继续推页码或改共享段号。
      */
@@ -1116,6 +1151,13 @@ abstract class BaseReadAloudService : BaseService(),
      * 判据只在「章/书真的变了」时成立，同章翻页保持现状（不停播，翻页听感不断）。
      */
     protected open fun onChapterSwitchedLanding(prevChapterIndex: Int, newChapterIndex: Int) {}
+
+    /**
+     * 记录「哪一条请求为了跨章停掉了旧章」。放弃落点时要据此决定是否补播
+     * （见 [abandonLanding] 的 stoppedOldChapter）。
+     */
+    @Volatile
+    protected var chapterStopReqSeq = 0L
 
     /**
      * 这条 play 请求是不是跨章（含换书）落点。段表还没建过（-1）时无旧章可停，
@@ -2423,10 +2465,6 @@ abstract class BaseReadAloudService : BaseService(),
                 // 完成前全部失效，避免把旧章坐标写进新章（见 pendingLandingSeq 注释）
                 pendingLandingSeq = reqSeq
                 onNewPlayLandingStarted()
-                // 12-18：跨章落点先把旧章的声音停掉，别让上一章念到新落点就位为止
-                if (isLandingOnOtherChapter()) {
-                    onChapterSwitchedLanding(contentListChapterIndex, ReadBook.durChapterIndex)
-                }
                 val startAtMsReq = intent.getIntExtra("startAtMs", 0)
                 // 带偏移 = 用户点了日志页某张卡 ⇒ 登记让路窗口（见 pendingOffsetReqSeq 注释）
                 if (startAtMsReq > 0) {
@@ -2475,10 +2513,17 @@ abstract class BaseReadAloudService : BaseService(),
         // 这里再兜一次底，保证任何入口都有「落点在途」窗口。
         pendingLandingSeq = reqSeq
         onNewPlayLandingStarted()
+        // 12-18：**跨章落点先把旧章的声音停掉**，别让上一章念到新落点就位为止。
+        // 放在这里而不是 onStartCommand，是为了让两条入口（Intent / READ_ALOUD_PLAY
+        // 事件）都覆盖到；仍在调用线程上同步执行，时序与原来一致。
+        if (isLandingOnOtherChapter()) {
+            chapterStopReqSeq = reqSeq
+            onChapterSwitchedLanding(contentListChapterIndex, ReadBook.durChapterIndex)
+        }
         execute(executeContext = Dispatchers.IO) {
             var textChapter = ReadBook.curTextChapter
             if (textChapter == null) {
-                clearPendingLanding(reqSeq)
+                abandonLanding(reqSeq, "newReadAloud无当前章，放弃", chapterStopReqSeq == reqSeq)
                 return@execute
             }
             // 11-19 20:5x 加：段表必须与「当前章」同源，否则不建。
@@ -2503,7 +2548,11 @@ abstract class BaseReadAloudService : BaseService(),
                             "当前章=${ReadBook.durChapterIndex + 1}，已等${alignWait * 50}ms，" +
                             "放弃本次建表（等排版跟上后重新 play）"
                     )
-                    clearPendingLanding(reqSeq)
+                    abandonLanding(
+                        reqSeq,
+                        "newReadAloud章号不一致，放弃本次建表",
+                        chapterStopReqSeq == reqSeq
+                    )
                     return@execute
                 }
                 AppLog.putDebug(
@@ -2515,7 +2564,7 @@ abstract class BaseReadAloudService : BaseService(),
             if (!textChapter.isCompleted) {
                 if (textChapter.pages.isEmpty()) {
                     AppLog.putDebug("newReadAloud: TextChapter 排版未完成且 pages 为空，等待排版完成")
-                    clearPendingLanding(reqSeq)
+                    abandonLanding(reqSeq, "newReadAloud页为空，放弃", chapterStopReqSeq == reqSeq)
                     return@execute
                 }
                 AppLog.putDebug("newReadAloud: TextChapter 排版未完成，使用已排版部分继续朗读")
@@ -2523,10 +2572,7 @@ abstract class BaseReadAloudService : BaseService(),
             // 12-18：写共享段表/章对象之前再确认一次没被更新的请求取代，
             // 避免旧请求的中间值落进新请求的落点窗口。
             if (isPlayRequestSuperseded(reqSeq)) {
-                AppLog.putDebug(
-                    "newReadAloud落点已过期（写入段表前），放弃: reqSeq=$reqSeq " +
-                        "latest=${playRequestSeq.get()}"
-                )
+                abandonLanding(reqSeq, "newReadAloud落点已过期（写入段表前），放弃")
                 return@execute
             }
             this@BaseReadAloudService.pageIndex = pageIndex
@@ -2566,20 +2612,14 @@ abstract class BaseReadAloudService : BaseService(),
             // 「先落盘、再写共享落点变量」，并且落盘后若已被新请求取代就直接放弃，
             // 不再让旧请求的中间值覆盖新请求。
             if (isPlayRequestSuperseded(reqSeq)) {
-                AppLog.putDebug(
-                    "newReadAloud落点已过期（落盘前），放弃: reqSeq=$reqSeq " +
-                        "latest=${playRequestSeq.get()}"
-                )
+                abandonLanding(reqSeq, "newReadAloud落点已过期（落盘前），放弃")
                 return@execute
             }
             // 强制刷新：章节刚加载时后续章节常未下载，写入内容不完整，
             // 若沿用节流则开始朗读时拿不到完整的预加载章节
             ReadBook.saveTtsTextJson(force = true)
             if (isPlayRequestSuperseded(reqSeq)) {
-                AppLog.putDebug(
-                    "newReadAloud落点已过期（落盘后），放弃: reqSeq=$reqSeq " +
-                        "latest=${playRequestSeq.get()}"
-                )
+                abandonLanding(reqSeq, "newReadAloud落点已过期（落盘后），放弃")
                 return@execute
             }
             readAloudNumber = textChapter.getReadLength(pageIndex) + startPos
@@ -2957,16 +2997,25 @@ abstract class BaseReadAloudService : BaseService(),
                 val isCommandOffset = commandInWindow && reqSeq == pendingOffsetReqSeq
                 if (!isCommandOffset) {
                     if (reqSeq != nowSeq) {
-                        AppLog.putDebug(
-                            "朗读落点请求已过期，跳过: reqSeq=$reqSeq latest=$nowSeq " +
-                                "nowSpeak=$nowSpeak startParagraph=$startParagraph"
+                        // 12-18 复核 B：放弃也要清门（只清自己那条）。
+                        // 这里通常由更新的请求接管，但若那条更新请求中途出错，
+                        // 没人替它清 ⇒ 永久抑制，故不能寄望「后来者」。
+                        abandonLanding(
+                            reqSeq,
+                            "朗读落点请求已过期，跳过（nowSpeak=$nowSpeak " +
+                                "startParagraph=$startParagraph）"
                         )
                         return@launch
                     }
                     if (fromPageTurn && commandInWindow) {
-                        AppLog.putDebug(
-                            "翻页跟随让路：点卡起读偏移待消费（reqSeq=$pendingOffsetReqSeq），" +
-                                "跳过本次翻页落点 reqSeq=$reqSeq"
+                        // 12-18 复核 B（阻塞级修正）：这一条 **reqSeq 就是最新请求**，
+                        // 没有任何后来者会替它清 pendingLandingSeq。旧写法只打日志
+                        // 就 return ⇒ 门永久关着 ⇒ 进度全抑制、播放回调全丢、
+                        // Http 下载任务被取消 ⇒ 当前队列播完即静默、暂停恢复仍静默。
+                        abandonLanding(
+                            reqSeq,
+                            "翻页跟随让路：点卡起读偏移待消费" +
+                                "（reqSeq=$pendingOffsetReqSeq），跳过本次翻页落点"
                         )
                         return@launch
                     }
@@ -2974,7 +3023,11 @@ abstract class BaseReadAloudService : BaseService(),
                 // 12-18：这条落点已成为当前权威状态：解除「落点在途」抑制，
                 // 并把节拍号记到当前播放上。之后界面只认这个序号的事件。
                 pendingLandingSeq = 0L
-                landedPlaySeq = reqSeq
+                // 12-18 复核 C：**只在真正起播时**换落点序号。
+                // play=false（暂停态翻页跟随）只动排版、不重建播放队列，
+                // 若这里也改序号，旧队列的媒体项 tag 立刻全部对不上 ⇒
+                // 恢复播放时回调被逐条丢弃（只能靠 pageChanged 那条兜，脆弱）。
+                if (play) landedPlaySeq = reqSeq
                 // 11-20 边界：play=false（暂停态翻页跟随）时跳章标志不消费，
                 // 就地清除——否则残留到之后某次播放会意外跳章。此时用户只是
                 // 翻页看看，没要播；恢复播放走的是 resume，不重算落点。
@@ -3076,7 +3129,13 @@ abstract class BaseReadAloudService : BaseService(),
                 }
             }
         }.onError {
-            clearPendingLanding(reqSeq)
+            // 12-18 复核 B/E：异常放弃同样要开门；跨章已停旧章时还要补播，
+            // 否则异常一来就纯静默（旧行为至少还在念旧章）。
+            abandonLanding(
+                reqSeq,
+                "启动朗读出错，放弃落点",
+                stoppedOldChapter = chapterStopReqSeq == reqSeq
+            )
             AppLog.put("启动朗读出错\n${it.localizedMessage}", it, true)
         }
     }
@@ -3137,6 +3196,10 @@ abstract class BaseReadAloudService : BaseService(),
     open fun pauseReadAloud(abandonFocus: Boolean = true) {
         wifiLock?.release()
         pause = true
+        // 12-18 复核 B 兜底：暂停即开门。暂停期间不会有旧章回调需要拦
+        //（播放已停），门留着只会让恢复后的进度永久被抑制。
+        pendingLandingSeq = 0L
+        chapterStopReqSeq = 0L
         // 12-12（复核实证）：暂停即清切章保护窗，否则窗口内那个 400ms 延迟块
         // 仍会补发 play，把用户刚停下的朗读重新拉起来。
         resetChapterSwitchGuard()
