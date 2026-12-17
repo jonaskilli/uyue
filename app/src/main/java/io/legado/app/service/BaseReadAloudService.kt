@@ -1124,10 +1124,25 @@ abstract class BaseReadAloudService : BaseService(),
         clearPendingLanding(reqSeq)
         if (!stoppedOldChapter) return
         if (pause) return
+        // 12-18 复核二轮：**必须有上限**。补发的 play 若仍跨章，会再等 1 秒
+        // 对齐、再放弃、再补发 —— 约 1.4 秒一轮自持循环。新章永远排不出来
+        // （源站给不出正文 / 空章，就是上面「页为空」那条放弃原因）时，
+        // 这就是无限 ping-pong：每轮一次 service start + 1s IO 等待 + 一行日志。
+        // 既有同类自愈（tryRebuildAfterChapterSwitch）是用 chapterSwitchGuard
+        // 的时间窗封顶的，这里复用同一套上限，不另造计数。
+        if (chapterSwitchGuardUntilMs <= 0L) {
+            beginChapterSwitchGuard()
+        }
+        if (System.currentTimeMillis() > chapterSwitchGuardUntilMs) {
+            AppLog.putDebug("跨章落点放弃后补发已达上限（切章保护窗超时），停止重试")
+            return
+        }
         // 400ms 后补发一次：让「放弃这次建表」的调用栈先跑完，避免和自己抢
         lifecycleScope.launch(Dispatchers.Main) {
             delay(CHAPTER_SWITCH_GUARD_RETRY_MS)
-            if (!pause && isContentListStale()) {
+            if (!pause && isContentListStale() &&
+                System.currentTimeMillis() <= chapterSwitchGuardUntilMs
+            ) {
                 AppLog.putDebug("跨章落点被放弃后补发重播（旧章已停，避免纯静默）")
                 ReadAloud.play(appCtx, play = true, pageIndex = 0, startPos = 0)
             }
@@ -3196,9 +3211,12 @@ abstract class BaseReadAloudService : BaseService(),
     open fun pauseReadAloud(abandonFocus: Boolean = true) {
         wifiLock?.release()
         pause = true
-        // 12-18 复核 B 兜底：暂停即开门。暂停期间不会有旧章回调需要拦
-        //（播放已停），门留着只会让恢复后的进度永久被抑制。
-        pendingLandingSeq = 0L
+        // 12-18 复核二轮：这里**不能**无条件开门。
+        // 暂停前已经发出、落点还在 IO 里算的那条请求，若在暂停瞬间把门打开，
+        // 而队列 tag 仍等于旧 landedPlaySeq，其间到达的 STATE_ENDED 就能通过
+        // isMediaFromCurrentLanding 并 updateNextPos 改 readAloudNumber，
+        // 落点随后 play() 就用错值。门留到恢复时再开（见 resumeReadAloudInternal）。
+        // 只清「跨章已停旧章」标记：暂停期间本就不该补播。
         chapterStopReqSeq = 0L
         // 12-12（复核实证）：暂停即清切章保护窗，否则窗口内那个 400ms 延迟块
         // 仍会补发 play，把用户刚停下的朗读重新拉起来。
@@ -3226,6 +3244,10 @@ abstract class BaseReadAloudService : BaseService(),
 
     private fun resumeReadAloudInternal() {
         pause = false
+        // 12-18 复核二轮：恢复即开门——此时旧落点的 IO 早已结束，
+        // 不会再有「落点在算却被旧回调改值」的窗口；门若继续关着，
+        // 恢复后的进度会被永久抑制（就绪初始值见 pendingLandingSeq 注释）。
+        pendingLandingSeq = 0L
         needResumeOnAudioFocusGain = false
         needResumeOnCallStateIdle = false
         // 朗读恢复：重新打开 BGM 门闸，允许恢复背景音乐

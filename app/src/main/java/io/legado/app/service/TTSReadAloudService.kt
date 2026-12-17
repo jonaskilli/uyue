@@ -2023,7 +2023,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             .setUri(Uri.fromFile(file))
                             // 12-18：媒体项带上建队列时的落点序号。切章/翻页后
                             // 旧队列排队到达的媒体事件靠这个 tag 被丢弃。
-                            .setTag(landedPlaySeq)
+                            // 12-18 复核二轮：与上面的落点 guard 同源取值。
+                            // 这里在 withContext(Main) 里，若重读 landedPlaySeq，
+                            // 恰好落点已换人就会给旧队列项打上新 tag（反向错杀）。
+                            .setTag(queueLandingSeq)
                             .build()
                         exoPlayer.addMediaItem(mediaItem)
                     }
