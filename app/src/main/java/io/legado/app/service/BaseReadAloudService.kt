@@ -3321,6 +3321,11 @@ abstract class BaseReadAloudService : BaseService(),
     open fun pauseReadAloud(abandonFocus: Boolean = true) {
         wifiLock?.release()
         pause = true
+        // 12-18：**暂停时把输出音量还回去**。淡出只为「马上要 stop」准备，暂停并不 stop；
+        // 若此刻还停在 0 音量，子类 resume 的 STATE_READY 快速分支直接 exoPlayer.play()、
+        // 不经 play() 也就没有复位点 ⇒ 恢复后整条链静音（字幕照走）。
+        // 真实窗口：按「下一段」→ 淡出 → stopFadeWaitMs(50ms) 内按暂停 → 恢复。
+        restorePlayerOutputVolumeIfFaded()
         // 12-18 复核二轮：这里**不能**无条件开门。
         // 暂停前已经发出、落点还在 IO 里算的那条请求，若在暂停瞬间把门打开，
         // 而队列 tag 仍等于旧 landedPlaySeq，其间到达的 STATE_ENDED 就能通过
@@ -3354,6 +3359,9 @@ abstract class BaseReadAloudService : BaseService(),
 
     private fun resumeReadAloudInternal() {
         pause = false
+        // 12-18：恢复前再保险复位一次音量——暂停期间若有别的路径把音量调低/调 0
+        // （淡出被置位但没配对恢复），这里兜住，保证恢复后一定能出声。
+        resetPlayerOutputVolumeAfterStop()
         // 12-18 复核二轮：恢复即开门——此时旧落点的 IO 早已结束，
         // 不会再有「落点在算却被旧回调改值」的窗口；门若继续关着，
         // 恢复后的进度会被永久抑制（就绪初始值见 pendingLandingSeq 注释）。
