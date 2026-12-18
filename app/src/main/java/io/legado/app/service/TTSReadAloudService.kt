@@ -1766,6 +1766,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 让那次本该执行的 stop()+代次自增被跳过（在途合成没被掐、代次没变，
             // 旧段 -3 会被误判成新段的真失败）。见 lastActionWasStop 注释。
             lastActionWasStop = false
+            // 12-18：这次没走到 stop()，别让之前为停播淡出的音量留在 0（否则旧段变静音）
+            restorePlayerOutputVolumeIfFaded()
             // 12-15 复核：prev/next/seek 已改成「不清进度再 play」，但这里早退后
             // 没有循环在跑，文件会停在 playing=true ⇒ 读方要等 15 秒才收。
             io.legado.app.help.ReadProgressFile.clear()
@@ -1788,6 +1790,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         synthesisTask?.cancel()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
+        // 12-18：停完把输出音量复位——淡出只是为这次停播准备的，新段必须满音量起播
+        resetPlayerOutputVolumeAfterStop()
         if (!requestFocus()) {
             lastActionWasStop = false
             // 12-15：拿不到焦点也早退，同上——立刻标「不在播了」
@@ -2065,6 +2069,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         gainAudioProcessor.setGain(gain)
     }
 
+    // 12-18：停播前淡出用（见 BaseReadAloudService.fadeOutPlayerForComingStop）
+    override fun setPlayerOutputVolume(volume: Float) {
+        exoPlayer.volume = volume
+    }
+
+    override val isPlayerOutputAudible: Boolean
+        get() = exoPlayer.isPlaying
+
     /**
      * 12-18：新落点开始，立刻停掉旧段/旧页的进度跟随任务。
      * 它们若继续跑，会在新落点计算期间按旧章 readAloudNumber 调
@@ -2088,6 +2100,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         )
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
+        resetPlayerOutputVolumeAfterStop()
         playIndexJob?.cancel()
         silentPlayCheckJob?.cancel()
         // 12-18 复核 E：**必须连合成循环一起掐**。只停播放器的话，旧章的合成
@@ -2113,6 +2126,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     override fun playStop(affectBgm: Boolean) {
         exoPlayer.stop()
+        resetPlayerOutputVolumeAfterStop()
         synthesisTask?.cancel()
         playIndexJob?.cancel()
         silentPlayCheckJob?.cancel()
@@ -2580,6 +2594,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 清掉不会伤到新章任何音频；新章的合成与入队由随后的 newReadAloud 从头来。
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
+        resetPlayerOutputVolumeAfterStop()
         playIndexJob?.cancel()
         silentPlayCheckJob?.cancel()
 

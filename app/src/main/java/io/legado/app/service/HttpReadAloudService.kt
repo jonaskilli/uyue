@@ -654,6 +654,8 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
         // play 操作在 UI 线程触发，直接 stop 即可，无需协程包裹
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
+        // 12-18：停完把输出音量复位——淡出只是为这次停播准备的，新段必须满音量起播
+        resetPlayerOutputVolumeAfterStop()
         
         if (!requestFocus()) return
         if (contentList.isEmpty()) {
@@ -698,6 +700,14 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
         gainAudioProcessor.setGain(gain)
     }
 
+    // 12-18：停播前淡出用（见 BaseReadAloudService.fadeOutPlayerForComingStop）
+    override fun setPlayerOutputVolume(volume: Float) {
+        exoPlayer.volume = volume
+    }
+
+    override val isPlayerOutputAudible: Boolean
+        get() = exoPlayer.isPlaying
+
     /** 12-18：新落点开始，停掉旧段/旧页的进度跟随与预下载任务 */
     override fun onNewPlayLandingStarted() {
         playIndexJob?.cancel()
@@ -715,6 +725,7 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
         playGeneration++
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
+        resetPlayerOutputVolumeAfterStop()
         playIndexJob?.cancel()
         silentPlayCheckJob?.cancel()
         preDownloadJob?.cancel()
@@ -725,6 +736,7 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
     override fun playStop(affectBgm: Boolean) {
         // 【关键修复】playStop 必须立即生效，改回直接调用
         exoPlayer.stop()
+        resetPlayerOutputVolumeAfterStop()
         playIndexJob?.cancel()
         preDownloadJob?.cancel()
         stopSubtitleSync()

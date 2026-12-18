@@ -1099,6 +1099,75 @@ abstract class BaseReadAloudService : BaseService(),
         }
     }
 
+    // ===== 12-18：停播前把输出音量淡出（消「咔」） =====
+
+    /**
+     * 12-18（用户实报「跳段跳页时某段前面一下很短的断声/咔」）：**停播前先淡出**。
+     *
+     * ## 真因
+     * `exoPlayer.stop()` → `DefaultAudioSink.pause()` → `AudioTrack.pause()` 是在波形
+     * 中途直接掐断；非零幅度→0 的阶跃就是那声「咔」。新段起音本身没有问题：缓存的
+     * TTS wav 开头就是 0，且 media3 在 flush 后自带 20ms 淡入（`maybeRampUpVolume`）。
+     *
+     * ## 为什么只需一次 setVolume(0) 就有斜坡
+     * AOSP `AudioFlinger` 的 `prepareTracks_l()` 对**正在播的** track 每次都按
+     * `AudioMixer::RAMP_VOLUME` 下发参数；`AudioMixer` 在一个混音缓冲（普通混音线程
+     * 20~24ms）内把音量线性渐变到新值 ⇒ 音量跳变自带斜坡，不会阶跃。
+     *
+     * ## 为什么不加延迟
+     * 新落点请求本来就要等 70~120ms（落盘/建段表）；**淡出就放在这段等待里**：
+     * 收到请求时把音量调到 0，AudioFlinger 用一个混音周期走完斜坡；到 `play()`
+     * 真正 stop 时早已静音 ⇒ 从静音里停，没有咔，新段出声时刻一点不变。
+     *
+     * 配套三件事，缺一个就会出新问题：
+     *  · 落点被放弃却没停播 ⇒ 必须 [restorePlayerOutputVolumeIfFaded]（不然旧声变静音）；
+     *  · 停完必须 [resetPlayerOutputVolumeAfterStop]（不然新段在 0 音量下播）；
+     *  · 立即停播的入口（nextP/prevP、跨章立刻停）没有等待窗口，要先淡出再延后停
+     *    （见 [runAfterPlayerFadeOutForStop] 与 newReadAloud 的跨章分支）。
+     */
+    protected fun fadeOutPlayerForComingStop(): Boolean {
+        if (!isPlayerOutputAudible) return false
+        setPlayerOutputVolume(0f)
+        outputVolumeFaded = true
+        return true
+    }
+
+    /** 落点被放弃、不打算停播时把音量还回去（同样由 AudioFlinger 平滑渐变，无咔） */
+    protected fun restorePlayerOutputVolumeIfFaded() {
+        if (!outputVolumeFaded) return
+        outputVolumeFaded = false
+        setPlayerOutputVolume(1f)
+    }
+
+    /** 播放器已停：无论之前淡没淡，都复位音量，保证下一次起播不是静音 */
+    protected fun resetPlayerOutputVolumeAfterStop() {
+        outputVolumeFaded = false
+        setPlayerOutputVolume(1f)
+    }
+
+    /**
+     * 12-18：立即停播的入口（nextP/prevP）没有落点等待窗口，先淡出再等音量斜坡走完
+     * 一个混音周期（[stopFadeWaitMs]）才执行动作；没在播时直接执行，不额外等。
+     */
+    protected fun runAfterPlayerFadeOutForStop(action: () -> Unit) {
+        if (!fadeOutPlayerForComingStop()) {
+            action()
+            return
+        }
+        mainHandler.postDelayed(Runnable { action() }, stopFadeWaitMs)
+    }
+
+    /** 淡出等待时长：一个混音周期（普通混音缓冲 20~24ms）+ 一点调度余量 */
+    private val stopFadeWaitMs = 50L
+
+    private var outputVolumeFaded = false
+
+    /** 子类把自己的播放器输出音量接上来（0f 静音、1f 正常） */
+    protected open fun setPlayerOutputVolume(volume: Float) {}
+
+    /** 子类播放器此刻是否真的在出声（没在播就不用淡出，也不该动它的音量） */
+    protected open val isPlayerOutputAudible: Boolean get() = false
+
     /**
      * 12-18 复核 B（阻塞级）：**放弃落点**的统一出口。
      *
@@ -1122,6 +1191,9 @@ abstract class BaseReadAloudService : BaseService(),
     ) {
         AppLog.putDebug("$reason: reqSeq=$reqSeq latest=${playRequestSeq.get()}")
         clearPendingLanding(reqSeq)
+        // 12-18：这次落点没成、不会走 play() 去停播 ⇒ 把刚才为停播淡出的音量还回去，
+        // 否则旧段会继续播但一直是静音（淡出没有配对恢复就是新 bug）。
+        restorePlayerOutputVolumeIfFaded()
         if (!stoppedOldChapter) return
         if (pause) return
         // 12-18 复核二轮：**必须有上限**。补发的 play 若仍跨章，会再等 1 秒
@@ -2528,12 +2600,30 @@ abstract class BaseReadAloudService : BaseService(),
         // 这里再兜一次底，保证任何入口都有「落点在途」窗口。
         pendingLandingSeq = reqSeq
         onNewPlayLandingStarted()
+        // 12-18：旧段先淡出（见 fadeOutPlayerForComingStop 的说明）。放在落点计算
+        // 之前——AudioFlinger 的音量斜坡（~20ms）就在本来要等的落点窗口里走完，
+        // 等 play() 真正 stop 时已是静音，从静音里停没有阶跃，且不增加任何延迟。
+        val faded = if (play) fadeOutPlayerForComingStop() else false
         // 12-18：**跨章落点先把旧章的声音停掉**，别让上一章念到新落点就位为止。
         // 放在这里而不是 onStartCommand，是为了让两条入口（Intent / READ_ALOUD_PLAY
         // 事件）都覆盖到；仍在调用线程上同步执行，时序与原来一致。
         if (isLandingOnOtherChapter()) {
             chapterStopReqSeq = reqSeq
-            onChapterSwitchedLanding(contentListChapterIndex, ReadBook.durChapterIndex)
+            if (faded) {
+                // 12-18：跨章要「立刻停旧章」，但音量斜坡还没走完就 stop 仍会咔。
+                // 把 stop 延后 [stopFadeWaitMs]（落点计算在后台照常跑，总窗口不变）。
+                // 若落点在延后到期前就完成并 play() 过（pendingLandingSeq 已不是自己），
+                // 那条路自己会停，这里跳过——绝不能把刚起的新声掐掉。
+                val prevChapter = contentListChapterIndex
+                val newChapter = ReadBook.durChapterIndex
+                mainHandler.postDelayed(Runnable {
+                    if (pendingLandingSeq == reqSeq) {
+                        onChapterSwitchedLanding(prevChapter, newChapter)
+                    }
+                }, stopFadeWaitMs)
+            } else {
+                onChapterSwitchedLanding(contentListChapterIndex, ReadBook.durChapterIndex)
+            }
         }
         execute(executeContext = Dispatchers.IO) {
             var textChapter = ReadBook.curTextChapter
@@ -3412,6 +3502,8 @@ abstract class BaseReadAloudService : BaseService(),
 
     private fun prevP() {
         if (nowSpeak > 0) {
+            // 12-18：立即停播的入口没有落点等待窗口，先淡出再停（见 fadeOutPlayerForComingStop）
+            runAfterPlayerFadeOutForStop {
             // 手动切换上一段时，不影响背景音乐
             stopReadAloudInternal(false)
             // 11-13 晚诊断（用户实报「点上一段，念的是上一段（声音对），但红字停在半截段开头」）：
@@ -3472,6 +3564,7 @@ abstract class BaseReadAloudService : BaseService(),
             }
             upTtsProgress(readAloudNumber + 1)
             playReadAloudInternal(false)
+            }
         } else {
             toLast = true
             ReadBook.moveToPrevChapter(true)
@@ -3480,6 +3573,8 @@ abstract class BaseReadAloudService : BaseService(),
 
     private fun nextP() {
         if (nowSpeak < contentList.size - 1) {
+            // 12-18：同上，先淡出再停（nextP 是「朗读下一段」按钮/点按的入口）
+            runAfterPlayerFadeOutForStop {
             // 手动切换下一段时，不影响背景音乐
             // 11-13 诊断（用户实报「连点下一段，同一段被重复提交 3 次」）：
             // 实测 14:50:19~23 连点三次，三次都提交 index=34（nowSpeak 未前进）。
@@ -3519,6 +3614,7 @@ abstract class BaseReadAloudService : BaseService(),
             }
             upTtsProgress(readAloudNumber + 1)
             playReadAloudInternal(false)
+            }
         } else {
             nextChapter()
         }
