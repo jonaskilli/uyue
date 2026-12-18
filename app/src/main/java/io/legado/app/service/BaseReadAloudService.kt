@@ -3066,8 +3066,28 @@ abstract class BaseReadAloudService : BaseService(),
                         skipToNextChapter = false
                         toLast = false
                         AppLog.putDebug("纯尾巴页跳章: 消费标志，调用 nextChapter()")
+                        // 12-18（用户实报「跳段跳页时有一段很短的断声」，并嫌翻页慢）：
+                        // 这里原来无条件再补一次 play，而 nextChapter → moveToNextChapter
+                        // → curPageChanged 的「翻页跟随」分支**已经发过一次 play**了。
+                        // 真机 07:26:55 实测一次切章 1 秒内 3 次 play（.899/.994/56.007），
+                        // 每次都 stop()+clearMediaItems()+从零重建队列 ⇒
+                        //   ① 正在播的那段被硬切在波形中间，残留尾音跟着下一段冒出来
+                        //      （用户描述：很短、在某段前面、只有跳段跳页才出现、回头重读就没）；
+                        //   ② 多两次重建，出声被推后。
+                        // 但不能直接删：滚动模式（pageAnim==3）与「方案B抑制」两条分支
+                        // 在 curPageChanged 里**不发** play，删了就会静默。
+                        // 故按「这次调用有没有发出新 play」决定补不补，而不是猜分支。
+                        // 判据必须用 ReadAloud 侧的**同步**发出计数：服务侧的
+                        // playRequestSeq 在 onStartCommand 里自增，而 startForegroundService
+                        // 是异步派发——此刻读它还是旧值，判不出有没有发过新 play。
+                        val intentBefore = ReadAloud.playIntentSeq()
                         nextChapter()
-                        ReadAloud.play(appCtx, play = true, pageIndex = 0, startPos = 0)
+                        if (ReadAloud.playIntentSeq() == intentBefore) {
+                            AppLog.putDebug("纯尾巴页跳章: 切章链路未发 play，补发一次")
+                            ReadAloud.play(appCtx, play = true, pageIndex = 0, startPos = 0)
+                        } else {
+                            AppLog.putDebug("纯尾巴页跳章: 切章链路已发 play，跳过冗余重播")
+                        }
                         return@launch
                     }
                     // 11-13 晚 用户纠正：**不做任何跳段**，点「朗读」恒从当前落点段读。

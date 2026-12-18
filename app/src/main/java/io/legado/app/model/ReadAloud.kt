@@ -23,6 +23,22 @@ object ReadAloud {
     private var aloudClass: Class<*> = getReadAloudClass()
     val ttsEngine get() = ReadBook.book?.getTtsEngine() ?: AppConfig.ttsEngine
     var httpTTS: HttpTTS? = null
+
+    /**
+     * 12-18：**play 意图的发出计数**（每次调 [play] 同步 +1）。
+     *
+     * 为什么要它：服务侧的 `playRequestSeq` 是在 `onStartCommand` 里自增的，而
+     * `startForegroundService` 是**异步派发**——调用方刚发完 play、紧接着读
+     * `playRequestSeq` 读到的还是旧值，判不出「刚才这一串动作里到底有没有发出新 play」。
+     * 本计数在 [play] 入口同步自增，调用方（如 `newReadAloud` 的纯尾巴页跳章分支）
+     * 只要前后各读一次，就能确定自己这次调用有没有触发新的 play，从而避免
+     * 盲目补发冗余 play —— 冗余 play 会 stop()+clearMediaItems() 把正在播的段
+     * 硬切在波形中间（用户实报「跳段跳页时有一段很短的断声」），并推迟出声。
+     */
+    private val playIntentCount = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** 已发出的 play 意图数（单调递增，仅用于前后比较，不要当序号语义用） */
+    fun playIntentSeq(): Long = playIntentCount.get()
     /**
      * TTS 缓存开关
      * 启用后会在朗读时使用 synthesizeToFile 保存音频到缓存
@@ -92,6 +108,8 @@ object ReadAloud {
          */
         startAtMsSeg: Int = -1
     ) {
+        // 12-18：同步记账（见 playIntentSeq 注释）——必须在下面异步派发之前。
+        playIntentCount.incrementAndGet()
         postEvent(EventBus.READ_ALOUD_STARTING, true)
         val intent = Intent(context, aloudClass)
         intent.action = IntentAction.play
