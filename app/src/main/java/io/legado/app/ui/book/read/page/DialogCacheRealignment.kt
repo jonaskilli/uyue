@@ -48,11 +48,14 @@ object DialogCacheRealignment {
 
     /**
      * 归一化：只留汉字/字母/数字。汉字区含扩展A/兼容区，够覆盖简繁书源文本。
+     * 12-19：排版占位符（袮 U+88AE 图片 / ꧁ U+A9C1 段评）先剔除——它们不是台词，
+     * 留着会让缓存与正文的同类比对永远差一字（朗读规则已同步剔除）。
      */
     fun normalize(text: String): String {
         if (text.isNullOrEmpty()) return ""
         val sb = StringBuilder(text.length)
         for (ch in text) {
+            if (ch == '\u88AE' || ch == '\uA9C1') continue // 排版占位符（图片/段评）不参与对齐，见 extractQuotes
             when (ch) {
                 in 'a'..'z', in 'A'..'Z', in '0'..'9' -> sb.append(ch)
                 in '\u4E00'..'\u9FFF' -> sb.append(ch)
@@ -85,7 +88,10 @@ object DialogCacheRealignment {
                     if (sb.isNotEmpty()) out.add(++seq to sb.toString())
                     inQuote = false
                     sb.setLength(0)
-                } else {
+                } else if (ch != '\u88AE' && ch != '\uA9C1') {
+                    // 12-19：阅读页把图片/段评换成占位符（袮/꧁）后留在 TextChapter 正文里；
+                    // 写回 dialogText 若带上它，朗读规则逐行比对会差一个字（续段落旁白）。
+                    // 与 TTS 提交口 purifySpeakText 口径一致：直接剔除，不进缓存台词。
                     sb.append(ch)
                 }
             }
