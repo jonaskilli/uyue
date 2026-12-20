@@ -304,13 +304,21 @@ object ContentHelp {
      *
      * 判据：标签名是 `img`、带 `src=`，且 style 为 text（不区分大小写，
      * 兼容 JSON 内的转义引号 `\"style\":\"text\"`）。
+     *
+     * 12-20 复核（rev7）收紧两处，都是「注解里写着格式固定、正则却没写边界」：
+     *   · style 前后加边界 —— 原写法 `style\s*"?\s*[:=]\s*"?TEXT"?` 会命中
+     *     `style="text-align:center"`、`data-style="text"`、`style="textual"`、
+     *     `style="text-shadow:0"` 这些**非段评**的 CSS 文本样式，
+     *     进而让普通长图骗过 512 上限被整块剥走；
+     *   · `src` 判定改成 `src\s*=\s*["']` —— 原 `contains("src=")` 漏掉
+     *     `src = "…"`（等号两边有空格）这种合法写法。
      */
     private fun isReviewTag(inner: String): Boolean {
         if (!inner.startsWith("img", ignoreCase = true)) return false
         val after = inner.getOrNull(3)
         if (after != null && !after.isWhitespace() && after != '/') return false
-        if (!inner.contains("src=", ignoreCase = true)) return false
         val normalized = inner.replace("\\\"", "\"")
+        if (!REVIEW_TAG_SRC.containsMatchIn(normalized)) return false
         return REVIEW_TAG_STYLE.containsMatchIn(normalized)
     }
 
@@ -1306,7 +1314,22 @@ object ContentHelp {
     //  12-20：段评标签的 style 判据（见 splitTrailingTags / isReviewTag）。
     //  书源注入的段评是固定格式的 `<img …>`，style 为 text 或 TEXT（JSON 内
     //  可能是转义引号，调用前已归一）。段评标签不受 512 字长度上限约束。
-    private val REVIEW_TAG_STYLE = Regex("style\\s*\"?\\s*[:=]\\s*\"?TEXT\"?", RegexOption.IGNORE_CASE)
+    //
+    //  ⚠️ 两处边界不能省（12-20 复核 rev7 指出，已用 10 组样本验过）：
+    //    · `(?<![A-Za-z0-9_-])` 排除 `data-style=`（属性名后缀不算）；
+    //    · `(?![A-Za-z0-9_-])` 排除 `style="text-align:center"` /
+    //      `style="text-shadow:0"` / `style="textual"` —— CSS 的 text-* 属性
+    //      和「text 开头的更长词」都不是段评标记。没有这两条边界，普通长图
+    //      会被误判成段评、骗过 512 上限整块剥走。
+    //    引号覆盖全/半角与单引号：JSON 内两种都可能出现。
+    private val REVIEW_TAG_STYLE = Regex(
+        "(?<![A-Za-z0-9_-])style[\"']?\\s*[:=]\\s*[\"']?TEXT[\"']?(?![A-Za-z0-9_-])",
+        RegexOption.IGNORE_CASE
+    )
+
+    //  段评标签必须真的带 src 属性（复核 rev7：原 contains("src=") 漏掉
+    //  `src = "…"` 这种等号带空格的合法写法；也不认 `data-src=`）。
+    private val REVIEW_TAG_SRC = Regex("(?<![A-Za-z0-9_-])src\\s*=\\s*[\"']", RegexOption.IGNORE_CASE)
 
     //  ===== 段首禁排符号（11-29 用户令「行首的符号也不能分段」）=====
     //
