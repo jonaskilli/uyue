@@ -8,23 +8,28 @@ import java.util.regex.Pattern
  * 双引号修复
  *
  * 与「重新分段」同级的按书开关（菜单中位于其上方），开启后在重新分段之前执行，
- * 用于修复正文中错乱/缺失的双引号：」/「 归一、去无用引号、
- * 奇数个引号配对、补左/右引号等。
+ * 用于修复正文中错乱/缺失的双引号：」/「 归一、半角转全角、
+ * 奇数个引号配对、补左/右引号等（**不做**双引号改单引号的语义判断）。
  *
- * 规则共 [RULES_SIZE] 条，来自用户提供的替换净化规则组「双引号修复」，
+ * 规则共 [RULES_SIZE] 条，来自用户提供的替换净化规则组「双引号修复」（移除「去无用双引号」后剩 16 条），
  * **必须严格按顺序逐条执行**（前面的规则会改变后面规则的匹配前提）。
  *
- * 12-08 用户令「都转吧」：在 18 条规则之前加了**第 0 步** [asciiQuotesToChinese]——
+ * ⚠️ 2026-12-20 口径（用户定）：本开关**只做引号形态修复**——方向、配平、缺失补全、
+ * 半角转全角、收引号位置（段评标签之前）。**不再做语义判断**，即不再把某个双引号
+ * 改成单引号（原 3a/3b「去无用双引号」已删）。改单引号由替换净化规则（A2/B 两版）决定，
+ * 避免两套判据打架、也避免内置判据把真台词误改成单引号。
+ *
+ * 12-08 用户令「都转吧」：在各条规则之前加了**第 0 步** [asciiQuotesToChinese]——
  * 把正文里的半角 `"` 按上下文推成全角 `“”`（半角不分左右，正则做不到，必须在代码里
  * 维护引号深度；并且要跳过 `<…>` 标签内部，否则段评/插图标签会被改坏）。
- * 因此这一步**不在**替换净化规则组里，也就没有"两处同口径"问题：规则组只管那 18 条。
+ * 因此这一步**不在**替换净化规则组里，也就没有"两处同口径"问题。
  *
  * 语义与「阅读→替换净化」引擎完全一致：java.util.regex.Pattern 编译，
  * Matcher.replaceAll 应用（替换串中 $1 为分组引用，$ 需转义为 \$）。
  */
 object QuoteFix {
 
-    private const val RULES_SIZE = 18
+    private const val RULES_SIZE = 16
 
     /** 标题专用：中文全角双引号一律去掉，不参与正文引号配对规则。 */
     private val titleQuotePattern = Pattern.compile("[“”]")
@@ -43,26 +48,8 @@ object QuoteFix {
     private class FixRule(
         val name: String,
         val pattern: Pattern,
-        val replacement: String,
-        /**
-         * 命中区间里只要有一个字符是**第 0 步由半角 `"` 转来的全角引号**，就整处保留不动。
-         *
-         * 仅用于「去无用双引号」这类**会改写引号字符本身**的规则：英文原版书的 `"love"`、
-         * 中文里误用半角的 `"一句"` 是作者的强调/术语，不是排版错误，不该被改成单引号
-         * （12-08 自检实报 `正文"一句"话。` → `正文‘一句’话。`，用户选 A：保留双引号）。
-         *
-         * 为什么按整个命中区间判、而不是按分组号：这两条规则的正则里引号是**字面量**，
-         * 不是捕获组；改成分组就和替换净化规则组的口径不一致了（用户要求两处同源）。
-         */
-        val skipIfConverted: Boolean = false
-    ) {
-        fun withSkipConverted() = FixRule(name, pattern, replacement, true)
-    }
-
-    /** 把一条规则登记为"命中区间含第 0 步转来的引号就整处跳过"。 */
-    private fun MutableList<FixRule>.addSkippingConverted(rule: FixRule) {
-        add(rule.withSkipConverted())
-    }
+        val replacement: String
+    )
 
     private val rules: List<FixRule> by lazy {
         buildList {
@@ -72,22 +59,17 @@ object QuoteFix {
             add(plain("」", "”"))
             // 2. 「 归一为起引号
             add(plain("「", "“"))
-            // 3a. 去无用双引号（左侧锚点）：左侧为汉字或空白，引号内为汉字/数字/字母（1-15 字）
-            addSkippingConverted(
-                FixRule(
-                    "去无用双引号(左)",
-                    Pattern.compile("([\\u4e00-\\u9fa5\\s])“([\\u4e00-\\u9fa5a-zA-Z0-9]{1,15})”"),
-                    "\$1‘\$2’"
-                )
-            )
-            // 3b. 去无用双引号（右侧锚点）：右侧必须为汉字，引号内为汉字/数字/字母（1-15 字）
-            addSkippingConverted(
-                FixRule(
-                    "去无用双引号(右)",
-                    Pattern.compile("“([\\u4e00-\\u9fa5a-zA-Z0-9]{1,15})”([\\u4e00-\\u9fa5])"),
-                    "‘\$1’\$2"
-                )
-            )
+            // 3. 去无用双引号（原本的 3a/3b 两条）已于 2026-12-20 移除。
+            //
+            // 为什么移除：它实际是「把不像人物当场说的话的短引号改成单引号」，
+            // 属于**语义判断**，不是排版修复，而且判据比用户自己那套替换规则
+            // （A2 严格版 / B 宽松版：看句末有没有标点、冒号保护、段中插话）粗得多——
+            // 只要「汉字 + 1~15 字引号 + 汉字」就改，会把 `他说：“你好”就走了。`
+            // 这类真台词也改成单引号，而单引号在朗读侧不算对话 ⇒ 用旁白音念台词。
+            //
+            // 两套同时开时，这条会在「替换净化」之前先动手，把用户细判据的结果覆盖掉。
+            // 现口径：**引号形态（方向/配平/补全/半角转全角）由本开关负责；
+            // 要不要把双引号改成单引号，完全交给替换净化规则**，单一来源。
             // 5. 3个双引号修改1（4引号行多一个起引号）
             add(
                 FixRule(
@@ -211,119 +193,49 @@ object QuoteFix {
     )
 
     /**
-     * 执行双引号修复。按 [rules] 顺序逐条替换，与替换净化引擎语义一致。
-     * 单条规则出错只记录日志并跳过，不影响其他规则和后续重新分段。
-     */
-    /**
-     * 把 HTML 实体 `&quot;` 归一成全角左引号，并**同步产出标记数组**
-     * （true = 该字符来自实体的半角双引号，3a/3b 必须跳过）。
+     * 把 HTML 实体 `&quot;` 归一成全角左引号。
      *
-     * 与 [asciiQuotesToChinese] 分开写是为了让调用点顺序清晰：
-     * 先做实体（会改长度），再做半角 `"`（等长），标记数组才不会错位。
-     *
-     * @return 归一串与标记数组；正文里没有 `&quot;` 时返回 null（调用点直接跳过合并）。
+     * 必须先于 [asciiQuotesToChinese]：实体是 6 个字符、归一后是 1 个字符，
+     * 先做实体再逐字符扫半角引号，位置才不会错。
      */
-    private fun normalizeQuotEntities(content: String): Pair<String, BooleanArray?> {
-        if (!content.contains("&quot;")) return content to null
+    private fun normalizeQuotEntities(content: String): String {
+        if (!content.contains("&quot;")) return content
         val sb = StringBuilder(content.length)
-        val flags = ArrayList<Boolean>(content.length)
         var i = 0
         while (i < content.length) {
             if (content.startsWith("&quot;", i)) {
                 sb.append('\u201C')   // “
-                flags.add(true)
                 i += 6
             } else {
                 sb.append(content[i])
-                flags.add(false)
                 i++
             }
         }
-        return sb.toString() to flags.toBooleanArray()
+        return sb.toString()
     }
 
+    /**
+     * 执行双引号修复。按 [rules] 顺序逐条替换，与替换净化引擎语义一致。
+     * 单条规则出错只记录日志并跳过，不影响其他规则和后续重新分段。
+     */
     fun fix(content: String): String {
         // 第 0 步（12-08 用户令「都转吧」）：半角双引号 → 中文全角。
-        // 必须在 18 条规则之前：那些规则全部以全角 `“”` 为前提，先归一化才能吃到后续修复。
+        // 必须在各条规则之前：那些规则全部以全角 `“”` 为前提，先归一化才能吃到后续修复。
         //
-        // converted[i] 标记"正文第 i 个字符原本是半角 `"`、被第 0 步转成了全角"。
-        // 第 3a/3b 条（去无用双引号：把短引号词改成单引号 `‘’`）**跳过**这些位置：
-        // 英文原版书里的 `"love"`、中文里误用半角的 `"一句"` 是作者的强调/术语，
-        // 不是排版错误，不该被"修正排版"的规则改成单引号（12-08 自检实报：
-        // `正文"一句"话。` 被改成 `正文‘一句’话。`）。用户 12-08 选 A 方案：保留双引号。
-        // ===== 12-09 复核修（A 方案在含 &quot; / 「 的书里失效）=====
-        // 标记数组是按**字符下标**对齐的，一旦某条规则改变了长度就必须整片作废
-        // （见下面 result.length != prevLen 的检查）。而第 0 条规则 `&quot;`(6 字) → `“`(1 字)
-        // 正好改长度 ⇒ 只要书里出现一个 `&quot;`，标记当场清空，
-        // 3a/3b（把短引号词改成单引号 `‘’`）就再也不会跳过作者原本用半角/实体写的引号，
-        // 用户 12-08 选的 A 方案（保留双引号）在这类书上等于没生效。
-        //
-        // 修法：把 `&quot;` 归一提前到第 0 步**与标记一起**做，后面的规则就不再改长度，
-        // 标记能活着走到 3a/3b。（第 0 条规则保留原样：此时它已匹配不到东西，纯兜底。）
-        val (entityNormalized, entityFlags) = normalizeQuotEntities(content)
-        val converted = BooleanArray(entityNormalized.length)
-        var result = asciiQuotesToChinese(entityNormalized, converted)
-        if (entityFlags != null) {
-            for (i in converted.indices) if (entityFlags[i]) converted[i] = true
-        }
-        var prevLen = result.length
+        // 2026-12-20：原 3a/3b「去无用双引号」已移除 ⇒ 不必再维护「哪些字符是半角转来的」
+        // 标记数组，本方法只剩「实体归一 + 半角转全角 + 逐条形态规则」。
+        val entityNormalized = normalizeQuotEntities(content)
+        var result = asciiQuotesToChinese(entityNormalized)
         for (rule in rules) {
             if (result.isEmpty()) break
             try {
-                // 前面的规则一旦改变了长度（如 `&quot;` → `“`），converted 的下标就对不上了；
-                // 宁可直接失效（退回旧行为：3a/3b 照常生效），也不要按错位下标乱豁免。
-                if (result.length != prevLen) {
-                    java.util.Arrays.fill(converted, false)
-                }
-                prevLen = result.length
-                val replaced = if (!rule.skipIfConverted) {
-                    rule.pattern.matcher(result).replaceAll(rule.replacement)
-                } else {
-                    applyGuarded(rule, result, converted)
-                }
-                if (replaced != result) {
-                    result = replaced
-                    prevLen = result.length
-                }
+                result = rule.pattern.matcher(result).replaceAll(rule.replacement)
             } catch (e: Exception) {
                 AppLog.put("双引号修复: 规则 ${rule.name}执行出错\n$result", e)
             }
         }
         return result
     }
-
-    /**
-     * 「去无用双引号」专用替换：逐处匹配，命中区间里只要有一个字符是第 0 步由半角转来的
-     * 全角引号（[converted] 为 true），这一处就原样保留；否则按规则改成单引号。
-     *
-     * 为什么按整个命中区间判：这两条规则的正则里引号是**字面量**（不是捕获组），
-     * 改成分组就会和替换净化规则组的口径不一致（用户要求两处同源）。
-     * 为什么逐处而不是整条停用：同一章里既有作者原意的强调引号（要保留），
-     * 也可能确实有排错的地方（该改）；只在"这个引号来自原书半角"时豁免。
-     */
-    private fun applyGuarded(rule: FixRule, result: String, converted: BooleanArray): String {
-        val matcher = rule.pattern.matcher(result)
-        val sb = StringBuffer(result.length)
-        while (matcher.find()) {
-            var guarded = false
-            for (pos in matcher.start() until matcher.end()) {
-                if (isConverted(pos, converted)) {
-                    guarded = true
-                    break
-                }
-            }
-            if (guarded) {
-                matcher.appendReplacement(sb, Matcher.quoteReplacement(matcher.group()))
-            } else {
-                matcher.appendReplacement(sb, rule.replacement)
-            }
-        }
-        matcher.appendTail(sb)
-        return sb.toString()
-    }
-
-    private fun isConverted(pos: Int, converted: BooleanArray): Boolean =
-        pos >= 0 && pos < converted.size && converted[pos]
 
     /**
      * 第 0 步：把半角双引号 `"` 转成中文全角 `“”`。
@@ -347,18 +259,15 @@ object QuoteFix {
      *  · 前一个字符是**数字**的 `"` 保持原样（英寸号 `6"`）。
      *  · 跳过：`<…>` 标签内部、`<!-- -->` 注释、`<usehtml>…</usehtml>` 原样块。
      *
-     * 只做「方向判定 + 字符替换」，不负责配对修复——没闭合的留给后面 18 条规则
+     * 只做「方向判定 + 字符替换」，不负责配对修复——没闭合的留给后面各条规则
      * （它们本来就是修"错乱/缺失引号"的），口径与替换净化规则组一致。
      *
      * ⚠️ 12-08 用户选择「英文原版书也照转」，故这里**不做"纯英文跳过"**。
-     * ⚠️ 已知局限：18 条规则里的第 13 条「补右双引号」会给"上段故意不收的跨段对话"
+     * ⚠️ 已知局限：第 13 条「补右双引号」会给"上段故意不收的跨段对话"
      *    补一个收引号（`　　“他说：` → `　　“他说：”`）。这是那套规则组的既有行为，
      *    **不是**本步引入的，12-08 对旧版本实测同样如此。
      */
-    private fun asciiQuotesToChinese(
-        content: String,
-        converted: BooleanArray = BooleanArray(0)
-    ): String {
+    private fun asciiQuotesToChinese(content: String): String {
         if (!content.contains('"')) return content
         // 先标出不能动的区间
         val skip = BooleanArray(content.length)
@@ -391,10 +300,6 @@ object QuoteFix {
             }
         }
         val sb = StringBuilder(content.length)
-        // 与 sb 逐字符对齐的"原字符下标"表：sb[k] 来自 content[srcPos[k]]；-1 表示补出来的字符。
-        // 为什么要这张表：跨段对话会把上一段那个 `“` 就地改成 `”`（长度不变），但补收时
-        // 也可能出现长度变化，下标就会漂移，标记数组必须按这张表回填，不能按同下标硬填。
-        val srcPos = ArrayList<Int>(content.length)
         var depth = 0
         var atLineStart = true
         // 上一段结束时引号是否已闭合。中文排版里"同一段对话跨多段"是**下一段重新起引号**，
@@ -405,7 +310,6 @@ object QuoteFix {
             val c = content[i]
             if (c == '\n') {
                 sb.append(c)
-                srcPos.add(i)
                 atLineStart = true
                 prevLineClosed = depth <= 0
                 continue
@@ -414,20 +318,18 @@ object QuoteFix {
                 // 全角引号参与深度记账，半角与全角混排时才不会错位
                 if (c == '“') depth = 1 else if (c == '”') depth = 0
                 sb.append(c)
-                srcPos.add(i)
                 if (!c.isWhitespace()) atLineStart = false
                 continue
             }
             // 英寸号：数字后面的 `"` 原样保留
             if (i > 0 && content[i - 1].isDigit()) {
                 sb.append(c)
-                srcPos.add(i)
                 atLineStart = false
                 continue
             }
             // 段首 + 上一段未闭合 ⇒ 跨段对话（中文排版里长对话每段重新起引号、上段故意不收），
             // 本段直接判起引号。**不要**去动上一段的引号：那会把上段改成"行尾孤立收引号"，
-            // 紧接着被 18 条里的「补左双引号」在下一段行首再补一个 `“`，越修越乱
+            // 紧接着被「补左双引号」在下一段行首再补一个 `“`，越修越乱
             // （12-08 自检实报：`　　“他说：` + 换行 → `“　　”他说：`）。
             val isStart = if (atLineStart && !prevLineClosed) {
                 true
@@ -435,19 +337,8 @@ object QuoteFix {
                 atLineStart || depth <= 0
             }
             sb.append(if (isStart) '“' else '”')
-            srcPos.add(i)
             depth = if (isStart) 1 else 0
             atLineStart = false
-        }
-        // 回填"这一步改过哪些原字符"：只认原字符是半角引号、现在变成全角的位置。
-        if (converted.isNotEmpty()) {
-            for (k in sb.indices) {
-                val from = srcPos[k]
-                if (from < 0 || from >= content.length || from >= converted.size) continue
-                if (content[from] == '"' && (sb[k] == '“' || sb[k] == '”')) {
-                    converted[from] = true
-                }
-            }
         }
         return sb.toString()
     }
