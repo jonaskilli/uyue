@@ -294,31 +294,45 @@ object ContentHelp {
     }
 
     /**
-     * 判断 `<…>` 内部是否为书源注入的段评标签（格式固定，不靠长度猜）。
+     * 判断 `<…>` 内部是否为**书源注入的评论类标签**（段评 / 神评 / 章评）。
      *
-     * 实测三种段评形态（12-20 从 U阅 缓存原文核对）：
-     *   · 番茄：`<img src="http://,{"style":"text","js":"getDPSvg(...)","click":"getDP(...)"}">`
-     *   · 番茄(新)：`<img src="idata:xxx.jpg,{"click":"showPara('…paragraph-comments…')","style":"text"}">`
-     *   · 七猫：`<img src="idata:xxx.jpg,{"style":"TEXT","type":"qmpl","click":"qmC_OpenComment(...)"}">`
-     *   · 旧式：`<img … style="TEXT">`
+     * ## 12-20 定稿：改按「书源注入特征」判定，不再按 style 取值枚举
      *
-     * 判据：标签名是 `img`、带 `src=`，且 style 为 text（不区分大小写，
-     * 兼容 JSON 内的转义引号 `\"style\":\"text\"`）。
+     * 前三轮都栽在同一个思路上——**枚举 style 的取值范围**：
      *
-     * 12-20 复核（rev7）收紧两处，都是「注解里写着格式固定、正则却没写边界」：
-     *   · style 前后加边界 —— 原写法 `style\s*"?\s*[:=]\s*"?TEXT"?` 会命中
-     *     `style="text-align:center"`、`data-style="text"`、`style="textual"`、
-     *     `style="text-shadow:0"` 这些**非段评**的 CSS 文本样式，
-     *     进而让普通长图骗过 512 上限被整块剥走；
-     *   · `src` 判定改成 `src\s*=\s*["']` —— 原 `contains("src=")` 漏掉
-     *     `src = "…"`（等号两边有空格）这种合法写法。
+     * | 轮次 | 判据 | 漏掉谁 |
+     * |---|---|---|
+     * | 1（11-15） | 只认行尾 `>`，内层 ≤512 字 | 长标签全漏 |
+     * | 2（12-20 上午） | `style` 为 `text`/`TEXT` | **神评 `full` 漏**（用户实报同款 bug 复发） |
+     * | 3（12-20 复核后） | 加边界防 CSS 误命中 | 仍是枚举，换一种 style 又漏 |
+     *
+     * 真正的共性是：**书源把 JSON 展示参数直接拼进 `src` 属性的值里**，
+     * 形如 `src="http://,{"style":"text","js":"getDPSvg(...)"}"` 或
+     * `src="idata:xxx.jpg,{"click":"showPara(...)","style":"text"}"`。
+     * 普通正文图片永远是干净的 `src="http://…/a.jpg"`，**不会带内嵌 JSON**。
+     *
+     * 实测四种真实形态（12-20 从 U阅 缓存原文核对，全部命中本判据）：
+     *   · 番茄段评：`{"style":"text","js":"getDPSvg(…)","click":"getDP(…)"}`
+     *   · 番茄神评：`{"style":"full","js":"getSPSvg(…)"}`  ← 第 2 轮漏的就是它
+     *   · 番茄新式：`{"click":"showPara('…paragraph-comments…')","style":"text"}`
+     *   · 七猫段评：`{"style":"TEXT","type":"qmpl","click":"qmC_OpenComment(…)"}`
+     *   · 七猫章评：`{"style":"FULL","type":"qmpl-chapter-preview",…}`
+     *
+     * 缓存实测：8183 条 `<img>` 里 8182 条带 `,{`，唯一条不带的是封面 `cover.jpeg`。
+     * 所以「src 值内有内嵌 JSON」既不漏也不误伤。
+     *
+     * 兜底仍保留 style 判据（`TEXT`/`FULL`）：旧式 `<img … style="TEXT">`
+     * 这种没走内嵌 JSON 的写法照样认，两者取或。
      */
     private fun isReviewTag(inner: String): Boolean {
         if (!inner.startsWith("img", ignoreCase = true)) return false
         val after = inner.getOrNull(3)
         if (after != null && !after.isWhitespace() && after != '/') return false
         val normalized = inner.replace("\\\"", "\"")
-        if (!REVIEW_TAG_SRC.containsMatchIn(normalized)) return false
+        val src = REVIEW_TAG_SRC.find(normalized) ?: return false
+        // ① 主判据：src 的值里拼了 JSON 参数（书源注入评论气泡的共同特征）
+        if (REVIEW_TAG_SRC_INLINE_JSON.containsMatchIn(src.value)) return true
+        // ② 兜底：旧式 `style="TEXT"/"FULL"`（不带内嵌 JSON 的写法）
         return REVIEW_TAG_STYLE.containsMatchIn(normalized)
     }
 
@@ -1322,14 +1336,27 @@ object ContentHelp {
     //      和「text 开头的更长词」都不是段评标记。没有这两条边界，普通长图
     //      会被误判成段评、骗过 512 上限整块剥走。
     //    引号覆盖全/半角与单引号：JSON 内两种都可能出现。
+    //  12-20 定稿：`TEXT`/`FULL` 都收——`FULL` 是神评与七猫章评的 style 值
+    //  （第 2 轮只认 TEXT，神评 `{"style":"full"}` 整类被漏，用户实报同款 bug 复发）。
+    //  当前主判据已是「src 内嵌 JSON」，这条只兜旧式 `<img … style="TEXT">` 写法。
     private val REVIEW_TAG_STYLE = Regex(
-        "(?<![A-Za-z0-9_-])style[\"']?\\s*[:=]\\s*[\"']?TEXT[\"']?(?![A-Za-z0-9_-])",
+        "(?<![A-Za-z0-9_-])style[\"']?\\s*[:=]\\s*[\"']?(?:TEXT|FULL)[\"']?(?![A-Za-z0-9_-])",
         RegexOption.IGNORE_CASE
     )
 
-    //  段评标签必须真的带 src 属性（复核 rev7：原 contains("src=") 漏掉
+    //  评论标签必须真的带 src 属性（复核 rev7：原 contains("src=") 漏掉
     //  `src = "…"` 这种等号带空格的合法写法；也不认 `data-src=`）。
-    private val REVIEW_TAG_SRC = Regex("(?<![A-Za-z0-9_-])src\\s*=\\s*[\"']", RegexOption.IGNORE_CASE)
+    //
+    //  12-20 定稿：这里改成**连值一起取出**（`src\s*=\s*(['"])[^'"]*\1`），
+    //  因为主判据要看「src 的值里有没有内嵌 JSON」——见 isReviewTag。
+    //  值里若含转义引号，调用方已先做 `\"` → `"` 归一，故 `[^'"]*` 足够。
+    private val REVIEW_TAG_SRC =
+        Regex("(?<![A-Za-z0-9_-])src\\s*=\\s*(['\"])[^'\"]*\\1", RegexOption.IGNORE_CASE)
+
+    //  主判据：src 的值里拼了 JSON 展示参数（书源注入评论气泡的共同特征）。
+    //  真实形态：`src="http://,{"style":"text",…}"`、`src="idata:x.jpg,{"click":…}"`。
+    //  普通正文图片是干净的 `src="http://…/a.jpg"`，不会命中。
+    private val REVIEW_TAG_SRC_INLINE_JSON = Regex(",\\s*\\{")
 
     //  ===== 段首禁排符号（11-29 用户令「行首的符号也不能分段」）=====
     //
