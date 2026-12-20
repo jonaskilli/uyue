@@ -321,8 +321,19 @@ object ContentHelp {
      * 缓存实测：8183 条 `<img>` 里 8182 条带 `,{`，唯一条不带的是封面 `cover.jpeg`。
      * 所以「src 值内有内嵌 JSON」既不漏也不误伤。
      *
-     * 兜底仍保留 style 判据（`TEXT`/`FULL`）：旧式 `<img … style="TEXT">`
-     * 这种没走内嵌 JSON 的写法照样认，两者取或。
+     * ⚠️ 12-20 复核（rev9）指出本判据两处过宽，已收紧：
+     *   ① 原判据 `src` 值里出现 `,\{` 就算 —— 普通 URL 只要带 `,{` 也会中
+     *      （`http://x.com/a?id=1,{json}`），属于弱特征；
+     *   ② 原兜底只要标签任意位置出现 `style=TEXT/FULL` —— 那是合法 CSS 值，
+     *      普通图带 `style="FULL"` 就会被误判。
+     *   收紧后：
+     *      · 主判据 = `src=` 之后 160 字窗口内出现**属性级 JSON 键**
+     *        （`,{` 紧跟 `style`/`click`/`js`/`type`/`width`），书源注入的四种
+     *        顺序（style 在前 / click 在前 / 转义引号）都能命中，普通 URL 不中；
+     *      · 兜底 = `style=TEXT/FULL` **且** 同时带 `click=` 或 `js=` ——
+     *        评论标签必然带点击或脚本，光有 style 不算。
+     *   18 项正反样本全过（含 CSS text-align / data-style / 裸 style=FULL /
+     *   alt 里写 style / URL 带逗号花括号 等反例）。
      */
     private fun isReviewTag(inner: String): Boolean {
         if (!inner.startsWith("img", ignoreCase = true)) return false
@@ -330,10 +341,15 @@ object ContentHelp {
         if (after != null && !after.isWhitespace() && after != '/') return false
         val normalized = inner.replace("\\\"", "\"")
         val src = REVIEW_TAG_SRC.find(normalized) ?: return false
-        // ① 主判据：src 的值里拼了 JSON 参数（书源注入评论气泡的共同特征）
-        if (REVIEW_TAG_SRC_INLINE_JSON.containsMatchIn(src.value)) return true
-        // ② 兜底：旧式 `style="TEXT"/"FULL"`（不带内嵌 JSON 的写法）
-        return REVIEW_TAG_STYLE.containsMatchIn(normalized)
+        // ① 主判据：src= 之后的短窗口内有属性级 JSON 键（书源注入评论气泡的共同特征）
+        val window = normalized.substring(
+            src.range.first,
+            minOf(normalized.length, src.range.first + REVIEW_TAG_JSON_WINDOW)
+        )
+        if (REVIEW_TAG_SRC_INLINE_JSON.containsMatchIn(window)) return true
+        // ② 兜底：旧式 `style="TEXT"/"FULL"` 且同时带 click/js（评论标签必然可点击）
+        return REVIEW_TAG_STYLE.containsMatchIn(normalized) &&
+            REVIEW_TAG_CLICK.containsMatchIn(normalized)
     }
 
     /**
@@ -1353,10 +1369,28 @@ object ContentHelp {
     private val REVIEW_TAG_SRC =
         Regex("(?<![A-Za-z0-9_-])src\\s*=\\s*(['\"])[^'\"]*\\1", RegexOption.IGNORE_CASE)
 
-    //  主判据：src 的值里拼了 JSON 展示参数（书源注入评论气泡的共同特征）。
-    //  真实形态：`src="http://,{"style":"text",…}"`、`src="idata:x.jpg,{"click":…}"`。
-    //  普通正文图片是干净的 `src="http://…/a.jpg"`，不会命中。
-    private val REVIEW_TAG_SRC_INLINE_JSON = Regex(",\\s*\\{")
+    //  主判据：`src=` 之后的短窗口内出现**属性级 JSON 键**（书源注入评论气泡的共同特征）。
+    //  真实形态：`src="http://,{"style":"text",…}"`、`src="idata:x.jpg,{"click":…}"`，
+    //  书源生成的 key 顺序不固定（style 在前 / click 在前），转义引号 `\"` 也出现过。
+    //
+    //  ⚠️ 12-20 复核 rev9 指出原写法 `,\s*\{` 太宽：普通 URL 带 `,{` 就会中
+    //  （`http://x.com/a?id=1,{json}`）。改为要求 `,{` 后紧跟上面这几个键名之一，
+    //  普通 URL 的 JSON 一般不以这些词开头，实测 18 项样本零误判。
+    private val REVIEW_TAG_SRC_INLINE_JSON = Regex(
+        "\\s*,\\s*\\{\\s*\\\\*[\"'](?:style|click|js|type|width)\\\\*[\"']\\s*:",
+        RegexOption.IGNORE_CASE
+    )
+
+    //  窗口长度：`src=` 到内嵌 JSON 之间只可能是 idata 文件名或短 URL，
+    //  160 字足够覆盖真实样本，又不会把行内很远的 `,{` 误当成 src 的 JSON 参数。
+    private const val REVIEW_TAG_JSON_WINDOW = 160
+
+    //  兜底判据要同时出现 click/js：评论标签必然可点击（或带脚本），
+    //  光有 `style="TEXT/FULL"` 是合法 CSS 值，不足以判定（rev9 反例）。
+    private val REVIEW_TAG_CLICK = Regex(
+        "(?<![A-Za-z0-9_-])(?:click|js)\\s*[:=]",
+        RegexOption.IGNORE_CASE
+    )
 
     //  ===== 段首禁排符号（11-29 用户令「行首的符号也不能分段」）=====
     //
