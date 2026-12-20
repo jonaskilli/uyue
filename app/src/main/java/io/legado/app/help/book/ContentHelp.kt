@@ -135,7 +135,7 @@ object ContentHelp {
         // 引号深度跨段落延续：段落中只有起引号时，后续段落仍视作引号内
         var depth = 0
         val sentenceIterator = BreakIterator.getSentenceInstance(Locale.CHINA)
-        for (line in lines) {
+        for ((lineIndex, line) in lines.withIndex()) {
             if (line.isEmpty()) {
                 result.append("\n")
                 continue
@@ -150,7 +150,12 @@ object ContentHelp {
             // 标签在语义上属于它前面那句话，天然应该跟着上一段走，不该单独成段。
             val (bodyText, tailTags) = splitTrailingTags(line)
             val cuts = ArrayList<Int>()
-            if (bodyText.length > MAX_PARAGRAPH_LENGTH) {
+            // 12-20：漏了收引号的长段不切分。若不补就拆，会变成「首段只有 “、后续段无引号」
+            // 且全文找不到收口 `”` 的假跨段对话 —— 朗读规则无法把它展开成同一人的多段，
+            // 后续部分会被当旁白念。整行不动，留给朗读规则在行尾补 `”`（整句都还归对话）。
+            val _orphanUnclosed = bodyText.length > MAX_PARAGRAPH_LENGTH
+                && isUnclosedWithoutCloser(bodyText, depth, lines, lineIndex)
+            if (bodyText.length > MAX_PARAGRAPH_LENGTH && !_orphanUnclosed) {
                 // 1. 计算每个位置的引号深度：depths[i] 为第 i 个字符之前的深度
                 val depths = IntArray(bodyText.length + 1)
                 var d = depth
@@ -231,6 +236,31 @@ object ContentHelp {
             result.setLength(result.length - 1)
         }
         return result
+    }
+
+    /**
+     * 判断一行末尾是否有未闭合的起引号，且在后面（遇到下一个起引号之前）找不到收口 `”`。
+     *
+     * 这是「漏写右引号」的形态（不是中文排版里合法的跨段对话：那种在后面有收口 `”`）。
+     * 用于长段拆分的保护：这种行若被切开，就会变成没有收口段的跨段对话，朗读规则
+     * 无法把它展开成同一人的多段（后续段落会被当旁白）。碰到这种行就让拆分器整行放过。
+     */
+    private fun isUnclosedWithoutCloser(
+        bodyText: String,
+        startDepth: Int,
+        lines: List<String>,
+        lineIndex: Int
+    ): Boolean {
+        var d = startDepth
+        for (i in bodyText.indices) d = nextQuoteDepth(bodyText, i, d)
+        if (d <= 0) return false
+        for (j in lineIndex + 1 until lines.size) {
+            for (ch in lines[j]) {
+                if (ch == '”') return false // 后面有收口 ⇒ 合法跨段（或至少能收口）
+                if (ch == '“') return true  // 先遇到新开引号 ⇒ 本行的起引号没有收口
+            }
+        }
+        return true // 后面没有任何引号 ⇒ 没有收口
     }
 
     /**

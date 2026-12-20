@@ -11,13 +11,17 @@ import java.util.regex.Pattern
  * 用于修复正文中错乱/缺失的双引号：」/「 归一、半角转全角、
  * 奇数个引号配对、补左/右引号等（**不做**双引号改单引号的语义判断）。
  *
- * 规则共 [RULES_SIZE] 条，来自用户提供的替换净化规则组「双引号修复」（移除「去无用双引号」后剩 16 条），
+ * 规则共 [RULES_SIZE] 条，来自用户提供的替换净化规则组「双引号修复」（移除 3 条后剩 15 条），
  * **必须严格按顺序逐条执行**（前面的规则会改变后面规则的匹配前提）。
  *
- * ⚠️ 2026-12-20 口径（用户定）：本开关**只做引号形态修复**——方向、配平、缺失补全、
- * 半角转全角、收引号位置（段评标签之前）。**不再做语义判断**，即不再把某个双引号
- * 改成单引号（原 3a/3b「去无用双引号」已删）。改单引号由替换净化规则（A2/B 两版）决定，
- * 避免两套判据打架、也避免内置判据把真台词误改成单引号。
+ * ⚠️ 2026-12-20 口径（用户定，默认可放心开启）：
+ *  · **只做引号形态修复**——方向、配平、缺失补全、半角转全角、收引号位置（段评标签之前）。
+ *    **不做语义判断**：不再把双引号改成单引号（原 3a/3b「去无用双引号」已删），
+ *    改单引号由替换净化规则（A2/B 两版）决定。
+ *  · **嵌套双引号不猜**：`双引号修正`/`双引号修正2` 只在整行恰好 2 个引号时生效；
+ *    `双引号修复11` 只在整行奇数个引号时生效；`去双引号内双引号` 整条删除。
+ *    所以「他说“她说“好””」这类合法嵌套双引号原样保留，不会被改坏。
+ *  · `补左双引号`/`修复12` 把补的 `“` 放在行首缩进之后，不把缩进吞进引号里。
  *
  * 12-08 用户令「都转吧」：在各条规则之前加了**第 0 步** [asciiQuotesToChinese]——
  * 把正文里的半角 `"` 按上下文推成全角 `“”`（半角不分左右，正则做不到，必须在代码里
@@ -29,7 +33,7 @@ import java.util.regex.Pattern
  */
 object QuoteFix {
 
-    private const val RULES_SIZE = 16
+    private const val RULES_SIZE = 15
 
     /** 标题专用：中文全角双引号一律去掉，不参与正文引号配对规则。 */
     private val titleQuotePattern = Pattern.compile("[“”]")
@@ -48,7 +52,12 @@ object QuoteFix {
     private class FixRule(
         val name: String,
         val pattern: Pattern,
-        val replacement: String
+        val replacement: String,
+        /**
+         * 仅当「这一行」满足条件时才应用该规则；null = 全文照常替换。
+         * 用来保护多对引号/嵌套双引号：看不到整行有几对引号时，不替作者猜方向。
+         */
+        val lineFilter: ((String) -> Boolean)? = null
     )
 
     private val rules: List<FixRule> by lazy {
@@ -107,7 +116,8 @@ object QuoteFix {
                 FixRule(
                     "双引号修正",
                     Pattern.compile("(\\n|^)([^\\n“”]*)[“”]([^\\n“”]*)[“”]([^\\n“”]*)"),
-                    "\$1\$2“\$3”\$4"
+                    "\$1\$2“\$3”\$4",
+                    lineFilter = { line -> line.count { it == '“' || it == '”' } == 2 }
                 )
             )
             // 10. 双引号修正2（行尾止）
@@ -115,7 +125,8 @@ object QuoteFix {
                 FixRule(
                     "双引号修正2",
                     Pattern.compile("([^\\n“”]*)[“”]([^\\n“”]*)[“”]([^\\n“”]*)(\\n|\$)"),
-                    "\$1“\$2”\$3\$4"
+                    "\$1“\$2”\$3\$4",
+                    lineFilter = { line -> line.count { it == '“' || it == '”' } == 2 }
                 )
             )
             // 11. 双引号恢复1：临时标记 ‘‘ 还原为起引号
@@ -152,8 +163,8 @@ object QuoteFix {
             add(
                 FixRule(
                     "补左双引号",
-                    Pattern.compile("(^|”[^“”]*\\n|^[^“”]*\\n)([^“”\\n]*”)"),
-                    "\$1“\$2"
+                    Pattern.compile("(^|”[^“”]*\\n|^[^“”]*\\n)([ \\t\\u3000]*)([^“”\\n]*”)"),
+                    "\$1\$2“\$3"
                 )
             )
             // 15. 双引号修复11：去掉引号内多余的引号
@@ -161,25 +172,22 @@ object QuoteFix {
                 FixRule(
                     "双引号修复11",
                     Pattern.compile("(“[^\\n“”]*)[“”]([^\\n“”]*”)"),
-                    "\$1\$2"
+                    "\$1\$2",
+                    // 只修奇数个引号的行（多一个/少一个）；成对嵌套双引号（4 个）原样保留
+                    lineFilter = { line -> line.count { it == '“' || it == '”' } % 2 == 1 }
                 )
             )
             // 16. 修复12：跨行补左引号
             add(
                 FixRule(
                     "修复12",
-                    Pattern.compile("(^|”)([^\\n“”]*\\n)([^\\n“”]*”)"),
-                    "\$1\$2“\$3"
+                    Pattern.compile("(^|”)([^\\n“”]*\\n)([ \\t\\u3000]*)([^\\n“”]*”)"),
+                    "\$1\$2\$3“\$4"
                 )
             )
-            // 17. 去双引号内双引号：匹配「“A“B”C”」嵌套，删掉内层引号
-            add(
-                FixRule(
-                    "去双引号内双引号",
-                    Pattern.compile("(“[^“”\\n]*)“([^“”\\n]*)”([^“”\\n]*”)"),
-                    "\$1\$2\$3"
-                )
-            )
+            // （原「去双引号内双引号」已删除：它会把合法的嵌套双引号「“A“B”C”」删成「“ABC”」，
+            //   与「双引号修复11」同类风险，且两者对成对嵌套都无法判断作者本意，故一并从默认开启的
+            //   形态修复里拿掉。需要去嵌套引号时交给替换净化规则显式配置。）
         }.also {
             check(it.size == RULES_SIZE) { "双引号修复规则数量应为 $RULES_SIZE，实际 ${it.size}" }
         }
@@ -229,12 +237,40 @@ object QuoteFix {
         for (rule in rules) {
             if (result.isEmpty()) break
             try {
-                result = rule.pattern.matcher(result).replaceAll(rule.replacement)
+                val filter = rule.lineFilter
+                result = if (filter == null) {
+                    rule.pattern.matcher(result).replaceAll(rule.replacement)
+                } else {
+                    applyLineFiltered(rule, result, filter)
+                }
             } catch (e: Exception) {
                 AppLog.put("双引号修复: 规则 ${rule.name}执行出错\n$result", e)
             }
         }
         return result
+    }
+
+    /**
+     * 按行应用带过滤条件的规则：只有 [filter] 返回 true 的行才跑 [rule] 的正则替换，
+     * 其余行原样保留（包括换行符）。用逐行扫描而不是 split，避免尾换行/空行被吃掉。
+     */
+    private fun applyLineFiltered(rule: FixRule, text: String, filter: (String) -> Boolean): String {
+        val sb = StringBuilder(text.length)
+        var start = 0
+        while (true) {
+            val nl = text.indexOf('\n', start)
+            val end = if (nl < 0) text.length else nl
+            val line = text.substring(start, end)
+            if (line.isNotEmpty() && filter(line)) {
+                sb.append(rule.pattern.matcher(line).replaceAll(rule.replacement))
+            } else {
+                sb.append(line)
+            }
+            if (nl < 0) break
+            sb.append('\n')
+            start = nl + 1
+        }
+        return sb.toString()
     }
 
     /**
