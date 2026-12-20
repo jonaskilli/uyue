@@ -272,9 +272,7 @@ object ContentHelp {
             if (e == 0 || line[e - 1] != '>') break
             val open = line.lastIndexOf('<', e - 1)
             if (open < 0) break
-            // `<` 与 `>` 之间不能跨行/过长，且必须以字母或 '/' 开头（真标签）
             val inner = line.substring(open + 1, e - 1)
-            if (inner.length > 512) break
             val first = inner.firstOrNull() ?: break
             // 12-09 复核收紧：原先用 isLetter()，而它**把中文也算字母**——
             // 正文里 `他写了 a<b 然后 >` 这类句子会被误当成标签块挂到 tail 上
@@ -283,10 +281,37 @@ object ContentHelp {
             if (!(first in 'a'..'z' || first in 'A'..'Z' || first == '/' ||
                     first == '!' || first == '?')
             ) break
+            // 12-20：段评格式固定（`<img …>` + `src=` + `style` 为 text/TEXT），
+            // 不再套 512 字长度上限。书源会把整段评论链接（URL 编码的中文原文）
+            // 塞进 click 参数，真实段评标签 385~902 字都出现过；旧上限导致标签
+            // 剥不下来、被当正文切分，段评又被推到下一段段首（用户 12-20 实报）。
+            // 非段评的普通标签仍保留长度上限防误伤。
+            if (!isReviewTag(inner) && inner.length > 512) break
             end = open
         }
         if (end >= line.length) return line to ""
         return line.substring(0, end) to line.substring(end)
+    }
+
+    /**
+     * 判断 `<…>` 内部是否为书源注入的段评标签（格式固定，不靠长度猜）。
+     *
+     * 实测三种段评形态（12-20 从 U阅 缓存原文核对）：
+     *   · 番茄：`<img src="http://,{"style":"text","js":"getDPSvg(...)","click":"getDP(...)"}">`
+     *   · 番茄(新)：`<img src="idata:xxx.jpg,{"click":"showPara('…paragraph-comments…')","style":"text"}">`
+     *   · 七猫：`<img src="idata:xxx.jpg,{"style":"TEXT","type":"qmpl","click":"qmC_OpenComment(...)"}">`
+     *   · 旧式：`<img … style="TEXT">`
+     *
+     * 判据：标签名是 `img`、带 `src=`，且 style 为 text（不区分大小写，
+     * 兼容 JSON 内的转义引号 `\"style\":\"text\"`）。
+     */
+    private fun isReviewTag(inner: String): Boolean {
+        if (!inner.startsWith("img", ignoreCase = true)) return false
+        val after = inner.getOrNull(3)
+        if (after != null && !after.isWhitespace() && after != '/') return false
+        if (!inner.contains("src=", ignoreCase = true)) return false
+        val normalized = inner.replace("\\\"", "\"")
+        return REVIEW_TAG_STYLE.containsMatchIn(normalized)
     }
 
     /**
@@ -1277,6 +1302,11 @@ object ContentHelp {
     //    · `“`（起引号）——整段引语本来就以它开头，实测 122 例，顺延会把它吞进上一段；
     //    · `—`（破折号）——对话被打断的停顿，实测 7 例，收尾符集合里本来就没有它。
     private const val QUOTE_CLOSERS = "”’」』）》】〉]"
+
+    //  12-20：段评标签的 style 判据（见 splitTrailingTags / isReviewTag）。
+    //  书源注入的段评是固定格式的 `<img …>`，style 为 text 或 TEXT（JSON 内
+    //  可能是转义引号，调用前已归一）。段评标签不受 512 字长度上限约束。
+    private val REVIEW_TAG_STYLE = Regex("style\\s*\"?\\s*[:=]\\s*\"?TEXT\"?", RegexOption.IGNORE_CASE)
 
     //  ===== 段首禁排符号（11-29 用户令「行首的符号也不能分段」）=====
     //
