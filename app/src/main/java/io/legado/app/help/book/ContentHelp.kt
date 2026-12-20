@@ -135,7 +135,7 @@ object ContentHelp {
         // 引号深度跨段落延续：段落中只有起引号时，后续段落仍视作引号内
         var depth = 0
         val sentenceIterator = BreakIterator.getSentenceInstance(Locale.CHINA)
-        for ((lineIndex, line) in lines.withIndex()) {
+        for (line in lines) {
             if (line.isEmpty()) {
                 result.append("\n")
                 continue
@@ -150,12 +150,23 @@ object ContentHelp {
             // 标签在语义上属于它前面那句话，天然应该跟着上一段走，不该单独成段。
             val (bodyText, tailTags) = splitTrailingTags(line)
             val cuts = ArrayList<Int>()
-            // 12-20：漏了收引号的长段不切分。若不补就拆，会变成「首段只有 “、后续段无引号」
-            // 且全文找不到收口 `”` 的假跨段对话 —— 朗读规则无法把它展开成同一人的多段，
-            // 后续部分会被当旁白念。整行不动，留给朗读规则在行尾补 `”`（整句都还归对话）。
-            val _orphanUnclosed = bodyText.length > MAX_PARAGRAPH_LENGTH
-                && isUnclosedWithoutCloser(bodyText, depth, lines, lineIndex)
-            if (bodyText.length > MAX_PARAGRAPH_LENGTH && !_orphanUnclosed) {
+            // 12-20：先算本行（正文+被摘下的行尾标签里真实引号，跳过标签内部）结束后的
+            // 引号深度，再看能不能拆。
+            //  · 行首或行尾引号深度 ≠ 0 ⇒ 本行属于「跨行/跨段引号」：整行不拆。
+            //    作者本来就把对话按段落分好了；再切会把已有的跨段展开段数膨胀，
+            //    甚至撑破朗读规则跨段展开上限（20 段），续段会被当旁白。
+            //    漏右引号的行也落在这里（深度>0），不会被切成无收口的假跨段。
+            //  · 深度 0→0（单段内闭合）才可拆；若本行含引号（拆后可能变成跨段）且
+            //    切完段数 > 20，也整行不拆 —— 保证朗读规则能展开。
+            var lineEndDepth = depth
+            for (i in bodyText.indices) lineEndDepth = nextQuoteDepth(bodyText, i, lineEndDepth)
+            lineEndDepth = quoteDepthAfterTail(lineEndDepth, tailTags)
+            val crossLineQuote = depth != 0 || lineEndDepth != 0
+            // 行首/行尾深度都是 0，但本行只有收引号没有起引号（孤立 `”`）：也不拆。
+            // 不拆时朗读规则 normalizeBrokenQuotes 会在行首补 `“`，整行仍归对话；
+            // 拆开后只有末段能补到 `“`，前面的句子会被当旁白。
+            val orphanCloseOnly = bodyText.indexOf('“') == -1 && bodyText.indexOf('”') != -1
+            if (bodyText.length > MAX_PARAGRAPH_LENGTH && !crossLineQuote && !orphanCloseOnly) {
                 // 1. 计算每个位置的引号深度：depths[i] 为第 i 个字符之前的深度
                 val depths = IntArray(bodyText.length + 1)
                 var d = depth
@@ -164,7 +175,6 @@ object ContentHelp {
                     d = nextQuoteDepth(bodyText, i, d)
                 }
                 depths[bodyText.length] = d
-                depth = d
                 // 2. 一级切分点：引号外的句末（中文标点扫描 + ICU 句子边界）
                 val primary = ArrayList<Int>()
                 collectSentenceEnds(bodyText, depths, primary)
@@ -201,13 +211,15 @@ object ContentHelp {
                 val secondary = collectMidCuts(bodyText, depths)
                 refineOverLong(bodyText, depths, secondary, cuts)
                 cuts.sort()
-            } else {
-                // 短行无需切分，但仍要延续引号深度
-                var d = depth
-                for (i in bodyText.indices) {
-                    d = nextQuoteDepth(bodyText, i, d)                }
-                depth = d
+                // 单段内闭合的引号被拆开后，会变成新的跨段对话（首段 “、末段 ”）；
+                // 段数超过朗读规则上限时整行不拆，否则续段无法展开、会被当旁白。
+                if (cuts.isNotEmpty() && bodyText.any { it == '“' || it == '”' || it == '"' }
+                    && cuts.size + 1 > SPLIT_CROSS_PARA_MAX
+                ) {
+                    cuts.clear()
+                }
             }
+            depth = lineEndDepth
             if (cuts.isEmpty()) {
                 result.append(line).append("\n")
             } else {
@@ -239,28 +251,31 @@ object ContentHelp {
     }
 
     /**
-     * 判断一行末尾是否有未闭合的起引号，且在后面（遇到下一个起引号之前）找不到收口 `”`。
+     * 计算行尾摘下的 [tailTags]（段评/配图标签 + 可能跟在标签后的收引号）对引号深度的贡献。
      *
-     * 这是「漏写右引号」的形态（不是中文排版里合法的跨段对话：那种在后面有收口 `”`）。
-     * 用于长段拆分的保护：这种行若被切开，就会变成没有收口段的跨段对话，朗读规则
-     * 无法把它展开成同一人的多段（后续段落会被当旁白）。碰到这种行就让拆分器整行放过。
+     * 12-20 复核：`splitTrailingTags` 会把行尾标签以及标签后的收引号一起摘进 tailTags；
+     * 原实现只对正文 bodyText 记账，导致「`…。<img …>”`」这种闭合行被当成未闭合、
+     * depth=1 污染到后续行。这里跳过 `<…>` 标签内部（属性里的半角 `"` 不算正文引号），
+     * 只让标签之后的真实引号参与深度计算。
      */
-    private fun isUnclosedWithoutCloser(
-        bodyText: String,
-        startDepth: Int,
-        lines: List<String>,
-        lineIndex: Int
-    ): Boolean {
+    private fun quoteDepthAfterTail(startDepth: Int, tailTags: String): Int {
         var d = startDepth
-        for (i in bodyText.indices) d = nextQuoteDepth(bodyText, i, d)
-        if (d <= 0) return false
-        for (j in lineIndex + 1 until lines.size) {
-            for (ch in lines[j]) {
-                if (ch == '”') return false // 后面有收口 ⇒ 合法跨段（或至少能收口）
-                if (ch == '“') return true  // 先遇到新开引号 ⇒ 本行的起引号没有收口
+        var i = 0
+        while (i < tailTags.length) {
+            val c = tailTags[i]
+            if (c == '<') {
+                val gt = tailTags.indexOf('>', i + 1)
+                if (gt >= 0) {
+                    i = gt + 1
+                    continue
+                }
             }
+            if (c == '“' || c == '”' || c == '"') {
+                d = nextQuoteDepth(tailTags, i, d)
+            }
+            i++
         }
-        return true // 后面没有任何引号 ⇒ 没有收口
+        return d
     }
 
     /**
@@ -1342,6 +1357,11 @@ object ContentHelp {
     //  超过 50 字的仅约 1/4，故目标段长取 50，与原生段落长度对齐
     private const val MAX_PARAGRAPH_LENGTH = 50    // 目标段长（字）
     private const val MIN_MERGE_LENGTH = 15       // 末段短于此值并入前段
+
+    //  12-20：与朗读规则 v1.7.101 的 CROSS_PARA_MAX=20 对齐。单段内闭合的引号被长段拆分后
+    //  会变成新的跨段对话（首段 “、末段 ”）；若拆出的段数超过上限，朗读规则无法展开、
+    //  续段会被当旁白。故超过此段数时该行整行不拆。
+    private const val SPLIT_CROSS_PARA_MAX = 20
 
     //  严格上限：切完（只认句末标点）后单段仍超过此值，才降级兜底。
     //
