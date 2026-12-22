@@ -1889,7 +1889,6 @@ class CharacterManagerDialog : DialogFragment() {
 
         inner class ViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
             private val tvName: TextView = itemView.findViewById(R.id.tv_character_name)
-            private val tvAliases: TextView = itemView.findViewById(R.id.tv_character_aliases)
             private val llVoice: LinearLayout = itemView.findViewById(R.id.ll_voice_info)
             private val tvVoice: TextView = itemView.findViewById(R.id.tv_voice_info)
             private val tvVoiceName: TextView = itemView.findViewById(R.id.tv_voice_name)
@@ -1900,7 +1899,7 @@ class CharacterManagerDialog : DialogFragment() {
                 // position 参数为列表位置；换算成真实索引用于高亮判断
                 val realIndex = if (position in displayList.indices) displayList[position] else -1
 
-                val name = character.optString("name", "")
+                val name = character.optString("name", "").trim()
                 val aliasesStr = character.optString("aliases", "")
                 val voice = character.optString("voice", "")
                 val usageCount = character.optInt("usageCount", 100)
@@ -1923,8 +1922,6 @@ class CharacterManagerDialog : DialogFragment() {
                     displayName = "【$displayName】"
                 }
                 tvName.text = displayName
-                // 旧版把「其他叫法」放第二行加括号，等于给第一个名字特权；现在并入同一行
-                tvAliases.visibility = View.GONE
 
                 // 发音人：格式为【发音人名称】（usageCount==100 时发音人加【】）
                 val voiceDisplay = if (usageCount == 100 && voice.isNotEmpty()) "【$voice】" else if (voice.isNotEmpty()) "【$voice】" else ""
