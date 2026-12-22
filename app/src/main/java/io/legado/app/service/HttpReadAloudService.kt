@@ -1255,15 +1255,11 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
      *       代码层面无法自动区分，需靠书源替换规则清理。
      */
     private fun purifySpeakText(text: String): String {
-        return text
-            // <img> 标签 → 彻底删除，不留空格
-            .replace(Regex("<img[^>]*>"), "")
-            // 其他 HTML 标签（以字母开头），避免误伤数学/比较符号
-            .replace(Regex("<[a-zA-Z][^>]*>|</[a-zA-Z][^>]*>"), "")
-            // HTML 实体（如 &nbsp;）
-            .replace(Regex("&[a-zA-Z#0-9]+;"), "")
-            // 段评/图片排版占位符 → 彻底删除
-            .replace(Regex("[袮꧁]"), "")
+        // 12-22：剥法统一到 AppPattern.stripToSpeakable（与提交口、判据同一份）。
+        // 原来这里是第三份复刻（只删 img/标签/实体/占位符，不剥书源内嵌 JSON），
+        // 三份剥法迟早走岔：本仓已实锤「标签里带字母数字 ⇒ 纯符号段判不出」那条，
+        // 复刻越少越好。语义等价于旧实现 + 多剥一类内嵌 JSON。
+        return AppPattern.stripToSpeakable(text)
     }
 
     private fun getPurifiedChapterContent(book: Book, chapter: BookChapter): String? {

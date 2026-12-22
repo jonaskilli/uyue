@@ -3605,13 +3605,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         return name
     }
 
-    private fun purifySpeakText(text: String): String {
-        return text
-            .replace(Regex("<img[^>]*>"), "")
-            .replace(Regex("<[a-zA-Z][^>]*>|</[a-zA-Z][^>]*>"), "")
-            .replace(Regex("&[a-zA-Z#0-9]+;"), "")
-            .replace(Regex("[袮꧁]"), "")
-    }
+    // 12-22：统一到 AppPattern.stripToSpeakable（标签 + 书源内嵌 JSON + HTML 实体 + 宿主占位符）。
+    // 原来这里自己写着四条正则，与 AppPattern 的那份是**两套剥法**：内嵌 JSON 不在标签里时
+    //（七猫/番茄某些书源把 `{"click":…}` 直接贴在行尾），这里只删标签 ⇒ 剩下的属性串当正文
+    // 送引擎。判据与提交口必须是同一份剥法，否则「该不该念」和「念什么」会各判一次、各判各的。
+    private fun purifySpeakText(text: String): String = AppPattern.stripToSpeakable(text)
 
     // ====== 音频验证 ======
 

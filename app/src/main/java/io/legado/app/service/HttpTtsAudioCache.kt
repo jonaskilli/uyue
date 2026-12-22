@@ -147,7 +147,10 @@ object HttpTtsAudioCache {
 
         segments.forEachIndexed { index, text ->
             val fileName = getFileName(chapter.title, text, index)
-            val speakText = text.replace(AppPattern.notReadAloudRegex, "")
+            // 12-22：判据换成 AppPattern.isNotReadAloud（先剥标签/内嵌 JSON/实体再判）。
+            // 原来直接对原文 replace 纯符号正则，`<b>……</b>` 这类「只剩标签+符号」的段
+            // 会被当成「有文字」⇒ 送去合成。三处（播放/预下载/配对）口径同时换。
+            val speakText = if (AppPattern.isNotReadAloud(text)) "" else text
 
             if (speakText.isEmpty()) {
                 // 全符号/空文本，先查 HttpTTS 静音缓存
@@ -195,7 +198,10 @@ object HttpTtsAudioCache {
         val segments = getChapterSegments(book, chapter)
         segments.forEachIndexed { index, text ->
             val fileName = getFileName(chapter.title, text, index)
-            val speakText = text.replace(AppPattern.notReadAloudRegex, "")
+            // 12-22：判据换成 AppPattern.isNotReadAloud（先剥标签/内嵌 JSON/实体再判）。
+            // 原来直接对原文 replace 纯符号正则，`<b>……</b>` 这类「只剩标签+符号」的段
+            // 会被当成「有文字」⇒ 送去合成。三处（播放/预下载/配对）口径同时换。
+            val speakText = if (AppPattern.isNotReadAloud(text)) "" else text
             val found = if (speakText.isEmpty()) {
                 // 全符号/空文本：查 HttpTTS 静音缓存
                 val httpFile = File("${ttsFolderPath}$fileName.mp3")
@@ -257,7 +263,10 @@ object HttpTtsAudioCache {
 
         contentList.forEachIndexed { index, text ->
             val fileName = getFileName(chapterTitle, text, index)
-            val speakText = text.replace(AppPattern.notReadAloudRegex, "")
+            // 12-22：判据换成 AppPattern.isNotReadAloud（先剥标签/内嵌 JSON/实体再判）。
+            // 原来直接对原文 replace 纯符号正则，`<b>……</b>` 这类「只剩标签+符号」的段
+            // 会被当成「有文字」⇒ 送去合成。三处（播放/预下载/配对）口径同时换。
+            val speakText = if (AppPattern.isNotReadAloud(text)) "" else text
 
             if (speakText.isEmpty()) {
                 // 全符号/空文本，先查 HttpTTS 静音缓存

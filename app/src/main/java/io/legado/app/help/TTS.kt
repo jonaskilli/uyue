@@ -4,6 +4,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import io.legado.app.R
 import io.legado.app.constant.AppLog
+import io.legado.app.constant.AppPattern
 import io.legado.app.utils.buildMainHandler
 import io.legado.app.utils.splitNotBlank
 import io.legado.app.utils.toastOnUi
@@ -174,6 +175,14 @@ class TTS {
 
     @Synchronized
     fun speak(text: String) {
+        // 12-22：纯符号段不送引擎。这条 speak() 是「选中朗读 / RSS 朗读」等旁路的公共入口，
+        // 不走章节朗读那条已带判据的链路（BaseReadAloudService/TTSReadAloudService），
+        // 判据统一到 AppPattern.isNotReadAloud —— 先剥标签/内嵌 JSON/实体/占位符再判，
+        // 否则 `<b>……</b>` 这种只有标签+符号的段会被原样送进引擎（真机 18 笔实证）。
+        if (AppPattern.isNotReadAloud(text)) {
+            AppLog.putDebug("纯符号段，不送引擎: ${text.take(20)}")
+            return
+        }
         handler.removeCallbacks(clearTtsRunnable)
         this.text = text
         if (onInit) {
