@@ -1091,7 +1091,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // （AudioCacheValidator 里另有 844B 静音占位豁免：那是给看不到文字的
             // HTTP 侧兜底用的；本入口拿得到 text，文字判据更硬，两处口径见各自注释。）
             // 深检只在命中瞬间做：合成新音频的验收仍是宽松口径，不会循环打回。
-            if (!text.matches(AppPattern.notReadAloudRegex) &&
+            if (!AppPattern.isNotReadAloud(text) &&
                 AudioCacheValidator.isBadCache(cacheFile)
             ) {
                 AppLog.put("TTS缓存无效（有文字但空/超短/全静音），删除重新合成: ${cacheFile.name}")
@@ -1544,7 +1544,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     private suspend fun synthesizeSingle(index: Int, precomputedText: String? = null): File? {
         val rawText = getRawText(index)
         val text = precomputedText ?: applyTtsScripts(rawText, paragraphIndex = index)
-        if (text.matches(AppPattern.notReadAloudRegex)) {
+        if (AppPattern.isNotReadAloud(text)) {
             // 11-18 用户令（02:25 排查实证）：纯符号段走静音文件，此前**零日志**——
             // 用户只听到空一下、日志页 0 行，完全查不出「为什么这段没声」
             //（29 章实测：47/53~55/70~85/89 等 20+ 段全静默消失）。
@@ -1969,7 +1969,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         }
                         // 未命中缓存才跑规则脚本：它决定「这段该不该念」和送引擎的文本
                         val speakText = applyTtsScripts(rawText, paragraphIndex = i)
-                        if (speakText.matches(AppPattern.notReadAloudRegex)) {
+                        if (AppPattern.isNotReadAloud(speakText)) {
                             // 11-18：主播放循环同一处静音分支也补日志（上面 synthesizeSingle
                             // 那处与之口径一致，两处都要，否则命中缓存的段仍无痕迹）。
                             AppLog.put("纯符号段静音跳过: index=$i text=${rawText.trim().take(12)}")
@@ -3223,7 +3223,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     chapterTitle = segmentTitle,
                     chapterParagraphs = segments
                 )
-                if (text.matches(AppPattern.notReadAloudRegex)) {
+                if (AppPattern.isNotReadAloud(text)) {
                     // 12-07 复核补：纯符号段**已备**（静音文件本地随时可得），占一个段位。
                     // 这里原来直接 `continue`，跨章预下载碰到纯符号段就不记账 ⇒
                     // 缓冲数少算。与主循环/`synthesizeSingle` 两处同口径。

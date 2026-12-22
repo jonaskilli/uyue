@@ -3527,7 +3527,7 @@ abstract class BaseReadAloudService : BaseService(),
                 nowSpeak--
                 readAloudNumber -= contentList[nowSpeak].length + 1 + paragraphStartPos
                 paragraphStartPos = 0
-            } while (nowSpeak > 0 && contentList[nowSpeak].matches(AppPattern.notReadAloudRegex))
+            } while (nowSpeak > 0 && AppPattern.isNotReadAloud(contentList[nowSpeak]))
             LogUtils.d(
                 TAG,
                 "prevP(diag): nowSpeak $_prevNow→$nowSpeak, " +
@@ -3659,7 +3659,7 @@ abstract class BaseReadAloudService : BaseService(),
                 nowSpeak--
                 readAloudNumber -= contentList[nowSpeak].length + 1 + paragraphStartPos
                 paragraphStartPos = 0
-            } while (nowSpeak > 0 && contentList[nowSpeak].matches(AppPattern.notReadAloudRegex))
+            } while (nowSpeak > 0 && AppPattern.isNotReadAloud(contentList[nowSpeak]))
             textChapter?.let {
                 // 11-13：整章切后无页切碎片，页界换行补偿分支删除（索引错位风险）
                 if (readAloudNumber < it.getReadLength(pageIndex)) {
@@ -4167,7 +4167,7 @@ abstract class BaseReadAloudService : BaseService(),
                 val paras = ArrayList<Pair<Int, String>>()
                 for (i in range.first..range.second) {
                     val text = contentList.getOrNull(i)
-                    if (!text.isNullOrBlank() && !text.matches(AppPattern.notReadAloudRegex)) {
+                    if (!text.isNullOrBlank() && !AppPattern.isNotReadAloud(text)) {
                         paras.add(i to text)
                     }
                 }
@@ -4276,7 +4276,7 @@ abstract class BaseReadAloudService : BaseService(),
 
         for (i in startIndex until contentList.size) {
             val paragraph = contentList[i]
-            if (paragraph.isNullOrBlank() || paragraph.matches(AppPattern.notReadAloudRegex)) {
+            if (paragraph.isNullOrBlank() || AppPattern.isNotReadAloud(paragraph)) {
                 continue
             }
 
@@ -4338,7 +4338,7 @@ abstract class BaseReadAloudService : BaseService(),
         // 从当前段落开始，收集文本直到达到targetChars字数
         for (i in nowSpeak until contentList.size) {
             val paragraph = contentList[i]
-            if (paragraph.isNullOrBlank() || paragraph.matches(io.legado.app.constant.AppPattern.notReadAloudRegex)) {
+            if (paragraph.isNullOrBlank() || io.legado.app.constant.AppPattern.isNotReadAloud(paragraph)) {
                 continue
             }
 
@@ -4710,7 +4710,7 @@ abstract class BaseReadAloudService : BaseService(),
         val realLastIndex = (contentList.lastIndex - 1).coerceAtLeast(0)
         for (i in fromIndex until contentList.size) {
             val paragraph = contentList[i]
-            if (paragraph.isNullOrBlank() || paragraph.matches(AppPattern.notReadAloudRegex)) continue
+            if (paragraph.isNullOrBlank() || AppPattern.isNotReadAloud(paragraph)) continue
             accumulated += paragraph.length + 1
             if (accumulated >= charCount) {
                 return i.coerceAtMost(realLastIndex)
@@ -4769,7 +4769,7 @@ abstract class BaseReadAloudService : BaseService(),
         var count = 0
         for (i in startBeforeIndex downTo 0) {
             val paragraph = contentList.getOrNull(i) ?: break
-            if (paragraph.isNullOrBlank() || paragraph.matches(AppPattern.notReadAloudRegex)) continue
+            if (paragraph.isNullOrBlank() || AppPattern.isNotReadAloud(paragraph)) continue
             sb.insert(0, paragraph + "\n")
             count += paragraph.length + 1
             if (count >= targetChars) break
@@ -4787,7 +4787,7 @@ abstract class BaseReadAloudService : BaseService(),
         var endIndex = startIndex.coerceAtLeast(0)
         for (i in startIndex until contentList.size) {
             val paragraph = contentList[i]
-            if (paragraph.isNullOrBlank() || paragraph.matches(AppPattern.notReadAloudRegex)) continue
+            if (paragraph.isNullOrBlank() || AppPattern.isNotReadAloud(paragraph)) continue
             sb.append(paragraph).append("\n")
             count += paragraph.length + 1
             endIndex = i
@@ -4820,7 +4820,7 @@ abstract class BaseReadAloudService : BaseService(),
 
         for (i in startIndex until contentList.size) {
             val paragraph = contentList[i]
-            if (paragraph.isNullOrBlank() || paragraph.matches(AppPattern.notReadAloudRegex)) continue
+            if (paragraph.isNullOrBlank() || AppPattern.isNotReadAloud(paragraph)) continue
             if (currentCharCount + paragraph.length > maxCharCount) {
                 val remainingChars = maxCharCount - currentCharCount
                 if (remainingChars > 0) sb.append(paragraph.substring(0, remainingChars))
@@ -4847,7 +4847,7 @@ abstract class BaseReadAloudService : BaseService(),
         val realLastIndex = (paraList.lastIndex).coerceAtLeast(0)
         for (i in fromIndex until paraList.size) {
             val paragraph = paraList[i]
-            if (paragraph.isNullOrBlank() || paragraph.matches(AppPattern.notReadAloudRegex)) continue
+            if (paragraph.isNullOrBlank() || AppPattern.isNotReadAloud(paragraph)) continue
             accumulated += paragraph.length + 1
             if (accumulated >= charCount) {
                 return i.coerceAtMost(realLastIndex)
@@ -4880,7 +4880,7 @@ abstract class BaseReadAloudService : BaseService(),
         }
         for (i in startIndex until paraList.size) {
             val paragraph = paraList[i]
-            if (paragraph.isNullOrBlank() || paragraph.matches(AppPattern.notReadAloudRegex)) continue
+            if (paragraph.isNullOrBlank() || AppPattern.isNotReadAloud(paragraph)) continue
             if (currentCharCount + paragraph.length > maxCharCount) {
                 val remainingChars = maxCharCount - currentCharCount
                 if (remainingChars > 0) sb.append(paragraph.substring(0, remainingChars))

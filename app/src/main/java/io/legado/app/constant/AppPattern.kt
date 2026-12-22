@@ -60,6 +60,54 @@ object AppPattern {
      */
     val notReadAloudRegex = Regex("^(\\s|\\p{C}|\\p{P}|\\p{Z}|\\p{S})+$")
 
+    // ===== 12-22：纯符号判据必须对「剥掉标签后的文字」判，不能对原文判 =====
+    //
+    // 现场（12-22 08:05，第66/78 段连续 15 次失败）：原文是
+    //   `　　……<img src="idata:88e2….jpg,{"click":"showPara('https://…paragraph-comments…')","style":"text"}">`
+    // 即「纯符号 + 番茄段评标签」。`notReadAloudRegex` 对**原文**判，标签里的
+    // `img/src/idata/jpg/click/showPara/https/style/text` 全是字母数字 ⇒ 判不出纯符号
+    // ⇒ 原样提交引擎。UTTS 在请求前把我们的 HTML 剥掉（debug.log 的 start request
+    // 文本已是 `……`），本悦读线路对这种空语义文本返回空音频，报
+    // 「阶段=音频；没有返回音频」→ 走兜底音色，用户听到的是兜底声。
+    //
+    // 所以判据要先剥成「真正会念出来的字」，再判纯符号。剥法与提交口口径一致：
+    // 标签 + 书源内嵌 JSON 参数 + HTML 实体 + 宿主占位符（袮/꧁）。
+    private val htmlTagRegex = Regex("<[a-zA-Z/!][^>]*>")
+    private val inlineJsonRegex = Regex("\\{\\s*\"[^{}]*\\}")
+    private val htmlEntityRegex = Regex("&[a-zA-Z#0-9]+;")
+    private val hostPlaceholderRegex = Regex("[袮꧁]")
+
+    /** 剥掉标签与内嵌参数，只留会被念出来的文字。 */
+    fun stripToSpeakable(text: String): String = text
+        .replace(htmlTagRegex, "")
+        .replace(inlineJsonRegex, "")
+        .replace(htmlEntityRegex, "")
+        .replace(hostPlaceholderRegex, "")
+
+    /**
+     * 整段不发音（纯符号/空白/纯标签）。
+     *
+     * 三段判，逐级变贵，绝大多数段落停在第一或第二级：
+     * ① 原文本身就是纯符号 → 直接 true（无标签的 `……`「——」走这里）；
+     * ② 原文不含任何「要剥的东西」（`<` `{` `&` 占位符都没有）→ false，**不跑正则**
+     *    （这是热路径：翻段循环每次都会问一遍，别让普通正文付剥标签的钱）；
+     * ③ 含要剥的东西 → 剥完再判，只有「剥完一个可读字符都不剩」才算纯符号段。
+     *    剥完是空串（整段只有一张配图/一个段评标签）同样不发音。
+     */
+    fun isNotReadAloud(text: String): Boolean {
+        if (text.matches(notReadAloudRegex)) return true
+        var mayHaveMarkup = false
+        for (c in text) {
+            if (c == '<' || c == '{' || c == '&' || c == '\u88ae' || c == '\ua9c1') {
+                mayHaveMarkup = true
+                break
+            }
+        }
+        if (!mayHaveMarkup) return false
+        val speakable = stripToSpeakable(text)
+        return speakable.isEmpty() || speakable.matches(notReadAloudRegex)
+    }
+
     val xmlContentTypeRegex = "(application|text)/\\w*\\+?xml.*".toRegex()
 
     val semicolonRegex = ";".toRegex()
