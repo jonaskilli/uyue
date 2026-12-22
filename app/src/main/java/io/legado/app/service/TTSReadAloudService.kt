@@ -365,6 +365,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      */
     private val synthesisChapterOf = ConcurrentHashMap<String, Int>()
     /**
+     * 12-22（复核 rev-uyue-play 补）：在途请求 → 它属于哪本书。
+     * 只有章序挡不住「换书」：两本书的章序都可能从 0 起，判据会把旧书那笔
+     * 认成新书的同一段 ⇒ 不掐 ⇒ 新书首段排在它后面（2~8 秒，上限单笔 60 秒）。
+     * 键用 bookUrl（换书时必变），取不到时落空串，空串之间不互相认。
+     */
+    private val synthesisBookOf = ConcurrentHashMap<String, String>()
+    /**
      * 11-16 用户实报（06:20 卡死）：`Legado51` 提交返回 SUCCESS 后，
      * 引擎**既没有 onStart 也没有 onDone/onError**，播放链一直等到
      * `sysTtsSynthesizeTimeout`（默认 120 秒）才放弃，用户看到的就是「卡住不动」。
@@ -956,6 +963,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 回调，主动了结只是让失败路径提前，不会误杀仍然有效的请求。
         val pending = synthesisCompleters.values.toList()
         synthesisCompleters.clear()
+        synthesisChapterOf.clear()
+        synthesisBookOf.clear()
         synthesisTargetFiles.clear()
         pending.forEach { d -> runCatching { d.complete(null) } }
     }
@@ -1047,6 +1056,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
             synthesisTargetFiles.remove(utteranceId)
             synthesisChapterOf.remove(utteranceId)
+            synthesisBookOf.remove(utteranceId)
+            synthesisChapterOf.remove(utteranceId)
             val completer = synthesisCompleters.remove(utteranceId)
             completer?.complete(null)
         }
@@ -1061,6 +1072,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
             startedCallbacks.remove(s)
             synthesisTargetFiles.remove(s)
+            synthesisChapterOf.remove(s)
+            synthesisBookOf.remove(s)
             synthesisChapterOf.remove(s)
             val completer = synthesisCompleters.remove(s)
             completer?.complete(null)
@@ -1323,6 +1336,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             synthesisCompleters[currentUtteranceId] = completer
             synthesisTargetFiles[currentUtteranceId] = tempFile
             synthesisChapterOf[currentUtteranceId] = synthChapterIdx ?: ReadBook.durChapterIndex
+            synthesisBookOf[currentUtteranceId] = ReadBook.book?.bookUrl ?: ""
 
             val params = Bundle().apply {
                 putInt("stream", AudioManager.STREAM_MUSIC)
@@ -1381,6 +1395,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     if (firstCb == null && !completer.isCompleted) {
                         synthesisCompleters.remove(currentUtteranceId)
                         synthesisTargetFiles.remove(currentUtteranceId)
+                        synthesisChapterOf.remove(currentUtteranceId)
+                        synthesisBookOf.remove(currentUtteranceId)
                         clearTTS()
                         AppLog.put(
                             "TTS首回调超时：提交 ${firstCallbackTimeoutMs(text.length) / 1000} 秒内引擎无 onStart，" +
@@ -1395,6 +1411,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 超时：引擎可能已死，清除实例以便重试时重新初始化
                     synthesisCompleters.remove(currentUtteranceId)
                     synthesisTargetFiles.remove(currentUtteranceId)
+                    synthesisChapterOf.remove(currentUtteranceId)
+                    synthesisBookOf.remove(currentUtteranceId)
                     if (tempFile.exists() && isValidAudioFile(tempFile)) {
                         tempFile
                     } else {
@@ -1409,15 +1427,21 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 真正的协程取消（用户暂停/停止）
                     synthesisCompleters.remove(currentUtteranceId)
                     synthesisTargetFiles.remove(currentUtteranceId)
+                    synthesisChapterOf.remove(currentUtteranceId)
+                    synthesisBookOf.remove(currentUtteranceId)
                     throw e
                 } catch (_: Exception) {
                     synthesisCompleters.remove(currentUtteranceId)
                     synthesisTargetFiles.remove(currentUtteranceId)
+                    synthesisChapterOf.remove(currentUtteranceId)
+                    synthesisBookOf.remove(currentUtteranceId)
                     null
                 }
             } else {
                 synthesisCompleters.remove(currentUtteranceId)
                 synthesisTargetFiles.remove(currentUtteranceId)
+                synthesisChapterOf.remove(currentUtteranceId)
+                synthesisBookOf.remove(currentUtteranceId)
                 null
             }
 
@@ -1808,9 +1832,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 那种残留请求该掐（否则引擎被占着，新章首段要干等好几秒）。
         val nowUttId = "${AppConst.APP_TAG}$nowSpeak"
         val nowChapter = ReadBook.durChapterIndex
+        val nowBook = ReadBook.book?.bookUrl ?: ""
         val inFlightForNow = synthesisCompleters.keys.any { k ->
             (k == nowUttId || k.startsWith("${nowUttId}_retry")) &&
-                (synthesisChapterOf[k] ?: -1) == nowChapter
+                (synthesisChapterOf[k] ?: -1) == nowChapter &&
+                nowBook.isNotEmpty() && (synthesisBookOf[k] ?: "") == nowBook
         }
         val sameSegRestart = ((nowSpeak == lastPlaySegIndex) || inFlightForNow) &&
             synthesisTask?.isActive == true
@@ -1926,6 +1952,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         if (abortInFlight) {
             pendingPre.forEach { d -> runCatching { d.complete(null) } }
             synthesisCompleters.clear()
+            synthesisChapterOf.clear()
+            synthesisBookOf.clear()
         }
 
         // 12-05：本章「已备完」标志——跨章备货与本章补货现在同在这条协程里，
