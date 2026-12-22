@@ -1543,7 +1543,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     private suspend fun synthesizeSingle(index: Int, precomputedText: String? = null): File? {
         val rawText = getRawText(index)
-        val text = precomputedText ?: applyTtsScripts(rawText, paragraphIndex = index)
+        // 12-22：送规则、送引擎之前先剥掉标签与内嵌参数（段评 <img …>、base64、showPara JSON、
+        // HTML 实体、宿主占位符）。判据 isNotReadAloud 只回答「这段念不念」，剥完的文本若不再
+        // 交出去，标签里的字母数字照样会进引擎（真机 61 笔带 <img …> 的请求就是这么来的）；
+        // 显示与缓存键仍用 rawText，一个字都不改。
+        // precomputedText 由播放循环算好（已剥已过规则），这里只在没有现成结果时才剥+跑规则。
+        val text = precomputedText ?: applyTtsScripts(purifySpeakText(rawText), paragraphIndex = index)
         if (AppPattern.isNotReadAloud(text)) {
             // 11-18 用户令（02:25 排查实证）：纯符号段走静音文件，此前**零日志**——
             // 用户只听到空一下、日志页 0 行，完全查不出「为什么这段没声」
@@ -1912,7 +1917,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 ensureActive()
 
                 val rawText = getRawText(i)
-                val speakText = applyTtsScripts(rawText, paragraphIndex = i)
+                // 12-22：规则只该看「会念出来的字」——先把段评标签/内嵌 JSON 剥掉再送规则，
+                // 否则标签里的 `"`、`{}` 会被引号拆分当成台词，一段正文被切成十几段碎片
+                //（真机实测：带段评的长段被切成 13 段，其中 11 段是 img/idata/showPara 残渣）。
+                val speakSource = purifySpeakText(rawText)
+                val speakText = applyTtsScripts(speakSource, paragraphIndex = i)
                 val isEndMarker = i == contentList.lastIndex
                 // ⚠️ **12-07 复核修正：下面这段 11-14 的注释与代码不符，如实改掉。**
                 //
@@ -1967,8 +1976,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         if (!firstIteration && forwardSynthQuietMs > 0) {
                             delay(forwardSynthQuietMs)
                         }
-                        // 未命中缓存才跑规则脚本：它决定「这段该不该念」和送引擎的文本
-                        val speakText = applyTtsScripts(rawText, paragraphIndex = i)
+                        // 未命中缓存才跑规则脚本：它决定「这段该不该念」和送引擎的文本。
+                        // 12-22：规则入参用上面剥好的 speakSource（与开播前那次同一口径，不重剥）。
+                        val speakText = applyTtsScripts(speakSource, paragraphIndex = i)
                         if (AppPattern.isNotReadAloud(speakText)) {
                             // 11-18：主播放循环同一处静音分支也补日志（上面 synthesizeSingle
                             // 那处与之口径一致，两处都要，否则命中缓存的段仍无痕迹）。
@@ -3214,14 +3224,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 免得将来为了拿段数去重解析正文（ContentProcessor 正则，主线程杀手）。
             chapterSegCount[nextIdx] = segments.size
 
+            // 12-22：跨章备货与播放路径同一口径——规则入参先剥标签/内嵌 JSON。
+            // 段表本身留着原文（缓存键、段号都与播放路径对齐），只把「念出来的字」交出去。
+            val speakSegments: List<String> = segments.map { purifySpeakText(it) }
             for (i in segments.indices) {
                 currentCoroutineContext().ensureActive()
                 val rawText = segments[i]
                 val text = applyTtsScripts(
-                    rawText,
+                    speakSegments[i],
                     paragraphIndex = i,
                     chapterTitle = segmentTitle,
-                    chapterParagraphs = segments
+                    chapterParagraphs = speakSegments
                 )
                 if (AppPattern.isNotReadAloud(text)) {
                     // 12-07 复核补：纯符号段**已备**（静音文件本地随时可得），占一个段位。

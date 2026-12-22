@@ -73,6 +73,12 @@ object AppPattern {
     //
     // 所以判据要先剥成「真正会念出来的字」，再判纯符号。剥法与提交口口径一致：
     // 标签 + 书源内嵌 JSON 参数 + HTML 实体 + 宿主占位符（袮/꧁）。
+    //
+    // 12-22 更正：那段现场日志里「UTTS 请求前已把 HTML 剥掉」不是 UTTS 内置行为，
+    // 而是 UTTS 侧用户导入的替换规则（`<img…>` 等 5 条）顺手剥的——App 若没装那组规则，
+    // 标签会连同内嵌 JSON 一起进引擎。现在系统 TTS 三处、HTTP 四处与 TTS.speak 都在
+    // 送规则/送引擎前先 stripToSpeakable，标签不再出 App；UTTS 那组规则只对直连的第三方
+    // App 还有兜底意义。
     private val htmlTagRegex = Regex("<[a-zA-Z/!][^>]*>")
     private val inlineJsonRegex = Regex("\\{\\s*\"[^{}]*\\}")
     private val htmlEntityRegex = Regex("&[a-zA-Z#0-9]+;")

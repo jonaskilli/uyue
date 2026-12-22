@@ -186,8 +186,11 @@ class TTS {
             runCatching { speakStateListener?.onDone() }
             return
         }
+        // 12-22：送引擎前先剥标签/内嵌 JSON（选中文本可能来自网页/RSS，带 <img>、内嵌参数）。
+        // 判据与剥法同一份 AppPattern.stripToSpeakable；只改「念出来的字」，不改界面显示。
+        val speakText = AppPattern.stripToSpeakable(text)
         handler.removeCallbacks(clearTtsRunnable)
-        this.text = text
+        this.text = speakText
         if (onInit) {
             return
         }
