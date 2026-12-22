@@ -1258,28 +1258,23 @@ class CharacterManagerDialog : DialogFragment() {
             return
         }
 
-        // 收集所有别名
+        // 一个角色的所有叫法 = 角色名 + 其他叫法，合并后全部进同一栏，不分先后
         val allAliasesSet = mutableSetOf<String>()
-
-        // 收集主角色现有的别名（字符串格式，用|分割）
-        val mainAliasesStr = mainChar.optString("aliases", "")
-        if (mainAliasesStr.isNotEmpty()) {
-            mainAliasesStr.split("|").forEach { allAliasesSet.add(it.trim()) }
-        } else {
-            allAliasesSet.add(mainName)
+        fun collectNames(o: JSONObject) {
+            o.optString("name", "").trim().takeIf { it.isNotEmpty() }?.let { allAliasesSet.add(it) }
+            o.optString("aliases", "").split("|").forEach { raw ->
+                val t = raw.trim()
+                if (t.isNotEmpty()) allAliasesSet.add(t)
+            }
         }
+        collectNames(mainChar)
 
-        // 收集待合并角色的别名（在移除前完成，顺带记下被合并方角色名供档案合并联动）
+        // 收集待合并角色的所有叫法（在移除前完成，顺带记下被合并方角色名供档案合并联动）
         val mergedNames = mutableListOf<String>()
         mergeIndices.sortedDescending().forEach { pos ->
             val char = characterRecords.optJSONObject(pos) ?: return@forEach
             char.optString("name", "").takeIf { it.isNotEmpty() }?.let { mergedNames.add(it) }
-            val aliasesStr = char.optString("aliases", "")
-            if (aliasesStr.isNotEmpty()) {
-                aliasesStr.split("|").forEach { allAliasesSet.add(it.trim()) }
-            } else {
-                allAliasesSet.add(char.optString("name", ""))
-            }
+            collectNames(char)
         }
 
         // 移除待合并的角色（倒序删除避免索引混乱）
@@ -1912,8 +1907,14 @@ class CharacterManagerDialog : DialogFragment() {
                 val fixedVoice = character.optBoolean("fixedVoice", false)
                 val age = character.optString("age", "")
 
-                // 主角皇冠放在主名字右边
-                var displayName = name
+                // 一个角色的几个叫法并列显示，不分主次：第一个不再单独拎出来加括号
+                val nameList = mutableListOf<String>()
+                if (name.isNotEmpty()) nameList.add(name)
+                aliasesStr.split("|").forEach { raw ->
+                    val t = raw.trim()
+                    if (t.isNotEmpty() && nameList.none { it == t }) nameList.add(t)
+                }
+                var displayName = nameList.joinToString("｜")
                 if (age == "主角") {
                     displayName += "👑"
                 }
@@ -1922,15 +1923,8 @@ class CharacterManagerDialog : DialogFragment() {
                     displayName = "【$displayName】"
                 }
                 tvName.text = displayName
-
-                // 别名：格式为 (别名1|别名2|...)，排除主名字
-                val aliasesList = aliasesStr.split("|").filter { it.trim() != name }.map { it.trim() }
-                if (aliasesList.isNotEmpty()) {
-                    tvAliases.visibility = View.VISIBLE
-                    tvAliases.text = "(${aliasesList.joinToString("|")})"
-                } else {
-                    tvAliases.visibility = View.GONE
-                }
+                // 旧版把「其他叫法」放第二行加括号，等于给第一个名字特权；现在并入同一行
+                tvAliases.visibility = View.GONE
 
                 // 发音人：格式为【发音人名称】（usageCount==100 时发音人加【】）
                 val voiceDisplay = if (usageCount == 100 && voice.isNotEmpty()) "【$voice】" else if (voice.isNotEmpty()) "【$voice】" else ""
