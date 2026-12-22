@@ -1083,7 +1083,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         val cacheFile = getCacheFileForText(rawText, index, chapterTitle)
         if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
             // B 方案 + 判定以文字为准（11-16 用户定稿）：**段里有文字**（汉字/英文字母/
-            // 数字等可读内容，即不匹配 notReadAloudRegex）时，静音/超短音频才可能是
+            // 数字等可读内容，即 isNotReadAloud 为 false）时，静音/超短音频才可能是
             // 「合成失败」留下的垃圾缓存——空文件/半截/全零静音，每次命中都播静音。
             // 此时深检（复用 AudioCacheValidator：阈值=「超短音频判定阈值」设置，0=关闭），
             // 判坏删除，落到下面重新合成。
@@ -1922,7 +1922,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 也就是说这个优化**并没有落地**，注释写的是一个不存在的现状。
                 //
                 // 为什么先不动代码：真要落地得把「脚本结果」与「静音判定」一起挪到
-                // 缓存判定之后，而 `isEndMarker` 分支与 `notReadAloudRegex` 都依赖它，
+                // 缓存判定之后，而 `isEndMarker` 分支与 `AppPattern.isNotReadAloud` 都依赖它，
                 // 牵动播放顺序，属独立改动、需单独验证。本轮只做缓冲数，不夹带。
                 //
                 // 现状（如实的）：每段都先跑规则脚本 → 再判缓存 → 命中则直接排队。
