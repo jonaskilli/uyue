@@ -883,7 +883,9 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
                         // 文件不存在或已删除 → 落到下面的合成流程
                     }
 
-                    text = applyTtsScripts(text, paragraphIndex = index)
+                    // 12-22 复核修：规则入参先剥段评标签/内嵌 JSON（与系统 TTS 同口径），
+                    // 否则标签里的引号/花括号会把一段正文拆成十几段碎片。
+                    text = applyTtsScripts(purifySpeakText(text), paragraphIndex = index)
                     val speakText = purifySpeakText(text).let {
                         // 12-22：判据统一到 AppPattern.isNotReadAloud（旧的正则只认整串符号，
                         // 跟不上「剥完标签后只剩符号」的形态）。
@@ -1087,7 +1089,9 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
                     }
                     val currentTitle = textChapter?.chapter?.title ?: ""
                     val fileName = getFileNameHelper(currentTitle, text, index)
-                    text = applyTtsScripts(text, paragraphIndex = index)
+                    // 12-22 复核修：规则入参先剥段评标签/内嵌 JSON（与系统 TTS 同口径），
+                    // 否则标签里的引号/花括号会把一段正文拆成十几段碎片。
+                    text = applyTtsScripts(purifySpeakText(text), paragraphIndex = index)
                     val speakText = purifySpeakText(text).let {
                         // 12-22：判据统一到 AppPattern.isNotReadAloud（旧的正则只认整串符号，
                         // 跟不上「剥完标签后只剩符号」的形态）。
@@ -1226,6 +1230,12 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
                         if (AppPattern.isNotReadAloud(it)) "" else it
                     }
                     if (hasSpeakFile(fileName)) return@forEachIndexed
+                    // 12-22 复核修：判空后此前仍把 "" 送给 HTTP/WebSocket 合成；
+                    // 别发空请求，直接落本地静音文件（与主播放分支同口径）。
+                    if (speakText.isEmpty()) {
+                        createSilentSound(fileName)
+                        return@forEachIndexed
+                    }
                     val converted = synthesizeAndConvert(httpTts, speakText) { r ->
                         r is TtsSpeakResult.MultiSegment && (
                                 AppConfig.convertCacheToWav || r.forceConvertToWav ||

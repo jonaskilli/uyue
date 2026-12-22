@@ -3481,7 +3481,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 return rawText
             }
         }
-        return applyTtsScripts(rawText, paragraphIndex = index)
+        // 12-22：与其它送口同口径（此函数目前无调用方，留着也不能成为漏网通道）。
+        return applyTtsScripts(purifySpeakText(rawText), paragraphIndex = index)
     }
 
     private fun getFileNameHelper(title: String, content: String, index: Int = -1): String {
