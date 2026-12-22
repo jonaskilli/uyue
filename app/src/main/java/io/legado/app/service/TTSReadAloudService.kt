@@ -357,6 +357,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     /** 把 TTS onDone/onError 回调转成挂起函数的 CompletableDeferred */
     private val synthesisCompleters = ConcurrentHashMap<String, CompletableDeferred<File?>>()
     /**
+     * 12-22：在途请求 → 它属于哪一章。
+     * 用途只有一个：play() 判断「在途那笔是不是本次要播的这一段」时，必须能排除
+     * 上一章 / 跨章备货的残留请求 —— 那种请求掐掉正是 textToSpeech.stop() 的本意
+     *（否则引擎被它占着，新章首段要干等 2~8 秒）。缺这一条时，仅凭
+     * utteranceId（`Legado<段号>`）不含章序，会把旧章的段 5 认成新章的段 5。
+     */
+    private val synthesisChapterOf = ConcurrentHashMap<String, Int>()
+    /**
      * 11-16 用户实报（06:20 卡死）：`Legado51` 提交返回 SUCCESS 后，
      * 引擎**既没有 onStart 也没有 onDone/onError**，播放链一直等到
      * `sysTtsSynthesizeTimeout`（默认 120 秒）才放弃，用户看到的就是「卡住不动」。
@@ -997,6 +1005,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             AppLog.putDebug("TTS回调 onDone id=$s")
             s ?: return
             startedCallbacks.remove(s)
+            synthesisChapterOf.remove(s)
             val targetFile = synthesisTargetFiles.remove(s)
             val completer = synthesisCompleters.remove(s)
             if (completer != null) {
@@ -1037,6 +1046,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 startedCallbacks.remove(utteranceId)
             }
             synthesisTargetFiles.remove(utteranceId)
+            synthesisChapterOf.remove(utteranceId)
             val completer = synthesisCompleters.remove(utteranceId)
             completer?.complete(null)
         }
@@ -1051,6 +1061,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             }
             startedCallbacks.remove(s)
             synthesisTargetFiles.remove(s)
+            synthesisChapterOf.remove(s)
             val completer = synthesisCompleters.remove(s)
             completer?.complete(null)
         }
@@ -1311,6 +1322,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             val completer = CompletableDeferred<File?>()
             synthesisCompleters[currentUtteranceId] = completer
             synthesisTargetFiles[currentUtteranceId] = tempFile
+            synthesisChapterOf[currentUtteranceId] = synthChapterIdx ?: ReadBook.durChapterIndex
 
             val params = Bundle().apply {
                 putInt("stream", AudioManager.STREAM_MUSIC)
@@ -1781,7 +1793,27 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         pendingPlay = false
         pageChanged = false
         // 12-05（翻页收窄）：位置没变的 play() 掐在途合成是纯浪费
-        val sameSegRestart = (nowSpeak == lastPlaySegIndex) && synthesisTask?.isActive == true
+        //
+        // ===== 12-22（用户实报 19:24 第 63 章段 30）：判据再放宽一档 =====
+        // 病：同一段被合成两次，第二次的来由是「第一次被自己掐掉后重提」。
+        // 真机日志 1104 笔 / 911 段里 55 组重复，其中 46 组是「前一笔〖已取消〗→重提」，
+        // 取消时刻与 play() 一一对应（19:10:00.293 play → 00.972 取消）。
+        // 根因：声音推进到**新的一段**后，页面跟随重定位会再发一次 play()，
+        // 此时 nowSpeak 已变成新段号、而 lastPlaySegIndex 还是上一段
+        // ⇒ `nowSpeak == lastPlaySegIndex` 不成立 ⇒ 掐掉在途合成 ⇒ 同一段白合成一次。
+        // 而在途那一笔要的恰恰就是这一段（也可能就是它的重试轮）。
+        // 修法：老判据（位置没变）之外，再加「在途那笔就是本次要播的这一段」——
+        // 靠 utteranceId（`Legado<段号>`，重试为 `..._retry<n>`）认段号，
+        // 再靠 synthesisChapterOf 认章序：单看段号会把上一章的段 5 认成新章的段 5，
+        // 那种残留请求该掐（否则引擎被占着，新章首段要干等好几秒）。
+        val nowUttId = "${AppConst.APP_TAG}$nowSpeak"
+        val nowChapter = ReadBook.durChapterIndex
+        val inFlightForNow = synthesisCompleters.keys.any { k ->
+            (k == nowUttId || k.startsWith("${nowUttId}_retry")) &&
+                (synthesisChapterOf[k] ?: -1) == nowChapter
+        }
+        val sameSegRestart = ((nowSpeak == lastPlaySegIndex) || inFlightForNow) &&
+            synthesisTask?.isActive == true
         val engineAlive = engineRebuildToken == lastPlayRebuildToken
         lastPlaySegIndex = nowSpeak
         lastPlayRebuildToken = engineRebuildToken
@@ -1865,7 +1897,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             textToSpeech?.runCatching { stop() }
         }
         if (sameSegRestart && engineAlive) {
-            AppLog.putDebug("翻页重入位置未变，不掐在途合成: nowSpeak=$nowSpeak")
+            AppLog.putDebug(
+                if (inFlightForNow) "在途合成正是本段，不掐: nowSpeak=$nowSpeak"
+                else "翻页重入位置未变，不掐在途合成: nowSpeak=$nowSpeak"
+            )
         }
         playErrorNo = 0
         itemRetryPending = false
