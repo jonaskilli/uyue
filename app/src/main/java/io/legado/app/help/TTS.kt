@@ -181,6 +181,9 @@ class TTS {
         // 否则 `<b>……</b>` 这种只有标签+符号的段会被原样送进引擎（真机 18 笔实证）。
         if (AppPattern.isNotReadAloud(text)) {
             AppLog.putDebug("纯符号段，不送引擎: ${text.take(20)}")
+            // 没有 onStart/onDone 会让「选中朗读 / RSS 朗读」的悬浮条停在朗读态，
+            // 这里补一次收尾（纯符号段本来就没有音频要播）。
+            runCatching { speakStateListener?.onDone() }
             return
         }
         handler.removeCallbacks(clearTtsRunnable)

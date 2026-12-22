@@ -884,8 +884,11 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
                     }
 
                     text = applyTtsScripts(text, paragraphIndex = index)
-                    val speakText = purifySpeakText(text)
-                        .replace(AppPattern.notReadAloudRegex, "")
+                    val speakText = purifySpeakText(text).let {
+                        // 12-22：判据统一到 AppPattern.isNotReadAloud（旧的正则只认整串符号，
+                        // 跟不上「剥完标签后只剩符号」的形态）。
+                        if (AppPattern.isNotReadAloud(it)) "" else it
+                    }
                     
                     val isEndMarker = index == contentList.lastIndex
 
@@ -1009,8 +1012,11 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
                         chapterTitle = cacheTitle,
                         chapterParagraphs = segments
                     )
-                    val speakText = purifySpeakText(segmentText)
-                        .replace(AppPattern.notReadAloudRegex, "")
+                    val speakText = purifySpeakText(segmentText).let {
+                        // 12-22：判据统一到 AppPattern.isNotReadAloud（旧的正则只认整串符号，
+                        // 跟不上「剥完标签后只剩符号」的形态）。
+                        if (AppPattern.isNotReadAloud(it)) "" else it
+                    }
 
                     if (speakText.isEmpty()) {
                         if (!hasSpeakFile(fileName)) createSilentSound(fileName)
@@ -1082,8 +1088,11 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
                     val currentTitle = textChapter?.chapter?.title ?: ""
                     val fileName = getFileNameHelper(currentTitle, text, index)
                     text = applyTtsScripts(text, paragraphIndex = index)
-                    val speakText = purifySpeakText(text)
-                        .replace(AppPattern.notReadAloudRegex, "")
+                    val speakText = purifySpeakText(text).let {
+                        // 12-22：判据统一到 AppPattern.isNotReadAloud（旧的正则只认整串符号，
+                        // 跟不上「剥完标签后只剩符号」的形态）。
+                        if (AppPattern.isNotReadAloud(it)) "" else it
+                    }
                     
                     val isEndMarker = index == contentList.lastIndex
                     if (speakText.isEmpty() || isEndMarker) {
@@ -1211,8 +1220,11 @@ class HttpReadAloudService : BaseReadAloudService(), Player.Listener {
                 segments.forEachIndexed { segIdx, segmentText ->
                     currentCoroutineContext().ensureActive()
                     val fileName = getFileNameHelper(chapter.title, segmentText, segIdx)
-                    val speakText = purifySpeakText(segmentText)
-                        .replace(AppPattern.notReadAloudRegex, "")
+                    val speakText = purifySpeakText(segmentText).let {
+                        // 12-22：判据统一到 AppPattern.isNotReadAloud（旧的正则只认整串符号，
+                        // 跟不上「剥完标签后只剩符号」的形态）。
+                        if (AppPattern.isNotReadAloud(it)) "" else it
+                    }
                     if (hasSpeakFile(fileName)) return@forEachIndexed
                     val converted = synthesizeAndConvert(httpTts, speakText) { r ->
                         r is TtsSpeakResult.MultiSegment && (
