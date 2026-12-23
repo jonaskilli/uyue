@@ -1903,6 +1903,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 (synthesisChapterOf[k] ?: -1) == nowChapter &&
                 (synthesisBookOf[k] ?: "") == nowBook
         }
+        // ===== 12-23（19:55 实锤）：在途全是「本章后面还要用到」的段，play() 不该掐 =====
+        //
+        // 现场：段68 两笔并发（旁白+对话），对话那笔 52.716 已合成完 75.5 KB；
+        // 53.073 用户点卡起读段52 → 本处判据全不成立（在途是 68、要播的是 52）
+        // → stop() → 整段 -3 → 54.396 整段重提 → 同一句重新要一遍。
+        //
+        // 为什么这类在途不该掐：它合成的是本章**后面**的段，滚动补货迟早要用到；
+        // 掐掉的唯一效果就是把已经花掉的网络时间扔掉再重花。
+        // 判据三条同时成立才算「本章后续」：同书、同章、段号 >= nowSpeak。
+        // 反例仍照旧掐：换章/换书（残留请求该清）、往回翻（那些段之后不会再用）。
+        val inFlightAllAhead = nowBook.isNotEmpty() && synthesisCompleters.keys.isNotEmpty() &&
+            synthesisCompleters.keys.all { k ->
+                segmentOfUtteranceId(k) >= nowSpeak &&
+                    (synthesisChapterOf[k] ?: -1) == nowChapter &&
+                    (synthesisBookOf[k] ?: "") == nowBook
+            }
         val sameSegRestart = ((nowSpeak == lastPlaySegIndex) || inFlightForNow) &&
             synthesisTask?.isActive == true
         val engineAlive = engineRebuildToken == lastPlayRebuildToken
@@ -1982,12 +1998,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 12-05（翻页收窄）：sameSegRestart 且引擎通道还活着 ⇒ 在途那笔是马上要播的，
         // 掐掉纯浪费。abortInFlight=false 时跳过 abortGeneration++ 与 textToSpeech.stop()，
         // 让在途合成继续跑完落缓存。lastActionWasStop 已在上面无条件置 false（语义见上方注释）。
-        val abortInFlight = !(sameSegRestart && engineAlive)
+        // 12-23：再加一条「本章后续备货不掐」——见上面 inFlightAllAhead 的实锤说明。
+        val abortInFlight = !((sameSegRestart || inFlightAllAhead) && engineAlive)
         if (!skipRedundantStop && abortInFlight) {
             abortGeneration++
             textToSpeech?.runCatching { stop() }
         }
-        if (sameSegRestart && engineAlive) {
+        if (inFlightAllAhead && engineAlive) {
+            AppLog.putDebug("在途合成全是本章后续段，不掐: nowSpeak=$nowSpeak keys=${synthesisCompleters.keys}")
+        } else if (sameSegRestart && engineAlive) {
             AppLog.putDebug(
                 if (inFlightForNow) "在途合成正是本段，不掐: nowSpeak=$nowSpeak"
                 else "翻页重入位置未变，不掐在途合成: nowSpeak=$nowSpeak"
@@ -3554,7 +3573,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     }
 
     /**
-     * 自动清理 UTTS 共享预合成缓存（/storage/emulated/0/Download/chajian/uyue-utts/synth-cache 的 .pcm）。
+     * 自动清理 UTTS 共享预合成缓存（/storage/emulated/0/Download/chajian/uyue-utts/synth-cache 的 .pcm/.raw）。
      *
      * 由 [removeCacheFile] **开头**调用（11-16 复核修正：挂末尾会随本地水位提前
      * return 而失效）；只有系统 TTS 链路调用——synth_cache 只由 UTTS 引擎产生，
@@ -3566,13 +3585,18 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      *    对它没有任何依赖，旧 .pcm 只占磁盘——过了保留时间直接删，不吃水位；
      *  - 没有章节保护前缀可查（键里没有章节），也不存在静音占位文件。
      * 纪律与本地清理一致：最旧先删、单次限额、时间预算、每 50 个歇 1 秒，
-     * 绝不因清理拖慢朗读；只删 .pcm（UTTS 缓存键文件），不碰子目录与其它文件。
+     * 绝不因清理拖慢朗读；只删 .pcm/.raw（UTTS 缓存键文件），不碰子目录与其它文件。
      * 手动「清除全部缓存音频」走 [AppConfig.notifyUtssClearSynthCache] 整池清，与本函数无关。
      */
     private suspend fun cleanUtssSynthCache(keepTime: Long) {
         val startedAt = System.currentTimeMillis()
         val entries = AppConfig.listUtssSynthCacheEntries() ?: return
-        val pcmFiles = entries.filter { it.isFile && it.name.endsWith(".pcm") }
+        // 12-23：UTTS 恢复了「分笔原始音频缓存」（后缀 .raw），与旧成品缓存 .pcm 同目录。
+        // 两者键口径相同（文本+音色+参数，无章节概念），保留策略也该相同——这里一并纳入，
+        // 否则 .raw 只能靠 UTTS 自己的 256 MB 水位淘汰，用户设置的「保留时间」对它形同虚设。
+        val pcmFiles = entries.filter {
+            it.isFile && (it.name.endsWith(".pcm") || it.name.endsWith(".raw"))
+        }
         if (pcmFiles.isEmpty()) return
         var deleted = 0
         var failed = 0
