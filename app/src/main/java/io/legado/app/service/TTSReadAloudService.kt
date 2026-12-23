@@ -1900,7 +1900,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // ⇒ `nowSpeak == lastPlaySegIndex` 不成立 ⇒ 掐掉在途合成 ⇒ 同一段白合成一次。
         // 而在途那一笔要的恰恰就是这一段（也可能就是它的重试轮）。
         // 修法：老判据（位置没变）之外，再加「在途那笔就是本次要播的这一段」——
-        // 靠 utteranceId（`Legado<段号>`，重试为 `..._retry<n>`）认段号，
+        // 靠 utteranceId 认段号——两种形态都认：主链 `Legado<段号>`（重试 `..._retry<n>`）
+        // 与预取 `PRELOAD_Legado_<ts>_<offset>_<段号>`，解析见 segmentOfUtteranceId()，
         // 再靠 synthesisChapterOf 认章序：单看段号会把上一章的段 5 认成新章的段 5，
         // 那种残留请求该掐（否则引擎被占着，新章首段要干等好几秒）。
         val nowChapter = ReadBook.durChapterIndex
