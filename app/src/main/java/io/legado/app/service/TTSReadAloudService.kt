@@ -1109,12 +1109,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             //
             // 现在：临时文件已经是能播的音频就直接当成功交付，调用方会走「落缓存」分支，
             // 那一段立刻从「请求中」变成已备；真的没写出音频时才按失败重提。
-            val nowMs = System.currentTimeMillis()
-            val salvaged = target?.takeIf { f ->
-                f.isFile && f.length() > MIN_SALVAGE_AUDIO_BYTES &&
-                    nowMs - f.lastModified() >= SALVAGE_QUIET_MS &&
-                    isValidAudioFile(f)
-            }
+            val salvaged = target?.takeIf { isSalvageableAudio(it) }
             if (salvaged != null) {
                 AppLog.putDebug("TTS回调 onError 但音频已落盘，按成功收: $utteranceId")
                 completer?.complete(salvaged)
@@ -1138,12 +1133,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             synthesisChapterOf.remove(s)
             val completer = synthesisCompleters.remove(s)
             // 12-23：与上面新签名同一口径——音频已落盘就按成功收（见那段注释）。
-            val nowMs = System.currentTimeMillis()
-            val salvaged = target?.takeIf { f ->
-                f.isFile && f.length() > MIN_SALVAGE_AUDIO_BYTES &&
-                    nowMs - f.lastModified() >= SALVAGE_QUIET_MS &&
-                    isValidAudioFile(f)
-            }
+            val salvaged = target?.takeIf { isSalvageableAudio(it) }
             if (salvaged != null) {
                 AppLog.putDebug("TTS回调 onError(旧签名) 但音频已落盘，按成功收: $s")
                 completer?.complete(salvaged)
@@ -1992,13 +1982,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 12-05（翻页收窄）：sameSegRestart 且引擎通道还活着 ⇒ 在途那笔是马上要播的，
         // 掐掉纯浪费。abortInFlight=false 时跳过 abortGeneration++ 与 textToSpeech.stop()，
         // 让在途合成继续跑完落缓存。lastActionWasStop 已在上面无条件置 false（语义见上方注释）。
-        // 12-23：在途的**只有跨章备货**（PRELOAD_*）时，也不必掐。
-        // 这些请求不是当前要播的那一段，掐掉救不了播放，只会把已经合好的那一笔扔掉、
-        // 再从同一段重来——真机 16:55–17:02 第 36 段卡「请求中」二十多分钟就是这么循环
-        // 出来的：引擎侧每笔 0.6~3 秒就合好了，而它每 7~18 秒被一次 play 打回。
-        val inFlightOnlyPreload = synthesisCompleters.keys.isNotEmpty() &&
-            synthesisCompleters.keys.all { it.startsWith(PRELOAD_UTTERANCE_PREFIX) }
-        val abortInFlight = !(sameSegRestart && engineAlive) && !inFlightOnlyPreload
+        val abortInFlight = !(sameSegRestart && engineAlive)
         if (!skipRedundantStop && abortInFlight) {
             abortGeneration++
             textToSpeech?.runCatching { stop() }
@@ -2027,11 +2011,27 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 全部 complete(null)：通道若已被重建、这些请求本就收不到回调，主动了结让失败路径
         // 立刻走「失败→重试」，不再白等看门狗。安全性同 clearTTS()：只有「引擎实例要换」才走
         // play() 重建路径，正常排队（通道未断）不影响；误了结也只触发一次无害重试。
-        // 只有 abortInFlight（需要掐/通道可能已死）时才了结在途请求；sameSegRestart &&
-        // engineAlive 时留着，那一笔正常跑完、等待方拿真结果。
-        val pendingPre = synthesisCompleters.values.toList()
-        if (abortInFlight) {
-            pendingPre.forEach { d -> runCatching { d.complete(null) } }
+        // ===== 12-23：批量判死的判据改成「这一笔还回不回得来」，不再看「要不要掐」 =====
+        //
+        // 旧写法把两件事捆在一起：只要 abortInFlight（要掐），就把整张登记表
+        // complete(null) + clear。可这两个判据根本不是一回事：
+        //   · 「要掐」是**播放链**的事——给新段腾出引擎队列；
+        //   · 「这批等待方还等不等得到回调」是**另一条链**的事——只看引擎实例有没有被换掉
+        //     （clearTTS/initTts 之后在途那笔永远不回调，才会白等 96 秒看门狗）。
+        // 捆在一起的后果（真机 12-23 16:55–17:02 第 36 段卡「请求中」二十多分钟）：
+        // stop() 明确回了一条 -3、音频已经写全（40653 字节），可登记表早被这里清空
+        // ⇒ onError 里 `synthesisCompleters.remove()` 拿到 null，成品救不回来，
+        // 只能按失败重提 → 再被下一次 play() 掐 → 同一段无限循环。
+        //
+        // 现在：只有**引擎实例真被换过**（!engineAlive，这笔注定收不到任何回调）才主动了结；
+        // 实例还活着就一律留着——stop() 会让引擎对每一笔回一条 -3，由 onError 收了
+        // （音频写好了按成功交付、没写好才判失败重提）。这样「跨章备货 / 本章补货 /
+        // 本该播但被跳过的段」在所有情形下同一口径：缓存产出与章节无关。
+        //
+        // 挂死风险兜底：若某个引擎对 stop() 不回任何回调，等满「系统TTS合成超时」
+        // 仍会在 tryOnce 的超时分支里 clearTTS() + 重试，不会永久卡住。
+        if (!engineAlive) {
+            synthesisCompleters.values.toList().forEach { d -> runCatching { d.complete(null) } }
             synthesisCompleters.clear()
             synthesisChapterOf.clear()
             synthesisBookOf.clear()
@@ -3813,6 +3813,39 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // Retriever 抛异常也不直接判无效，只要文件大小合理就放行
             true
         }
+    }
+
+    /**
+     * 12-23：`onError(-3)` 到达时，判断这笔的临时文件是不是「已经是成品」。
+     *
+     * ## 为什么敢在 -3 上按成功收
+     * UTTS 的 -3 有两种来路，都**不代表没合成出来**：
+     *   ① 播放端/新请求「破窗」——`SystemTtsService.onSynthesizeText` 一进来就
+     *     `lastTtsCallback.error(ERROR_SYNTHESIS)`，把上一笔打断（真机 16:56:48.405
+     *     那笔音频已写全 40653 字节，51.798 才收到这条 -3）；
+     *   ② U阅 自己 `stop()` 让路。
+     * 两种情况音频都可能早已落盘，旧代码一律 `complete(null)` 等于把成品扔掉再重来。
+     *
+     * ## 为什么不能直接用 isValidAudioFile
+     * 那个是**宽松**口径（Retriever 抛异常也放行），只适合「已有正式缓存」；
+     * 这里要把它扶正成长期缓存，判错就留下永久坏缓存（11-14 20:55 实锤：
+     * 半截 .tmp 被宽松放过 → ExoPlayer UnrecognizedInputFormatException，只能清缓存）。
+     * 故这里三道闸，全过才算成品：
+     *   ① 体积 > [MIN_SALVAGE_AUDIO_BYTES]（44 字节只是 WAV 头，挡空壳）；
+     *   ② 文件最后修改时间比「现在」早 [SALVAGE_QUIET_MS]——引擎边解码边写，
+     *      砍在写的中途时 mtime 是「刚刚」，这一闸专门挡半截文件；
+     *   ③ [isVerifiedAudioFile]（严格）：Retriever 必须读出正时长。
+     *
+     * 任何一闸不过就返回 false → 调用方按失败重提，行为与旧代码一致，不会更糟。
+     */
+    private fun isSalvageableAudio(file: File): Boolean {
+        if (!file.isFile) return false
+        if (file.length() <= MIN_SALVAGE_AUDIO_BYTES) return false
+        if (System.currentTimeMillis() - file.lastModified() < SALVAGE_QUIET_MS) return false
+        // 12-08 的老坑：引擎重试用尽会塞回 100ms 静音占位，它也是「有效 WAV」。
+        // 抢救时若把它扶正成缓存，这一段以后每次都播静音、日志却显示成功（用户查不出来）。
+        if (isSilentPlaceholder(file)) return false
+        return isVerifiedAudioFile(file)
     }
 
     /**
