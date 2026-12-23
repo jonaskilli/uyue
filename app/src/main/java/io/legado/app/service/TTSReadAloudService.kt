@@ -461,6 +461,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     private val canceledAt = ConcurrentHashMap<String, Long>()
     /** 取消后的冷却窗口：短到用户感觉不到，长到足以覆盖连续点击的间隔 */
     private val canceledCooldownMs = 1200L
+    /**
+     * 12-23（用户令）：合成没成功时**立刻**补做的次数与间隔。
+     *
+     * 次数只给 2：UTTS 那边是串行队列，补太多次会跟新的播放请求抢队（越点越卡）。
+     * 间隔 300ms 是留给「被掐那笔其实快写完了」的时间，比 [canceledCooldownMs] 短，
+     * 因为这里补的是**同一笔自己**，不涉及别的调用方复查缓存。
+     */
+    private val immediateRetryLimit = 2
+    private val immediateRetryDelayMs = 300L
 
     /**
      * 11-15 用户实况（原话）：「我基本上没有老老实实的听，我都是听着动着翻页呀、
@@ -1146,6 +1155,37 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     // ====== 核心合成方法 ======
 
     /**
+     * 12-23（用户令）：「没成功就立马重试合成。不要朗读到了用缓存时才说哎呀原来没成功
+     * 然后现场合成。」
+     *
+     * 于是 [synthesizeText] 在持有者内部给失败/被掐的那笔**立刻补做 1~2 次**（间隔 300ms），
+     * 而不是把活留给「播放真的走到这一段」时的下一轮 `play()`。本函数回答的唯一问题是：
+     * **这笔活现在还值不值得重做**——不值得就宁可放弃，否则只是白烧引擎、
+     * 还会跟新的播放请求抢 UTTS 那条串行队列（越点越卡）。
+     *
+     * 三条判据（都要满足）：
+     *   ① 用户没彻底停朗读（`isRun`；`pause()` 刻意保留 `isRun=true`，备货照跑）；
+     *   ② 还是同一本书；
+     *   ③ 章没被离开：当前章要求段号没被播放位置越过（`index >= nowSpeak`），
+     *      跨章备货要求目标章仍在预下载窗口 [cur+1, cur+audioPreDownloadNum] 内。
+     *
+     * ⚠️ 判据里**不要**用 `landedPlaySeq`／`isContentListStale`：前者同章重播也会换号，
+     * 后者切章窗口内恒为 true，两个都会误判（见 play() 里 inFlightForNow 的现成用法）。
+     */
+    private fun stillWorthSynthesizing(index: Int, chapterIdx: Int?, bookUrl: String): Boolean {
+        if (!isRun) return false
+        if ((ReadBook.book?.bookUrl ?: "") != bookUrl) return false
+        val cur = ReadBook.durChapterIndex
+        // 调用方没报章序（历史调用点）时按当前章算——保守：宁可不重试，也不跨章乱补
+        val ch = chapterIdx ?: cur
+        if (ch != cur) {
+            val limit = AppConfig.audioPreDownloadNum.coerceAtLeast(0)
+            return ch in (cur + 1)..(cur + limit)
+        }
+        return index < 0 || index >= nowSpeak
+    }
+
+    /**
      * 合成入口（10-12 加「在途去重」）：同一段文字若已有一笔在合成，本次**不再提交第二笔**，
      * 直接等那一笔的结果——主播放、跨章预加载、翻页重发三条路都走这里，天然共用。
      *
@@ -1168,7 +1208,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         logChapterTitle: String = chapterTitle,
     ): File? {
         val cacheFile = getCacheFileForText(rawText, index, chapterTitle)
-        if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
+        // 12-23：立刻重试前的「还是不是同一本书」判据快照（见 stillWorthSynthesizing）
+        val bookUrlAtEntry = ReadBook.book?.bookUrl ?: ""
+        if (cacheFile.exists() && cacheFile.length() > 0 && isUsableCacheFile(cacheFile)) {
             // B 方案 + 判定以文字为准（11-16 用户定稿）：**段里有文字**（汉字/英文字母/
             // 数字等可读内容，即 isNotReadAloud 为 false）时，静音/超短音频才可能是
             // 「合成失败」留下的垃圾缓存——空文件/半截/全零静音，每次命中都播静音。
@@ -1213,7 +1255,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             if (waited < canceledCooldownMs) {
                 delay((canceledCooldownMs - waited).coerceAtMost(canceledCooldownMs / 2))
                 val recheck = getCacheFileForText(rawText, index, chapterTitle)
-                if (recheck.exists() && recheck.length() > 0 && isValidAudioFile(recheck)) {
+                if (recheck.exists() && recheck.length() > 0 && isUsableCacheFile(recheck)) {
                     AppLog.putDebug("TTS冷却期内缓存已就绪，直接复用: ${recheck.name}")
                     canceledAt.remove(cacheKey)
                     // 12-06 复核补：**这是第五处「拿到已备文件」的返回点，原漏记账**。
@@ -1275,26 +1317,63 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 取消标记：取消路径要**留着** canceledAt 做 1.2s 冷却（11-14 方案 A），
                 // 其它路径才清。finally 无条件删会把冷却立刻抹掉 ⇒ 回到「掐掉→重提→再掐」空转。
                 var isCancelled = false
+                // 12-23（用户令）：这一笔已经「立刻补做」过几次（见下方循环与 stillWorthSynthesizing）
+                var quickRetried = 0
                 try {
-                    result = try {
-                        doSynthesizeText(
-                            text, utteranceId, index, chapterTitle, rawText, synthTotalSegs,
-                            // 12-06：章序一并透传——缓冲段数账本按它记账（跨章备货时是目标章）。
-                            synthChapterIdx = synthChapterIdx,
-                            // 12-05：日志归属的显示章名一路透传给 Bundle（见同名参数注释）
-                            logChapterTitle = logChapterTitle,
-                        )
-                    } catch (e: CancellationException) {
-                        // 11-14（方案 A）：取消不立即销账——留一个冷却记录，让紧接着的
-                        // 同 key 调用方先复查缓存再决定，避免「掐掉→重提→再掐」空转。
-                        // 只登记时间，不保留 CompletableDeferred（那个已完成，留着会误导等待方）。
-                        canceledAt[cacheKey] = System.currentTimeMillis()
-                        isCancelled = true
-                        mine.completeExceptionally(e)
-                        throw e
-                    } catch (e: Exception) {
-                        AppLog.put("TTS合成异常\n${e.localizedMessage}", e)
-                        null
+                    // ===== 12-23（用户令）：没成功就**立刻**重试，别等到播放该段才现场合成 =====
+                    //
+                    // 用户原话：「成功就是真的成功，没成功就立马重试合成。不要朗读到了用
+                    // 缓存时才说哎呀原来没成功然后现场合成。」
+                    //
+                    // 旧行为（真机 20:41:30.288 第 73/81 段）：在途合成被切换/停播掐掉 →
+                    // 收到 -3 → 直接丢弃 → 用户播放真走到这一段时才重提，听感就是
+                    // 「读到这里卡一下、现合一段」。现在失败（含被掐）当场补做
+                    // [immediateRetryLimit] 次，只在这一段/这一章仍值得做时才补
+                    //（判据见 [stillWorthSynthesizing]，用户已经翻走就不硬做）。
+                    //
+                    // ⚠️ 重试**必须在持有者内部**跑：期间 inFlightSyntheses 一直挂着同一个
+                    // mine、也不写 canceledAt，现有去重表/等待方/缓存键口径全部不变。
+                    while (true) {
+                        // 这笔是不是「被掐」结束的（play() 重置 / 客户端撤单）：只有它才在
+                        // 重试无果后走取消收尾（留冷却窗），普通失败仍是 finally 里的 null。
+                        var cancelledByReset: CancellationException? = null
+                        result = try {
+                            doSynthesizeText(
+                                text, utteranceId, index, chapterTitle, rawText, synthTotalSegs,
+                                // 12-06：章序一并透传——缓冲段数账本按它记账（跨章备货时是目标章）。
+                                synthChapterIdx = synthChapterIdx,
+                                // 12-05：日志归属的显示章名一路透传给 Bundle（见同名参数注释）
+                                logChapterTitle = logChapterTitle,
+                            )
+                        } catch (e: CancellationException) {
+                            cancelledByReset = e
+                            null
+                        } catch (e: Exception) {
+                            AppLog.put("TTS合成异常\n${e.localizedMessage}", e)
+                            null
+                        }
+                        if (result != null) break
+                        if (quickRetried < immediateRetryLimit &&
+                            stillWorthSynthesizing(index, synthChapterIdx, bookUrlAtEntry)
+                        ) {
+                            quickRetried++
+                            AppLog.put(
+                                "合成未成功，立刻重试第 $quickRetried 次（不等到播放该段）" +
+                                    "：index=$index text=${text.take(12)}",
+                            )
+                            delay(immediateRetryDelayMs)
+                            if (stillWorthSynthesizing(index, synthChapterIdx, bookUrlAtEntry)) continue
+                        }
+                        cancelledByReset?.let { e ->
+                            // 11-14（方案 A）：取消不立即销账——留一个冷却记录，让紧接着的
+                            // 同 key 调用方先复查缓存再决定，避免「掐掉→重提→再掐」空转。
+                            // 只登记时间，不保留 CompletableDeferred（那个已完成，留着会误导等待方）。
+                            canceledAt[cacheKey] = System.currentTimeMillis()
+                            isCancelled = true
+                            mine.completeExceptionally(e)
+                            throw e
+                        }
+                        break
                     }
                 } finally {
                     // 无条件收尾：账簿清干净 + 等待方一定被放行。
@@ -1341,7 +1420,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         logChapterTitle: String = chapterTitle
     ): File? {
         val cacheFile = getCacheFileForText(rawText, index, chapterTitle)
-        if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
+        if (cacheFile.exists() && cacheFile.length() > 0 && isUsableCacheFile(cacheFile)) {
             // 12-06：命中也是「已备」——重启后第一次朗读靠它把账本建起来，
             // 否则缓冲区会一直是 0（明明磁盘上有音频）。
             markSegmentPrepared(synthChapterIdx ?: ReadBook.durChapterIndex, index)
@@ -1364,7 +1443,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             val currentUtteranceId = if (attempt == 0) utteranceId else "${utteranceId}_retry$attempt"
             val tempFile = File(ttsFolderPath, "${cacheFile.name}.${currentUtteranceId}.tmp")
 
-            if (cacheFile.exists() && !isValidAudioFile(cacheFile)) {
+            if (cacheFile.exists() && !isUsableCacheFile(cacheFile)) {
                 cacheFile.delete()
             }
             // 11-14 修「跳段白花 API」（用户实测：跳段 1:1 掐在途合成，UTTS 侧
@@ -1482,7 +1561,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     synthesisTargetFiles.remove(currentUtteranceId)
                     synthesisChapterOf.remove(currentUtteranceId)
                     synthesisBookOf.remove(currentUtteranceId)
-                    if (tempFile.exists() && isValidAudioFile(tempFile)) {
+                    // 12-23：超时抢救也走严格口径——半截 wav 一旦拿去播放就是
+                    // 「卡 62 秒再跳一句」，宁可判失败重合成。
+                    if (tempFile.exists() && isPlayableAudioFile(tempFile)) {
                         tempFile
                     } else {
                         clearTTS()
@@ -1533,11 +1614,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 return null
             }
 
-            // 12-10 晚：真拿到有效音频 ⇒ 连续静默跳过计数清零（熔断只认「一路上都没声」）
-            if (synthesizedFile != null && isValidAudioFile(synthesizedFile)) {
+            // 12-23：转正闸改用 [isPlayableAudioFile]（严格）。旧写法用宽松的
+            // [isValidAudioFile]，真机 20:18:16 那一笔半截 wav 就是这样被 rename 成
+            // 正式缓存的：宽校验放行 → 之后每次命中都播不出来 → ExoPlayer 卡 62 秒 → 跳句。
+            // 这里判坏只删临时文件、按失败重提，不会污染缓存（口径同 11-14 收编那处）。
+            val synthesizedOk = synthesizedFile != null && isPlayableAudioFile(synthesizedFile)
+            if (synthesizedOk) {
+                // 12-10 晚：真拿到有效音频 ⇒ 连续静默跳过计数清零（熔断只认「一路上都没声」）
                 silentSkipStreak = 0
+            } else if (synthesizedFile != null && synthesizedFile.exists()) {
+                AppLog.put(
+                    "TTS成品结构不完整（wav 头声明与实际大小不符），丢弃重合成: " +
+                        "${synthesizedFile.name} ${synthesizedFile.length()}B" +
+                        "（第 ${index + 1} 段）"
+                )
             }
-            return if (synthesizedFile != null && isValidAudioFile(synthesizedFile)) {
+            return if (synthesizedOk) {
                 if (synthesizedFile.renameTo(cacheFile)) {
                     // 12-06：落盘那一刻的 (章序, 段号) 才权威——事后再按段表重算
                     // 一遍 index 正是旧口径会漂移的根源。
@@ -1653,7 +1745,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         return display
     }
 
-    private suspend fun synthesizeSingle(index: Int, precomputedText: String? = null): File? {
+    private suspend fun synthesizeSingle(
+        index: Int,
+        precomputedText: String? = null,
+        // 12-23：**发起这一笔时**的播放章序。别用执行时刻的 ReadBook.durChapterIndex：
+        // 用户切章后重试会把旧章的段盖上**新章**章号，立刻重试的「还算不算数」判据随之被骗
+        //（会把已经翻走的旧章段当成本章段重做）。
+        playChapterIdx: Int? = null,
+    ): File? {
         val rawText = getRawText(index)
         // 12-22：送规则、送引擎之前先剥掉标签与内嵌参数（段评 <img …>、base64、showPara JSON、
         // HTML 实体、宿主占位符）。判据 isNotReadAloud 只回答「这段念不念」，剥完的文本若不再
@@ -1702,6 +1801,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         while (true) {
             val result = synthesizeText(
                 text, utteranceId, index, chapterTitle, rawText,
+                // 12-23：章序按「发起时」的播放章盖章（见 playChapterIdx 参数注释）
+                synthChapterIdx = playChapterIdx,
                 // 12-05：只给日志归属换用**显示章名**（缓存键保持上面的原始章名不动）。
                 // 为什么日志必须用显示章名：日志里另一侧写章名的是朗读规则，
                 // 它从 U阅 处理后的正文取章名 ⇒ 拿到的是显示章名；两处各写一种拼法
@@ -2089,6 +2190,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 首段=用户正要听的那段，立即做；其余是「往后备货」，见下方
             // forwardSynthQuietMs 处的等待（**只等一次、且只在真要花钱时等**）。
             var firstIteration = true
+            // 12-23：本轮合成属于**哪一个章**——在循环前钉死，别让切章后的
+            // ReadBook.durChapterIndex 把旧章的段盖上章号（立刻重试的判据靠它，见 synthesizeSingle）。
+            val playChapterIdx = ReadBook.durChapterIndex
             for (i in nowSpeak until endIndex) {
                 ensureActive()
 
@@ -2123,7 +2227,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 } else {
                     val cachedFile = getCacheFileForText(rawText, i, chapterTitle)
                     val cacheHit = cachedFile.exists() &&
-                        cachedFile.length() > 0 && isValidAudioFile(cachedFile)
+                        cachedFile.length() > 0 && isUsableCacheFile(cachedFile)
                     if (cacheHit) {
                         // 11-18 全量核对实锤：命中行不带段号，导致「段序缺号」无法对冲——
                         // 29 章有 47/53~55/70~85/89 等 86 段在日志里既无提交行也无命中行，
@@ -2168,7 +2272,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         } else {
                             try {
                                 // 传已算好的 speakText：上面刚跑过一次脚本，别跑第二遍
-                                synthesizeSingle(i, speakText) ?: run {
+                                synthesizeSingle(i, speakText, playChapterIdx) ?: run {
                                     // 11-17 永不跳句模式下这里只在 ttsRetrySkipOnFail=true 时到达；
                                     // false 时 synthesizeSingle 内部已原地循环，永不返回 null。
                                     AppLog.put("TTS合成失败，使用静音文件占位: index=$i")
@@ -3421,7 +3525,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 }
 
                 val cacheFile = getCacheFileForText(rawText, i, segmentTitle)
-                if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
+                if (cacheFile.exists() && cacheFile.length() > 0 && isUsableCacheFile(cacheFile)) {
                     // ===== 12-07 复核补：**跨章预下载的缓存命中必须记账** =====
                     //
                     // 原来这行直接 `continue`。而这条分支**根本不进 `synthesizeText`**
@@ -3659,7 +3763,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         if (index > nowSpeak) {
             val chapterTitle = textChapter?.chapter?.title ?: ""
             val cacheFile = getCacheFileForText(rawText, index, chapterTitle)
-            if (cacheFile.exists() && cacheFile.length() > 0 && isValidAudioFile(cacheFile)) {
+            if (cacheFile.exists() && cacheFile.length() > 0 && isUsableCacheFile(cacheFile)) {
                 return rawText
             }
         }
@@ -3850,6 +3954,96 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // Retriever 抛异常也不直接判无效，只要文件大小合理就放行
             true
         }
+    }
+
+    /**
+     * 12-23：**可播校验**——在 [isValidAudioFile] 之上，对 `.wav` 追加一道
+     * 「RIFF 结构自洽」检查。
+     *
+     * ## 为什么宽松口径不够
+     * 真机 12-23 20:18:16（第148章第13段）：音频已合成完、落成 484142B 的缓存，
+     * ExoPlayer 打开就报
+     * `UnrecognizedInputFormatException: None of the available extractors could read the stream`。
+     * 这是**切章那一瞬被掐的半截 wav**（头没写全 / data 长度与实际不符），
+     * 而 [isValidAudioFile] 是宽松口径（Retriever 抛异常也 `return true`），
+     * 于是它被当成有效缓存反复命中，**播到那一刻才炸**，之后 62 秒无任何进展，
+     * 最终只能把这一句跳掉。用户的验收判据是「不断、不跳段」，跳一句就算没过。
+     *
+     * ## 判据只认「头声明与实际文件对不上」这一种硬矛盾
+     *
+     * 前提：文件头确实是 `RIFF`+`WAVE`，才按 wav 结构核下去；否则一律放行。
+     * （有些引擎写的是裸 PCM / mp3 却落在 `.wav` 名字里，那些 ExoPlayer 本来能播；
+     * 贸然判坏会导致反复重合成、永远删不完，比不判更糟。）
+     *
+     * 认作损坏只有两种：
+     *   ① 是 RIFF 头，但走完所有 chunk 都没找到 `data` 子块（头没写完就断了）；
+     *   ② `data` 子块声明长度 + 数据起点 > 实际文件长度（头里的数据并不在文件里）——
+     *      **本次卡住的这笔就是这种**：文件 484142B，头里声明的大小比实际大。
+     *
+     * `data` 长度字段写 0 但后面确有数据的（引擎占位未回填）**放行**——那种能播。
+     */
+    private fun isPlayableAudioFile(file: File): Boolean {
+        if (!file.exists() || file.length() <= 44) return false
+        if (!isValidAudioFile(file)) return false
+        if (!file.name.endsWith(".wav", ignoreCase = true)) return true
+        return isWavStructurallyIntact(file)
+    }
+
+    /** [isPlayableAudioFile] 的 wav 结构部分，见那边的判据说明。 */
+    private fun isWavStructurallyIntact(file: File): Boolean {
+        val total = file.length()
+        return try {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val head = ByteArray(12)
+                raf.readFully(head)
+                // 不是 RIFF/WAVE 头 ⇒ 不是标准 wav（裸 PCM、mp3 等），交给 ExoPlayer 自己认，放行
+                if (String(head, 0, 4, Charsets.US_ASCII) != "RIFF") return true
+                if (String(head, 8, 4, Charsets.US_ASCII) != "WAVE") return true
+
+                var pos = 12L
+                while (pos + 8 <= total) {
+                    raf.seek(pos)
+                    val idBytes = ByteArray(4)
+                    raf.readFully(idBytes)
+                    val sizeBytes = ByteArray(4)
+                    raf.readFully(sizeBytes)
+                    val size = java.nio.ByteBuffer.wrap(sizeBytes)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .int.toLong() and 0xFFFFFFFFL
+                    val dataStart = pos + 8
+                    if (String(idBytes, Charsets.US_ASCII) == "data") {
+                        // data 长度写 0 = 占位未回填，但数据确实存在 → 能播，放行
+                        if (size == 0L) return true
+                        return dataStart + size <= total
+                    }
+                    pos = dataStart + size + (size and 1L)
+                }
+                // 走到文件尾也没见到 data 子块
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 缓存可用性的**统一入口**（12-23 起）：命中即用；结构性损坏则当场删掉，
+     * 让调用方走重新合成，而不是让它留在盘上反复「命中 → 播到才报错 → 跳一句」。
+     *
+     * 删除是安全的：`.wav` 正式缓存删掉只会多花一次合成，不会丢用户数据；
+     * 而留着它的代价是这段**每次都播不出来**（它已是「有效缓存」，永远优先命中）。
+     */
+    private fun isUsableCacheFile(file: File): Boolean {
+        if (!file.exists() || file.length() <= 0) return false
+        if (isPlayableAudioFile(file)) return true
+        val size = file.length()
+        val deleted = runCatching { file.delete() }.getOrDefault(false)
+        AppLog.put(
+            "TTS缓存结构损坏（RIFF/WAVE 头不完整或 data 长度超出文件），" +
+                "${if (deleted) "已删除、本段重新合成" else "删除失败，仍会尝试重合成"}: " +
+                "${file.name} ${size}B"
+        )
+        return false
     }
 
     /**
