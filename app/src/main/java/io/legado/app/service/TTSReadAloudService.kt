@@ -364,6 +364,26 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * utteranceId（`Legado<段号>`）不含章序，会把旧章的段 5 认成新章的段 5。
      */
     private val synthesisChapterOf = ConcurrentHashMap<String, Int>()
+
+    /**
+     * 12-23：从 utteranceId 里取段号（只给 [inFlightForNow] 判重入用）。
+     *
+     * 两套 id 形态都要认：
+     *  · 本段直接合成 `Legado<seg>`，超时重试 `Legado<seg>_retry<n>`
+     *  · 跨章预取 `PRELOAD_Legado_<ts>_<offset>_<seg>`，重试同样带 `_retry<n>`
+     * 取不出来返回 -1。
+     *
+     * 为什么非加不可：088 的 inFlightForNow 只认 `Legado<seg>` 前缀，可 12-23 真机
+     * 日志里被 play() 掐掉的在途笔恰恰是预取形态——`PRELOAD_Legado_1798014274610_1_52`
+     * （16:24:50 play → 51.5 onError -3 → 53.8 同段重提，一轮 5s，段 52 连做三次），
+     * 判据恒不成立 ⇒ 「在途正是本段就不掐」这条等于没生效。
+     */
+    private fun segmentOfUtteranceId(id: String): Int {
+        val core = id.substringBefore("_retry")
+        return core.substringAfterLast('_').toIntOrNull()
+            ?: core.removePrefix(AppConst.APP_TAG).toIntOrNull()
+            ?: -1
+    }
     /**
      * 12-22（复核 rev-uyue-play 补）：在途请求 → 它属于哪本书。
      * 只有章序挡不住「换书」：两本书的章序都可能从 0 起，判据会把旧书那笔
@@ -1830,13 +1850,14 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 靠 utteranceId（`Legado<段号>`，重试为 `..._retry<n>`）认段号，
         // 再靠 synthesisChapterOf 认章序：单看段号会把上一章的段 5 认成新章的段 5，
         // 那种残留请求该掐（否则引擎被占着，新章首段要干等好几秒）。
-        val nowUttId = "${AppConst.APP_TAG}$nowSpeak"
         val nowChapter = ReadBook.durChapterIndex
         val nowBook = ReadBook.book?.bookUrl ?: ""
-        val inFlightForNow = synthesisCompleters.keys.any { k ->
-            (k == nowUttId || k.startsWith("${nowUttId}_retry")) &&
+        // 12-23：段号不再用 `Legado<seg>` 前缀硬匹配——在途笔常是预取形态
+        //（PRELOAD_Legado_<ts>_<offset>_<seg>），硬匹配永远不为真，判据形同虚设。
+        val inFlightForNow = nowBook.isNotEmpty() && synthesisCompleters.keys.any { k ->
+            segmentOfUtteranceId(k) == nowSpeak &&
                 (synthesisChapterOf[k] ?: -1) == nowChapter &&
-                nowBook.isNotEmpty() && (synthesisBookOf[k] ?: "") == nowBook
+                (synthesisBookOf[k] ?: "") == nowBook
         }
         val sameSegRestart = ((nowSpeak == lastPlaySegIndex) || inFlightForNow) &&
             synthesisTask?.isActive == true
