@@ -125,6 +125,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private const val SALVAGE_QUIET_MS = 800L
 
         /**
+         * 12-23：等待引擎回调期间，每隔多久回看一眼磁盘上那笔临时文件（毫秒）。
+         *
+         * 为什么要有这个回看：真机 20:18 第148章第13段，UTTS 侧日志明确打出
+         * `synthesize done`（12 秒音频、写了 segmap），**音频早就落盘了**，
+         * 可 U阅 侧只收到 onStart、永远没等到 onDone ⇒ 一直干等到
+         * `sysTtsSynthesizeTimeout`（120 秒）判失败 ⇒ 用户听到 62 秒空白 + 跳句。
+         * 也就是说这次卡顿既不是引擎慢、也不是引擎失败，纯粹是**跨进程回调丢了**。
+         *
+         * 回调会丢，磁盘却不会骗人。所以等待时定期瞄一眼临时文件：
+         * 若它已「写好且不再增长」（判据见 [isSalvageableAudio]），就当成品收下，
+         * 不再陪一个不会来的回调干耗。取 400ms 是因为音频写入本身是连续的，
+         * 400ms 内的二次采样足够看出「已停笔」，又不会给播放链添明显延迟。
+         */
+        private const val CALLBACK_MISSING_POLL_MS = 400L
+
+        /**
          * 11-16：播放请求的「首回调看门狗」（毫秒）。
          *
          * 引擎提交返回 SUCCESS 却连 onStart 都不回调时，旧逻辑要等满
@@ -303,6 +319,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
 
     /** 11-16：首回调看门狗超时的内部信号（不走 Exception 抛给上层，仅用于跳出等待）。 */
     private class SynthesisFirstCallbackTimeout : Exception("first callback timeout")
+
+    /**
+     * 12-23：等回调的窗口正常走完（既没回调、也没等到可收的磁盘成品）的内部信号。
+     *
+     * 为什么要新建一个类而不是直接抛 [kotlinx.coroutines.TimeoutCancellationException]：
+     * 后者的构造函数是 `internal`，跨模块 throw 不了，写了会直接编译失败。
+     * 这个类只用于在本文件内跳到既有的超时处置分支（清引擎/抢救/重试），
+     * 与首回调看门狗那条信号同一套做法。
+     */
+    private class SynthesisTotalTimeout : Exception("synthesis total timeout")
     private var playErrorNo = 0
     // 11-13：framework 双 onError 重载去重（见 onError 内注释）
     private val handledErrorCallbacks = java.util.Collections.synchronizedSet(HashSet<String>())
@@ -1542,6 +1568,34 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     " text=${text.take(20)}"
             )
 
+            // 12-23：超时处置只写**这一份**，两条超时路径共用。
+            //
+            // 为什么抽出来：等待窗口现在有两个出口——协程 withTimeoutOrNull 自己到点
+            //（抛 TimeoutCancellationException），以及窗口内判定「回调没来」主动抛
+            // SynthesisTotalTimeout。两者语义完全相同（都是「等够了、引擎没回话」），
+            // 若各写一份 body，将来改一处忘一处，就会变成同一件事两套口径
+            //（用户最恨的那种「日志说一套、代码做一套」）。
+            //
+            // 处置顺序：先按严格口径抢救临时文件（引擎可能早已写完、只是 onDone 丢了，
+            // 12-23 20:18 那笔就是），救不回来才清引擎等重试。
+            fun synthesizeTimeoutFallback(): File? {
+                synthesisCompleters.remove(currentUtteranceId)
+                synthesisTargetFiles.remove(currentUtteranceId)
+                synthesisChapterOf.remove(currentUtteranceId)
+                synthesisBookOf.remove(currentUtteranceId)
+                // 12-23：超时抢救也走严格口径——半截 wav 一旦拿去播放就是
+                // 「卡 62 秒再跳一句」，宁可判失败重合成。
+                if (tempFile.exists() && isPlayableAudioFile(tempFile)) {
+                    return tempFile
+                }
+                clearTTS()
+                AppLog.put(
+                    "TTS合成超时，引擎无响应，已清除实例待重试: $currentUtteranceId" +
+                        "（提交时 result 见上一条「TTS已受理」；到此刻仍无 onDone/onError）"
+                )
+                return null
+            }
+
             val synthesizedFile = if (result == TextToSpeech.SUCCESS) {
                 try {
                     // 11-16：先等「首回调」——引擎若根本没接手，没必要陪它等满 120 秒。
@@ -1564,27 +1618,73 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         )
                         throw SynthesisFirstCallbackTimeout()
                     }
-                    withTimeout(AppConfig.sysTtsSynthesizeTimeout * 1000L) { completer.await() }
-                } catch (_: SynthesisFirstCallbackTimeout) {
-                    null
-                } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
-                    // 超时：引擎可能已死，清除实例以便重试时重新初始化
-                    synthesisCompleters.remove(currentUtteranceId)
-                    synthesisTargetFiles.remove(currentUtteranceId)
-                    synthesisChapterOf.remove(currentUtteranceId)
-                    synthesisBookOf.remove(currentUtteranceId)
-                    // 12-23：超时抢救也走严格口径——半截 wav 一旦拿去播放就是
-                    // 「卡 62 秒再跳一句」，宁可判失败重合成。
-                    if (tempFile.exists() && isPlayableAudioFile(tempFile)) {
-                        tempFile
-                    } else {
-                        clearTTS()
-                        AppLog.put(
-                            "TTS合成超时，引擎无响应，已清除实例待重试: $currentUtteranceId" +
-                                "（提交时 result 见上一条「TTS已受理」；到此刻仍无 onDone/onError）"
-                        )
+                    // 12-23：等待期间**同时盯着磁盘**，不再只听回调。
+                    //
+                    // 真机 20:18 第148章第13段的病根就在这里：UTTS 日志明确打出
+                    // `synthesize done`、音频 131661 字节全部落盘、segmap 也写了，
+                    // 但跨进程的 onDone 丢了 —— U阅 侧只见到 onStart，之后一片空白，
+                    // 直到 120 秒总超时才判失败（用户听感：念到那句前突然没声，
+                    // 62 秒后跳到下一句，那句永久缺失）。
+                    //
+                    // 回调可能丢，磁盘不会骗人。所以这里改成「哪个先到听哪个」：
+                    //   · completer 完成（正常回调）→ 立刻返回，行为与旧代码一致；
+                    //   · 临时文件已写好且不再增长（[isSalvageableAudio] 全部闸门，
+                    //     含「静默 800ms」「结构完整」「非静音占位」）→ 当成品收下。
+                    //
+                    // 判据很严，宁可继续等也不误收半截文件：假阳性的代价是
+                    // 「半截音频被当成品」→ 念到一半断掉，比多等几秒糟得多
+                    //（12-08 那条「半截音频比没有更糟」的老教训）。
+                    // 收编仍走下面统一的 isPlayableAudioFile 转正闸，坏文件逃不掉。
+                    val outcome: File? = withTimeoutOrNull(
+                        AppConfig.sysTtsSynthesizeTimeout * 1000L
+                    ) {
+                        while (true) {
+                            if (completer.isCompleted) {
+                                // 正常回调已到：沿用旧的 await 语义，不改变任何既有行为
+                                return@withTimeoutOrNull completer.await()
+                            }
+                            // 回调还没来，先看看引擎是不是其实早就写完了。
+                            // ⚠️ 两级判据，顺序不能反：先做**便宜**的闸门（体积/静默/结构），
+                            // 全过了才做**贵**的 isSalvageableAudio（内含
+                            // MediaMetadataRetriever，每 400ms 一次会给 IO 添抖动）。
+                            // 绝大多数轮次会停在第一级，代价只有两次 stat。
+                            if (isCallbackMissingCandidate(tempFile) && isSalvageableAudio(tempFile)) {
+                                AppLog.put(
+                                    "TTS回调丢失但音频已落盘，直接收下（不再空等超时）: " +
+                                        "$currentUtteranceId ${tempFile.length()}B"
+                                )
+                                // 摘掉登记表，避免迟到的回调再去 complete 一笔已交付的合成
+                                synthesisCompleters.remove(currentUtteranceId)
+                                synthesisTargetFiles.remove(currentUtteranceId)
+                                synthesisChapterOf.remove(currentUtteranceId)
+                                synthesisBookOf.remove(currentUtteranceId)
+                                return@withTimeoutOrNull tempFile
+                            }
+                            delay(CALLBACK_MISSING_POLL_MS)
+                        }
+                        @Suppress("UNREACHABLE_CODE")
                         null
                     }
+                    // 窗口结束却「没完成」= 超时；完成但值为 null = 引擎明确报错。
+                    // 两者处置不同（超时要清引擎重试、报错走原有的 null 分支），必须分开。
+                    //
+                    // ⚠️ 超时这里**不能自己 new 一个 TimeoutCancellationException 抛**：
+                    // 它的构造函数是 internal，跨模块用不了（会直接编译失败）。
+                    // 故抛本文件内的 [SynthesisTotalTimeout]，由下面的 catch 接住，
+                    // 复用既有的超时处置（抢救半成品 / 清引擎重试），逻辑一行不用改。
+                    if (outcome == null && !completer.isCompleted) {
+                        throw SynthesisTotalTimeout()
+                    }
+                    outcome
+                } catch (_: SynthesisFirstCallbackTimeout) {
+                    null
+                } catch (_: SynthesisTotalTimeout) {
+                    // 12-23：窗口内判定「回调没来」——与下面 TimeoutCancellationException
+                    // 同一套处置，共用 synthesizeTimeoutFallback()，不许各写一份。
+                    synthesizeTimeoutFallback()
+                } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+                    // 超时：引擎可能已死，清除实例以便重试时重新初始化
+                    synthesizeTimeoutFallback()
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     // 真正的协程取消（用户暂停/停止）
                     synthesisCompleters.remove(currentUtteranceId)
@@ -4094,6 +4194,28 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 抢救时若把它扶正成缓存，这一段以后每次都播静音、日志却显示成功（用户查不出来）。
         if (isSilentPlaceholder(file)) return false
         return isVerifiedAudioFile(file)
+    }
+
+    /**
+     * 12-23：[isSalvageableAudio] 的**便宜前置闸**（轮询期间每 400ms 调一次）。
+     *
+     * 与 [isSalvageableAudio] 的关系：这里是「能不能进入严格验证」的快速筛选，
+     * 只读两次文件属性 + 一次文件头，不启动 MediaMetadataRetriever。
+     * 通过之后再交给 [isSalvageableAudio] 做完整判定——真收不收仍由那边说了算，
+     * 这个函数**不会**单独放行任何文件。
+     *
+     * 三级（全部只看文件系统，不看内容语义）：
+     *   ① 存在且体积 > [MIN_SALVAGE_AUDIO_BYTES]；
+     *   ② 已静默 [SALVAGE_QUIET_MS]（引擎还在写时 mtime 是「刚刚」，这一闸挡的是半截）；
+     *   ③ wav 结构自洽（[isWavStructurallyIntact]：头里声明的 data 长度不能超出实际体积）。
+     * 第 ③ 条放在这里是因为它只读几百字节，比 Retriever 便宜两个数量级，
+     * 而它恰恰能挡掉 12-23 那个「data 声明大于实际」的坏文件。
+     */
+    private fun isCallbackMissingCandidate(file: File): Boolean {
+        if (!file.isFile) return false
+        if (file.length() <= MIN_SALVAGE_AUDIO_BYTES) return false
+        if (System.currentTimeMillis() - file.lastModified() < SALVAGE_QUIET_MS) return false
+        return isWavStructurallyIntact(file)
     }
 
     /**
