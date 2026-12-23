@@ -1452,9 +1452,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             val currentUtteranceId = if (attempt == 0) utteranceId else "${utteranceId}_retry$attempt"
             val tempFile = File(ttsFolderPath, "${cacheFile.name}.${currentUtteranceId}.tmp")
 
-            if (cacheFile.exists() && !isUsableCacheFile(cacheFile)) {
-                cacheFile.delete()
-            }
+            // 已存在但结构损坏的正式缓存当场删掉（isUsableCacheFile 内部负责删除与记账），
+            // 这样下面的 .tmp 收编和重新合成不会被一笔坏缓存挡住。
+            if (cacheFile.exists()) isUsableCacheFile(cacheFile)
             // 11-14 修「跳段白花 API」（用户实测：跳段 1:1 掐在途合成，UTTS 侧
             // 同一句请求两次、第一次「已取消」）：
             // 被 stop() 掐掉的那笔，音频常常**已经写完**，只是没走到下面的
@@ -1465,9 +1465,12 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 改法：删之前先认领——同 cacheFile 名下若有**有效音频**的 .tmp，
             // 直接收编成正式缓存，省掉一次完整 API 请求；
             // 无效/半截的照旧删掉重来（不赌，只认 isValidAudioFile 的判定）。
-            // 收编用**严格**校验（isVerifiedAudioFile）：半截 .tmp 若被宽松放过，
-            // 会变成"看起来有效的正式缓存"，之后每次命中都让 ExoPlayer 报
-            // UnrecognizedInputFormatException（真机 11-14 20:55:20 实证）。
+            // 收编用**严格**校验（isVerifiedAudioFile + isWavStructurallyIntact）：
+            // 半截 .tmp 若被宽松放过，会变成"看起来有效的正式缓存"，之后每次命中都让
+            // ExoPlayer 报 UnrecognizedInputFormatException（11-14 20:55 实证；
+            // 12-23 20:18 第148章第13段是同一病根的第二次实锤）。
+            // 12-23：isVerifiedAudioFile 内部已并入 wav 结构自洽检查（见该函数注释），
+            // 这里不用再单独核一遍。
             val reusableTmp = FileUtils.listDirsAndFiles(ttsFolderPath)?.firstOrNull {
                 it.isFile && it.name.startsWith(cacheFile.name) && it.name.endsWith(".tmp") &&
                     isVerifiedAudioFile(it)
@@ -1627,19 +1630,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // [isValidAudioFile]，真机 20:18:16 那一笔半截 wav 就是这样被 rename 成
             // 正式缓存的：宽校验放行 → 之后每次命中都播不出来 → ExoPlayer 卡 62 秒 → 跳句。
             // 这里判坏只删临时文件、按失败重提，不会污染缓存（口径同 11-14 收编那处）。
-            val synthesizedOk = synthesizedFile != null && isPlayableAudioFile(synthesizedFile)
-            if (synthesizedOk) {
+            val playableFile = synthesizedFile?.takeIf { isPlayableAudioFile(it) }
+            if (playableFile != null) {
                 // 12-10 晚：真拿到有效音频 ⇒ 连续静默跳过计数清零（熔断只认「一路上都没声」）
                 silentSkipStreak = 0
-            } else if (synthesizedFile != null && synthesizedFile.exists()) {
-                AppLog.put(
-                    "TTS成品结构不完整（wav 头声明与实际大小不符），丢弃重合成: " +
-                        "${synthesizedFile.name} ${synthesizedFile.length()}B" +
-                        "（第 ${index + 1} 段）"
-                )
-            }
-            return if (synthesizedOk) {
-                if (synthesizedFile.renameTo(cacheFile)) {
+                return if (playableFile.renameTo(cacheFile)) {
                     // 12-06：落盘那一刻的 (章序, 段号) 才权威——事后再按段表重算
                     // 一遍 index 正是旧口径会漂移的根源。
                     markSegmentPrepared(synthChapterIdx ?: ReadBook.durChapterIndex, index)
@@ -1652,13 +1647,19 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     )
                     cacheFile
                 } else {
-                    synthesizedFile.delete()
+                    playableFile.delete()
                     null
                 }
-            } else {
-                synthesizedFile?.delete()
-                null
             }
+            if (synthesizedFile != null && synthesizedFile.exists()) {
+                AppLog.put(
+                    "TTS成品结构不完整（wav 头声明与实际大小不符），丢弃重合成: " +
+                        "${synthesizedFile.name} ${synthesizedFile.length()}B" +
+                        "（第 ${index + 1} 段，${text.take(20)}）"
+                )
+                synthesizedFile.delete()
+            }
+            return null
         }
 
         // 12-08（用户定案）：外置引擎**只提交一次**。
@@ -3994,7 +3995,11 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     private fun isPlayableAudioFile(file: File): Boolean {
         if (!file.exists() || file.length() <= 44) return false
         if (!isValidAudioFile(file)) return false
-        if (!file.name.endsWith(".wav", ignoreCase = true)) return true
+        // ⚠️ 别按扩展名决定要不要核结构：合成中的临时文件叫
+        // `xxx.wav.<utteranceId>.tmp`，扩展名是 .tmp 而不是 .wav，
+        // 按名字放行会让**刚合成出来的那笔**完全绕过结构检查——而它正是
+        // 12-23 半截 wav 的唯一来源。这里一律核，让文件头自己说话
+        //（不是 RIFF/WAVE 头的在 [isWavStructurallyIntact] 里直接放行）。
         return isWavStructurallyIntact(file)
     }
 
@@ -4023,6 +4028,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     if (String(idBytes, Charsets.US_ASCII) == "data") {
                         // data 长度写 0 = 占位未回填，但数据确实存在 → 能播，放行
                         if (size == 0L) return true
+                        // 流式写入常把长度先写成 0xFFFFFFFF 之类，播放器按「读到文件尾」处理，
+                        // 这种也放行，别把好文件误判成坏文件反复重合成
+                        if (size >= 0xFFFFFF00L) return true
                         return dataStart + size <= total
                     }
                     pos = dataStart + size + (size and 1L)
@@ -4114,7 +4122,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
             )?.toLongOrNull()
             retriever.release()
-            duration != null && duration > 0
+            // 12-23：严格口径再并上 wav 结构自洽。Retriever 对「头里 data 长度大于
+            // 实际文件」的半截文件有时仍能读出正时长，光靠时长挡不住这一类
+            //（12-23 20:18:16 那笔 484142B 就是这种）。非 .wav / 非 RIFF 头一律放行。
+            duration != null && duration > 0 && isWavStructurallyIntact(file)
         } catch (e: Exception) {
             false
         }
