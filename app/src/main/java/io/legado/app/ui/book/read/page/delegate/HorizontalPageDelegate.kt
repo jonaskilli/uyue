@@ -119,10 +119,10 @@ abstract class HorizontalPageDelegate(readView: ReadView) : PageDelegate(readVie
         if (!scroller.isFinished) {
             readView.isAbortAnim = true
             scroller.abortAnimation()
-            if (!isCancel) {
-                readView.fillPage(mDirection)
-                readView.invalidate()
-            }
+            // 12-23：被打断的翻页作废，不提交（原来这里会 fillPage，把被中断的那一翻
+            // 先落账；紧接着的新手势/点击又提交一次，净翻 2 页——覆盖翻页左右滑时
+            // 在动画未走完前再滑就会中招）。只重绘回当前页，语义与滚动模式一致。
+            readView.invalidate()
         } else {
             readView.isAbortAnim = false
         }

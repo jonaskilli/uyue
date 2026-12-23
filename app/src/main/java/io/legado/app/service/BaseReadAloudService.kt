@@ -1157,8 +1157,11 @@ abstract class BaseReadAloudService : BaseService(),
         mainHandler.postDelayed(Runnable { action() }, stopFadeWaitMs)
     }
 
-    /** 淡出等待时长：一个混音周期（普通混音缓冲 20~24ms）+ 一点调度余量 */
-    private val stopFadeWaitMs = 50L
+    /**
+     * 淡出等待时长：一个混音周期（普通混音缓冲 20~24ms）+ 少量调度余量。
+     * 12-23：用户嫌 50ms 跳段响应慢，压到 25ms；仍覆盖一个混音周期，避免硬切爆音。
+     */
+    private val stopFadeWaitMs = 25L
 
     private var outputVolumeFaded = false
 
@@ -3324,7 +3327,7 @@ abstract class BaseReadAloudService : BaseService(),
         // 12-18：**暂停时把输出音量还回去**。淡出只为「马上要 stop」准备，暂停并不 stop；
         // 若此刻还停在 0 音量，子类 resume 的 STATE_READY 快速分支直接 exoPlayer.play()、
         // 不经 play() 也就没有复位点 ⇒ 恢复后整条链静音（字幕照走）。
-        // 真实窗口：按「下一段」→ 淡出 → stopFadeWaitMs(50ms) 内按暂停 → 恢复。
+        // 真实窗口：按「下一段」→ 淡出 → stopFadeWaitMs(25ms) 内按暂停 → 恢复。
         restorePlayerOutputVolumeIfFaded()
         // 12-18 复核二轮：这里**不能**无条件开门。
         // 暂停前已经发出、落点还在 IO 里算的那条请求，若在暂停瞬间把门打开，
