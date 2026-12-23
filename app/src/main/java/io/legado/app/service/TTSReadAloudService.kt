@@ -102,6 +102,28 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         private const val PRELOAD_STALE_WAIT_MS = 300L
         private const val PRELOAD_STALE_MAX_WAIT_MS = 1800L
 
+        /** 12-23：跨章备货的 utteranceId 前缀（与预载提交处拼接同源）。 */
+        private const val PRELOAD_UTTERANCE_PREFIX = "PRELOAD_"
+
+        /**
+         * 12-23：`onError(-3)` 到达时，临时音频「算不算成品」的最低字节数。
+         *
+         * 44 字节只是 WAV 头，连 100ms 静音占位都比它大；取 1 KiB 是保守下限，
+         * 真正能不能播仍由 [isValidAudioFile] 判定。本值只用来挡「空壳/半截文件」。
+         */
+        private const val MIN_SALVAGE_AUDIO_BYTES = 1024L
+
+        /**
+         * 12-23：抢救临时音频时要求的「写入已静止」时长（毫秒）。
+         *
+         * 引擎是边解码边把 PCM 写进 fd 的，若 stop() 砍在**写的中途**，临时文件会是
+         * 半截音频——虽然能被 MediaMetadataRetriever 读出时长，但念到一半就断，
+         * 比没声音更糟（12-08 那条「半截音频比没有更糟」的老教训）。
+         * 故只收「文件最后修改时间比这条 -3 至少早 800ms」的成品：那说明写已经收工，
+         * 迟到的是取消通知而不是写入被打断。真机两笔实测该间隔是 3.4s / 12s。
+         */
+        private const val SALVAGE_QUIET_MS = 800L
+
         /**
          * 11-16：播放请求的「首回调看门狗」（毫秒）。
          *
@@ -1074,12 +1096,31 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 handledErrorCallbacks.add(utteranceId)
                 startedCallbacks.remove(utteranceId)
             }
-            synthesisTargetFiles.remove(utteranceId)
+            val target = synthesisTargetFiles.remove(utteranceId)
             synthesisChapterOf.remove(utteranceId)
             synthesisBookOf.remove(utteranceId)
-            synthesisChapterOf.remove(utteranceId)
             val completer = synthesisCompleters.remove(utteranceId)
-            completer?.complete(null)
+            // 12-23：**-3 不等于「没合成出来」。** 真机 16:56:48.405 引擎已经把这一段
+            // 写成 40653 字节音频，3.4 秒后播放端自己发 stop() 才补来一条 -3
+            //（UTTS 侧是「破窗」：新请求一到就给上一笔回 error(-3)+done，见
+            //  SystemTtsService.kt:741）。旧写法一律 complete(null) ⇒ 成品被当失败扔掉
+            // → 重提 → 再被掐 → 日志页那张卡永远停在「请求中」，用户反复点播放键、
+            // 清空音频、换章都救不回来（只有重启让这条链从头走一遍才成功）。
+            //
+            // 现在：临时文件已经是能播的音频就直接当成功交付，调用方会走「落缓存」分支，
+            // 那一段立刻从「请求中」变成已备；真的没写出音频时才按失败重提。
+            val nowMs = System.currentTimeMillis()
+            val salvaged = target?.takeIf { f ->
+                f.isFile && f.length() > MIN_SALVAGE_AUDIO_BYTES &&
+                    nowMs - f.lastModified() >= SALVAGE_QUIET_MS &&
+                    isValidAudioFile(f)
+            }
+            if (salvaged != null) {
+                AppLog.putDebug("TTS回调 onError 但音频已落盘，按成功收: $utteranceId")
+                completer?.complete(salvaged)
+            } else {
+                completer?.complete(null)
+            }
         }
 
         @Deprecated("Deprecated in Java")
@@ -1091,12 +1132,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 return
             }
             startedCallbacks.remove(s)
-            synthesisTargetFiles.remove(s)
+            val target = synthesisTargetFiles.remove(s)
             synthesisChapterOf.remove(s)
             synthesisBookOf.remove(s)
             synthesisChapterOf.remove(s)
             val completer = synthesisCompleters.remove(s)
-            completer?.complete(null)
+            // 12-23：与上面新签名同一口径——音频已落盘就按成功收（见那段注释）。
+            val nowMs = System.currentTimeMillis()
+            val salvaged = target?.takeIf { f ->
+                f.isFile && f.length() > MIN_SALVAGE_AUDIO_BYTES &&
+                    nowMs - f.lastModified() >= SALVAGE_QUIET_MS &&
+                    isValidAudioFile(f)
+            }
+            if (salvaged != null) {
+                AppLog.putDebug("TTS回调 onError(旧签名) 但音频已落盘，按成功收: $s")
+                completer?.complete(salvaged)
+            } else {
+                completer?.complete(null)
+            }
         }
     }
 
@@ -1938,7 +1991,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         // 12-05（翻页收窄）：sameSegRestart 且引擎通道还活着 ⇒ 在途那笔是马上要播的，
         // 掐掉纯浪费。abortInFlight=false 时跳过 abortGeneration++ 与 textToSpeech.stop()，
         // 让在途合成继续跑完落缓存。lastActionWasStop 已在上面无条件置 false（语义见上方注释）。
-        val abortInFlight = !(sameSegRestart && engineAlive)
+        // 12-23：在途的**只有跨章备货**（PRELOAD_*）时，也不必掐。
+        // 这些请求不是当前要播的那一段，掐掉救不了播放，只会把已经合好的那一笔扔掉、
+        // 再从同一段重来——真机 16:55–17:02 第 36 段卡「请求中」二十多分钟就是这么循环
+        // 出来的：引擎侧每笔 0.6~3 秒就合好了，而它每 7~18 秒被一次 play 打回。
+        val inFlightOnlyPreload = synthesisCompleters.keys.isNotEmpty() &&
+            synthesisCompleters.keys.all { it.startsWith(PRELOAD_UTTERANCE_PREFIX) }
+        val abortInFlight = !(sameSegRestart && engineAlive) && !inFlightOnlyPreload
         if (!skipRedundantStop && abortInFlight) {
             abortGeneration++
             textToSpeech?.runCatching { stop() }
@@ -3370,7 +3429,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 又有残留风险，故只保留「在途」这一条。
                 if (inFlightSyntheses.containsKey(cacheFile.absolutePath)) continue
 
-                val utteranceId = "PRELOAD_${AppConst.APP_TAG}_${System.currentTimeMillis()}_${offset}_$i"
+                val utteranceId =
+                    "$PRELOAD_UTTERANCE_PREFIX${AppConst.APP_TAG}_${System.currentTimeMillis()}_${offset}_$i"
                 // 11-14：预加载跨章，显式报自己的章序/总段数——不传的话
                 // 上报会退回播放章的值，进度行「第六章 3/25」会张冠李戴。
                 synthesizeText(
