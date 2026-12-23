@@ -1164,9 +1164,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      * 还会跟新的播放请求抢 UTTS 那条串行队列（越点越卡）。
      *
      * 三条判据（都要满足）：
-     *   ① 用户没彻底停朗读（`isRun`；`pause()` 刻意保留 `isRun=true`，备货照跑）；
-     *   ② 还是同一本书；
-     *   ③ 章没被离开：当前章要求段号没被播放位置越过（`index >= nowSpeak`），
+     *   ① 服务还活着（`isRun`）：`onDestroy` 才置 false；
+     *   ② 用户没停播、也没暂停（`!pause`）：`pause` 在 `pauseReadAloud()`/`onDestroy` 置 true，
+     *      在 `play()`/恢复时置 false。**暂停就不再补做**——用户可能已经走开，
+     *      补做只是白烧引擎（12-17「暂停时备货照跑」说的是跨章预取，不是把失败段重做）；
+     *   ③ 刚刚那次 stop 之后还没有新的 play() 接手（`!lastActionWasStop`）：
+     *      用户点停止/上一段/下一段时 `playStop()` 会先置它 true 再 `stop()`，
+     *      这个窗口里补做是最没意义的（正是「我停了你还补」）；
+     *   ④ 还是同一本书；
+     *   ⑤ 章没被离开：当前章要求段号没被播放位置越过（`index >= nowSpeak`），
      *      跨章备货要求目标章仍在预下载窗口 [cur+1, cur+audioPreDownloadNum] 内。
      *
      * ⚠️ 判据里**不要**用 `landedPlaySeq`／`isContentListStale`：前者同章重播也会换号，
@@ -1174,6 +1180,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      */
     private fun stillWorthSynthesizing(index: Int, chapterIdx: Int?, bookUrl: String): Boolean {
         if (!isRun) return false
+        if (pause) return false
+        // 用户刚点过停止/跳段、新的 play() 还没接手：这段活归下一个播放会话，别在这儿补
+        if (lastActionWasStop) return false
         if ((ReadBook.book?.bookUrl ?: "") != bookUrl) return false
         val cur = ReadBook.durChapterIndex
         // 调用方没报章序（历史调用点）时按当前章算——保守：宁可不重试，也不跨章乱补
