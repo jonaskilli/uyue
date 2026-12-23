@@ -1439,9 +1439,15 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 【诊断日志】提交结果（10-12 加，只记录不改逻辑）：
             // 用来回答「超时那一刻引擎到底收到请求没有」——SUCCESS 表示已交给引擎，
             // 之后若既无 onDone/onError 又超时，就是引擎侧没回调；ERROR 则是提交就失败。
+            //
+            // ⚠️ 12-23 改措辞（用户令「如果成功了才标成功，不能一开始就标成功」）：
+            // `synthesizeToFile` 的返回值只代表**引擎受理了这笔请求**，音频一个字节都还没有。
+            // 原来打成 `result=SUCCESS`，日志里看着像「已成功」，实际后面可能被 stop 掐掉、
+            // 也可能超时没回调 ⇒ 用户看到「标成功却没念，然后又在合成一遍」。
+            // 现在这行只叫「已受理」，**成功只认落盘那一行**（见下方「TTS完成：已落盘」）。
             AppLog.putDebug(
-                "TTS提交结果 id=$currentUtteranceId attempt=$attempt result=" +
-                    (if (result == TextToSpeech.SUCCESS) "SUCCESS" else "ERROR($result)") +
+                "TTS已受理（不代表合成完成）id=$currentUtteranceId attempt=$attempt " +
+                    (if (result == TextToSpeech.SUCCESS) "引擎已接手" else "提交被拒 ERROR($result)") +
                     " text=${text.take(20)}"
             )
 
@@ -1482,7 +1488,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                         clearTTS()
                         AppLog.put(
                             "TTS合成超时，引擎无响应，已清除实例待重试: $currentUtteranceId" +
-                                "（提交时 result 见上一条「TTS提交结果」；到此刻仍无 onDone/onError）"
+                                "（提交时 result 见上一条「TTS已受理」；到此刻仍无 onDone/onError）"
                         )
                         null
                     }
@@ -1536,6 +1542,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 12-06：落盘那一刻的 (章序, 段号) 才权威——事后再按段表重算
                     // 一遍 index 正是旧口径会漂移的根源。
                     markSegmentPrepared(synthChapterIdx ?: ReadBook.durChapterIndex, index)
+                    // 12-23：**唯一**的「成功」标志（用户令「如果成功了才标成功」）。
+                    // 到这一步音频才真正在磁盘上、长度有效、后面播放有东西可放；
+                    // 提交时那条「TTS已受理」只代表引擎接了单，不算成功。
+                    AppLog.putDebug(
+                        "TTS完成：已落盘 ${cacheFile.length() / 1024} KB" +
+                            "（第 ${index + 1} 段，${text.take(20)}）"
+                    )
                     cacheFile
                 } else {
                     synthesizedFile.delete()
