@@ -99,6 +99,24 @@ object ReadBook : CoroutineScope by MainScope() {
     private var lastSavedReSegment: Boolean? = null
 
     /**
+     * 12-23（合并落盘）：上一次成功写进 data.json 的那版「原文窗口」签名。
+     *
+     * 病：切章/起读的那一瞬间有三条路径都要写这份文件——`contentLoadFinish` 加载完成、
+     * `newReadAloud` 的 force 落盘、`saveRead` 之后的异步刷新；三者算出来的窗口常常
+     * **逐字相同**（同一本书、同一当前章、同一个 5 章窗口）。真机日志实测 12-23
+     * 16:30:50.550 / 51.233 / 51.808 连写三笔同一内容，各 250/683/575ms
+     *（读 5 章正文 → 20+ 条正则净化 → 写 /sdcard 走 FUSE）。
+     * 这笔开销压在换章关键路径上：当日 9 次切章 1.40~2.18s，其中约 1.0s 是重复落盘。
+     *
+     * 为什么用原文签名、而不是「名字+章号+时间窗」：章节补齐（实收 4/5 → 5/5）、
+     * 换源改写都只改正文、不改名字章号，签名能把它们分辨出来，不会吞掉该写的内容；
+     * 反之签名相同就说明窗口里每章正文逐字相同，净化与写盘不可能产出别的结果。
+     * 前一遍取正文只多花一次读盘（5 章 ≈ 20ms），却省掉 20+ 条正则与一次 FUSE 写。
+     * null = 没有可信记录（含被 [invalidateTtsTextJson] 作废、被别的写盘路径顶掉）。
+     */
+    private var lastDataJsonSig: String? = null
+
+    /**
      * 12-12：data.json 写入专用锁（复核建议）。
      * 为什么不用 @Synchronized（锁 ReadBook 单例）：
      * saveTtsTextJson 现在跑在 IO 上，持锁可达数秒（读 5 章正文 + 正则 + 写盘）；
@@ -1280,6 +1298,8 @@ object ReadBook : CoroutineScope by MainScope() {
         // ⚠️ 别再为了「happens-before」给热路径加阻塞锁——这里是纯标记，不是数据。
         lastSavedBookName = ""
         lastSavedChapterIndex = -1
+        // 12-23：合并落盘的签名也一起作废（正文被改写时签名本来就变，这里再保一道）
+        lastDataJsonSig = null
     }
 
     /**
@@ -1290,6 +1310,11 @@ object ReadBook : CoroutineScope by MainScope() {
      *   章节刚加载完成时后续章节常未下载，此时写入的内容不完整，
      *   但节流已被记录，导致后续章节补齐后也不会重写。
      *   开始朗读等需要确保数据完整的场景应传 true。
+     *   ⚠️ 12-23 起 force 不再等于"必写"：force 只是越过上面那道 key 节流，
+     *   往下还要过一道「原文窗口签名」——算出来的窗口与上次成功写入的逐字相同
+     *   就直接跳过（合并落盘，见 [lastDataJsonSig]），省掉重复的净化与写盘。
+     *   窗口内容真有变化（换章、章节补齐 4/5→5/5、换源、正文被 AI 改写）时
+     *   签名必然不同或已被 [invalidateTtsTextJson] 清空，仍会照旧重算重写。
      *
      * ⚠️ 12-12：本函数是「读章节 → 写文件 → 更新 lastSaved* 节流变量」的复合操作，
      * 而它的调用者本来就不止一个线程——改前就已有 ReadBook.executor 单线程
@@ -1342,6 +1367,9 @@ object ReadBook : CoroutineScope by MainScope() {
         val chapterIndex = durChapterIndex
         val fixQuote = book.getFixQuote()
         val reSegment = book.getReSegment()
+        // 12-23（合并落盘）：key 没变时，非 force 照旧直接跳过——老语义一个字不改。
+        // force 不再在这里一刀切放行，而是往下先比「原文窗口签名」（见 [lastDataJsonSig]）：
+        // 签名相同就不重算净化、不重写，省掉的正是压在换章关键路径上的那 0.3~0.7 秒。
         if (!force &&
             lastSavedBookName == bookName &&
             lastSavedChapterIndex == chapterIndex &&
@@ -1356,28 +1384,50 @@ object ReadBook : CoroutineScope by MainScope() {
             // 窗口若从当前章开始，章首就读不到上一章末尾的角色信息。
             val prevCount = if (durChapterIndex > 0) 1 else 0
             val fromIndex = durChapterIndex - prevCount
-            val sb = StringBuilder()
             val contentProcessor = ContentProcessor.get(book)
-            var chapterCount = 0
+            val dir = File(io.legado.app.help.EngineDataDir.baseDir())
+            val dataFile = File(dir, "data.json")
+            // ===== 第一遍：只取正文原文，先判定「这一版窗口是不是刚写过」=====
+            // 只比书名章号是不够的：章节补齐（实收 4/5 → 5/5）、换源重下都会只改正文
+            // 不改章号，那样会把该写的窗口吞掉；比原文签名就没有这个口子。
+            val raws = ArrayList<Pair<BookChapter, String>>(limit + prevCount)
+            val rawWindow = StringBuilder()
             for (i in 0 until limit + prevCount) {
                 val idx = fromIndex + i
                 if (idx < 0 || idx >= chapterSize) break
                 val ch = appDb.bookChapterDao.getChapter(book.bookUrl, idx) ?: break
                 val raw = BookHelp.getContent(book, ch)
-                if (!raw.isNullOrBlank()) {
-                    val clean = cleanContentForTts(book, ch, raw)
-                    if (clean.isNotBlank()) {
-                        if (sb.isNotEmpty()) sb.append("\n")
-                        // data.json 每章第一行统一放「替换后的标题」：脚本按这个标题定位
-                        // 章节，角色识别 json 也按它命名，阅读端还按它找缓存，
-                        // 三处必须是同一个名字（故统一走 AiCacheFileUtil.chapterCacheTitle）。
-                        val lines = clean.split("\n").toMutableList()
-                        lines[0] = AiCacheFileUtil.chapterCacheTitle(book, ch)
-                            .replace(Regex("[\r\n]"), "")
-                        sb.append(lines.joinToString("\n"))
-                        chapterCount++
-                    }
-                }
+                if (raw.isNullOrBlank()) continue
+                raws.add(ch to raw)
+                rawWindow.append(idx).append('\u0001').append(raw).append('\u0002')
+            }
+            // 正文尚未加载完成，跳过本次保存，下次还会重试
+            if (raws.isEmpty()) {
+                return@runCatching
+            }
+            val sig = "$bookName|$chapterIndex|$fixQuote|$reSegment|$rawWindow"
+            if (sig == lastDataJsonSig && dataFile.exists() && dataFile.length() > 0) {
+                AppLog.putDebug(
+                    "合并落盘跳过: data.json 窗口与上次逐字相同" +
+                        "（$bookName 第${chapterIndex}章，${raws.size}章），不重算净化、不重写"
+                )
+                return@runCatching
+            }
+            // ===== 第二遍：净化 + 落盘 =====
+            val sb = StringBuilder()
+            var chapterCount = 0
+            for ((ch, raw) in raws) {
+                val clean = cleanContentForTts(book, ch, raw)
+                if (clean.isBlank()) continue
+                if (sb.isNotEmpty()) sb.append("\n")
+                // data.json 每章第一行统一放「替换后的标题」：脚本按这个标题定位
+                // 章节，角色识别 json 也按它命名，阅读端还按它找缓存，
+                // 三处必须是同一个名字（故统一走 AiCacheFileUtil.chapterCacheTitle）。
+                val lines = clean.split("\n").toMutableList()
+                lines[0] = AiCacheFileUtil.chapterCacheTitle(book, ch)
+                    .replace(Regex("[\r\n]"), "")
+                sb.append(lines.joinToString("\n"))
+                chapterCount++
             }
             // 正文尚未加载完成，跳过本次保存，下次还会重试
             if (sb.isEmpty()) {
@@ -1386,10 +1436,9 @@ object ReadBook : CoroutineScope by MainScope() {
             val json = JSONObject()
             json.put("bookName", bookName)
             json.put("texts", sb.toString())
-            val dir = File(io.legado.app.help.EngineDataDir.baseDir())
             dir.mkdirs()
             val success = FileUtils.writeText(
-                File(dir, "data.json").absolutePath,
+                dataFile.absolutePath,
                 json.toString()
             )
             if (success) {
@@ -1397,6 +1446,8 @@ object ReadBook : CoroutineScope by MainScope() {
                 lastSavedChapterIndex = chapterIndex
                 lastSavedFixQuote = fixQuote
                 lastSavedReSegment = reSegment
+                // 12-23：记下这版窗口的原文签名，供「合并落盘」判定
+                lastDataJsonSig = sig
                 AppLog.putDebug(
                     "保存 TTS JSON 成功: $bookName 第${fromIndex}章起(当前${chapterIndex}), 实收${chapterCount}/${limit + prevCount}章"
                 )
@@ -1458,6 +1509,9 @@ object ReadBook : CoroutineScope by MainScope() {
             val dir = File(io.legado.app.help.EngineDataDir.baseDir())
             dir.mkdirs()
             FileUtils.writeText(File(dir, "data.json").absolutePath, json.toString())
+            // 12-23：本路径写的窗口与 [lastDataJsonSig] 记的那份不同源，把签名作废，
+            // 保证下一次 saveTtsTextJson(force=true) 真的重算重写。
+            lastDataJsonSig = null
             sb.toString()
         }.onFailure {
             AppLog.put("全书分析保存 data.json 出错\n$it", it)
