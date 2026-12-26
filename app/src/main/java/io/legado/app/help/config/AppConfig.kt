@@ -5,6 +5,7 @@ import android.os.Build
 import androidx.core.content.edit
 import io.legado.app.BuildConfig
 import io.legado.app.constant.AppConst
+import io.legado.app.constant.AppLog
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.HttpTTS
@@ -1241,29 +1242,42 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
      * 那条链路本来就要让音频跟着更新）。
      */
     fun notifyUtssClearSynthCache() {
-        // ① 直接删共享缓存目录（UTTS 11-15 晚已把 synth_cache 挪到
-        //    /storage/emulated/0/Download/chajian/uyue-utts/synth-cache，公共目录本 App 删得动）——
-        //    这是正路：删完下一次合成就是全新，不依赖对方进程活着/有没有监听。
-        runCatching { FileUtils.delete(UTSS_SYNTH_CACHE_DIR, false) }
-        // ② 顺手戳握手文件：旧版 UTTS（缓存仍在私有目录）收到后会自己整池清。
-        //    新版不再读它，留着不花成本，兼容回退版本。
+        val startedAt = System.currentTimeMillis()
+        // 12-26 改：**只发握手信号，不再跨 App 删共享 synth-cache 目录**。
+        // 12-26 起 UTTS 的分笔 .raw 已迁它自己的私有 cacheDir（/data f2fs），
+        // 本 App 删不到，也**不需要删**——旧共享目录只是 12-23~12-26 的历史遗留，
+        // UTTS 收到握手后会自己：清私有池 + 扫尾删遗留共享目录 + 清旧 segmap，
+        // 全在 UTTS 进程内做，毫秒级。这里若再去 /sdcard 删几千个文件只会白等几十秒
+        // （FUSE 删一个 4~9ms，用户 12-26 10:50 实报清空卡很久就是这条路）。
+        // 新 UTTS 未装时握手没人消费，缓存只多留旧音频，不影响正确性。
         runCatching {
             val dir = File(io.legado.app.help.EngineDataDir.baseDir())
             if (!dir.exists()) dir.mkdirs()
             File(dir, ".clear_synth_cache").writeText(System.currentTimeMillis().toString())
+        }.onSuccess {
+            AppLog.put("UTTS清空信号: 握手已写入，耗时 ${System.currentTimeMillis() - startedAt}ms")
+        }.onFailure {
+            AppLog.put("UTTS清空信号: 握手写入失败 ${it.localizedMessage}")
         }
     }
 
     /**
-     * 自动清理用：枚举 UTTS 共享预合成缓存目录下的文件；目录不存在返回 null。
+     * 自动清理用：枚举 UTTS **遗留共享** synth-cache 目录下的文件；目录不存在返回 null。
+     * 12-26 起 UTTS 的 .raw 已迁它自己的私有 cacheDir，本目录不再有新写入，
+     * 只剩 12-23~12-26 的历史文件——保留时间清理扫完这批即自然枯竭；
+     * UTTS 收到清空握手后也会整目录扫尾删除（双保险）。
      * 只做枚举、不做删除——删哪些由调用方按保留时间决定；
      * 整池清走 [notifyUtssClearSynthCache]，与本函数是两条路。
      */
     fun listUtssSynthCacheEntries(): Array<File>? =
-        runCatching { FileUtils.listDirsAndFiles(UTSS_SYNTH_CACHE_DIR) }.getOrNull()
+        runCatching { FileUtils.listDirsAndFiles(UTSS_LEGACY_SYNTH_CACHE_DIR) }.getOrNull()
 
-    /** 与 UTTS `SynthesizedAudioCache.SHARED_ROOT` 必须一致（跨 App 约定，改一处要改两处）。 */
-    private const val UTSS_SYNTH_CACHE_DIR = "/storage/emulated/0/Download/chajian/uyue-utts/synth-cache"
+    /** UTTS 遗留共享 synth-cache 旧落点（12-23~12-26；只扫尾不再有新写入）。 */
+    private const val UTSS_LEGACY_SYNTH_CACHE_DIR =
+        "/storage/emulated/0/Download/chajian/uyue-utts/synth-cache"
+
+    /** 遗留共享目录扫尾用（TTSReadAloudService 空壳清理；与上同源，仅放开可见性）。 */
+    val LEGACY_SYNTH_DIR_FOR_SWEEP: String get() = UTSS_LEGACY_SYNTH_CACHE_DIR
 
     /**
      * 清理全部临时缓存：

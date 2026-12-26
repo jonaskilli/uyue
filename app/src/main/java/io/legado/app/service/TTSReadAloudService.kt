@@ -3833,13 +3833,24 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
     private suspend fun cleanUtssSynthCache(keepTime: Long) {
         val startedAt = System.currentTimeMillis()
         val entries = AppConfig.listUtssSynthCacheEntries() ?: return
-        // 12-23：UTTS 恢复了「分笔原始音频缓存」（后缀 .raw），与旧成品缓存 .pcm 同目录。
-        // 两者键口径相同（文本+音色+参数，无章节概念），保留策略也该相同——这里一并纳入，
-        // 否则 .raw 只能靠 UTTS 自己的 256 MB 水位淘汰，用户设置的「保留时间」对它形同虚设。
+        // 12-23：UTTS 曾把「分笔原始音频缓存」（后缀 .raw）与旧成品缓存 .pcm 同放共享目录。
+        // 12-26 起 UTTS 的 .raw 已迁它自己的私有 cacheDir，本目录不再有新写入，
+        // 只剩 12-23~12-26 的历史遗留——按保留时间扫尾，扫完自然枯竭；
+        // UTTS 收到清空握手后也会整目录删除（双保险）。
         val pcmFiles = entries.filter {
             it.isFile && (it.name.endsWith(".pcm") || it.name.endsWith(".raw"))
         }
-        if (pcmFiles.isEmpty()) return
+        if (pcmFiles.isEmpty()) {
+            // 扫尾完成：遗留共享目录只剩空壳时连壳删掉，不再留着一个死目录
+            runCatching {
+                val legacyRoot = File(AppConfig.LEGACY_SYNTH_DIR_FOR_SWEEP)
+                if (legacyRoot.isDirectory && legacyRoot.listFiles()?.isEmpty() == true) {
+                    legacyRoot.delete()
+                    AppLog.put("UTTS共享缓存清理: 遗留空目录已删除")
+                }
+            }
+            return
+        }
         var deleted = 0
         var failed = 0
         var stoppedByLimit = false
@@ -3868,7 +3879,7 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
         if (deleted == 0 && failed == 0 && !stoppedByLimit) return
         val tail = if (stoppedByLimit) "，已达单次限额或时间预算，剩余下次继续" else "，本轮扫描完毕"
         AppLog.put(
-            "UTTS共享缓存清理: 共 ${pcmFiles.size} 个 .pcm，" +
+            "UTTS共享缓存清理: 共 ${pcmFiles.size} 个（遗留 .pcm/.raw），" +
                     "本次删除 $deleted 个、失败 $failed 个，" +
                     "耗时 ${System.currentTimeMillis() - startedAt}ms$tail"
         )
