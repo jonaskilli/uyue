@@ -12,8 +12,9 @@ abstract class HorizontalPageDelegate(readView: ReadView) : PageDelegate(readVie
     protected var prevRecorder = CanvasRecorderFactory.create()
     protected var nextRecorder = CanvasRecorderFactory.create()
     private val slopSquare get() = readView.pageSlopSquare2
-    //本次翻页动画是否由点击/按键触发（相对拖拽手势）：连点翻页时用于决定打断时是否先落地
-    private var tapTurn = false
+    //本次翻页动画是否来自一次已完成的翻页手势（点击/按键或松手后的滑页）：
+    //快速连翻时被打断就先把这一翻落地，保证两下手势各翻一页
+    private var turnAnimPending = false
 
     override fun setDirection(direction: PageDirection) {
         super.setDirection(direction)
@@ -56,6 +57,8 @@ abstract class HorizontalPageDelegate(readView: ReadView) : PageDelegate(readVie
             }
 
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
+                // 松手后进入翻页回弹/收尾动画：标记为一次已完成的翻页手势
+                turnAnimPending = event.action == MotionEvent.ACTION_UP && !isCancel
                 onAnimStart(readView.defaultAnimationSpeed)
             }
         }
@@ -118,21 +121,24 @@ abstract class HorizontalPageDelegate(readView: ReadView) : PageDelegate(readVie
         // 中断前是否正处于交互中：拖拽时 scroller 是空闲的（isFinished=true），
         // 但 isRunning 仍为 true、屏幕上正画着被拖到一半的翻页帧。
         val animating = isRunning || !scroller.isFinished
-        // 连点翻页（12-27）：点击翻页的动画还在走，下一次点击的 ACTION_DOWN 就会
-        // 进来 abortAnim。点击是明确的翻页意图，打断前应先把这一翻落地，否则
-        // 第二下点击只是重开同一翻，净翻 1 页。拖拽手势动画仍按 12-23 作废不提交。
-        val commitTapTurn = tapTurn && !scroller.isFinished && !isCancel
-        tapTurn = false
+        // 快速连翻（12-27）：上一次点击或滑页已松手、动画还在走，新手势的
+        // ACTION_DOWN 就会进来 abortAnim。每次完整手势都应各翻一页，打断前先把
+        // 上一翻落地，否则快速连点/连滑只会重开同一翻、净翻 1 页。
+        // 仅「已完成的翻页手势」才落地；拖拽中的手势、回弹（isCancel）仍作废，
+        // 避免一次手势因被上下滑接管或多点触控而多翻。
+        val commitInterruptedTurn =
+            turnAnimPending && !scroller.isFinished && !isCancel
+        turnAnimPending = false
         isStarted = false
         isMoved = false
         isRunning = false
         if (!scroller.isFinished) {
             readView.isAbortAnim = true
             scroller.abortAnimation()
-            // 12-23：被打断的翻页作废，不提交（原来这里会 fillPage，把被中断的那一翻
-            // 先落账；紧接着的新手势/点击又提交一次，净翻 2 页——覆盖翻页左右滑时
-            // 在动画未走完前再滑就会中招）。只重绘回当前页，语义与滚动模式一致。
-            if (commitTapTurn) {
+            // 12-23：拖拽/回弹被打断的翻页作废，不提交（避免一次手势被接管或一个
+            // 手势多提交）。12-27：已松手或点击完成的翻页动画被新手势打断时，
+            // 先把这一翻落地，保证快速连点/连滑两下各翻一页、不吞翻页。
+            if (commitInterruptedTurn) {
                 readView.fillPage(mDirection)
             }
             readView.invalidate()
@@ -156,7 +162,7 @@ abstract class HorizontalPageDelegate(readView: ReadView) : PageDelegate(readVie
             else -> 1f
         }
         readView.setStartPoint(viewWidth.toFloat() * 0.9f, y, false)
-        tapTurn = true
+        turnAnimPending = true
         onAnimStart(animationSpeed)
     }
 
@@ -165,7 +171,7 @@ abstract class HorizontalPageDelegate(readView: ReadView) : PageDelegate(readVie
         if (!hasPrev()) return
         setDirection(PageDirection.PREV)
         readView.setStartPoint(0f, viewHeight.toFloat(), false)
-        tapTurn = true
+        turnAnimPending = true
         onAnimStart(animationSpeed)
     }
 
