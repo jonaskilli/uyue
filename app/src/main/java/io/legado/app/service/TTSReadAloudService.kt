@@ -2794,6 +2794,16 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 // 记录旧段落索引，用于计算跳过的字数触发 AI 生图切换
                 val oldIndex = nowSpeak
                 syncToParagraph(mediaIndex)
+                // ===== 12-27（用户实报「日志页高亮有些段落后 ~1s，阅读页没事」）=====
+                // 段切换的进度写盘原本只靠字幕同步循环（200ms 一拍）检测段号变化，
+                // 起播到写盘平均多等 ~100ms；而 UTTS 读侧的 mtime+size 缓存年龄上限
+                // 又依赖写盘新鲜度（12-27 已把 400→120ms）。这里 transition 即段起播
+                // 时刻，紧跟一次 report 把起播与写盘的间隔压到 0：report 内部有同段
+                // 去重，字幕循环下一拍 segNow==lastNowSpeak 会跳过，不会双写。
+                // 暂停态不写（与字幕循环同一扇门）。
+                if (!pause && isPlay()) {
+                    reportProgress(mediaIndex)
+                }
                 // syncToParagraph 路径也需要触发 AI 生图检查（正常播放走此路径）
                 if (mediaIndex > oldIndex) {
                     var advancedLen = 0
