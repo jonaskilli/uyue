@@ -46,6 +46,7 @@ import io.legado.app.utils.GSON
 import io.legado.app.utils.LogUtils
 import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.SubTitleUtils
+import io.legado.app.utils.buildMainHandler
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.observeEvent
 import io.legado.app.utils.postEvent
@@ -2099,6 +2100,17 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             // 12-15 复核：prev/next/seek 已改成「不清进度再 play」，但这里早退后
             // 没有循环在跑，文件会停在 playing=true ⇒ 读方要等 15 秒才收。
             io.legado.app.help.ReadProgressFile.clear()
+            // 12-26（用户实报：朗读时手动翻页，声音仍播旧页）：
+            // 合成超时 / 首回调超时走 clearTTS() 后实例被清空、ttsInitFinish=false，
+            // 而翻页跟随只会再调本函数 ⇒ 永远等不到 onInit，早期旧队列也没人 stop。
+            // 实例为 null 说明没人会再把它建回来，这里主动在主线程重建（已有实例在
+            // 初始化中则不重复建，等它自己的 onInit 回来即可）；就绪后 onInit 的
+            // pendingPlay 分支会补调本函数，从新落点重建队列并停掉旧页声音。
+            if (textToSpeech == null) {
+                buildMainHandler().post {
+                    if (textToSpeech == null) initTts()
+                }
+            }
             return
         }
         pendingPlay = false
@@ -2567,7 +2579,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             startBgm()
         }
         kotlin.runCatching {
-            if (pageChanged) {
+            // 12-26：引擎实例被超时清掉时不能走 exoPlayer 快路径——那条路只把
+            // 旧队列续播、不重建引擎，后续翻页又会撞回 play() 早退。有未就绪引擎
+            // 就整条交给 play()（必要时重建并重建队列）。
+            if (pageChanged || !ttsInitFinish) {
                 play()
             } else {
                 if (exoPlayer.playbackState == Player.STATE_READY) {
