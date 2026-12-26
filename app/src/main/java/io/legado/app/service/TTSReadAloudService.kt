@@ -1201,9 +1201,13 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
      *   ④ 还是同一本书；
      *   ⑤ 章没被离开：当前章要求段号没被播放位置越过（`index >= nowSpeak`），
      *      跨章备货要求目标章仍在预下载窗口 [cur+1, cur+audioPreDownloadNum] 内。
+     *      换章窗口里 nowSpeak 还是旧章的段号，此时按段表是否已跟上判：
+     *      段表未跟上（isContentListStale）就不拿旧 nowSpeak 比新章段号，放行补做
+     *      （12-26 第89章第5段真机：旧章 nowSpeak=74 判 5>=74 为假，被掐那笔
+     *      直接放弃，拖到播放走到该段才现场合成，空窗 35 秒）。
      *
-     * ⚠️ 判据里**不要**用 `landedPlaySeq`／`isContentListStale`：前者同章重播也会换号，
-     * 后者切章窗口内恒为 true，两个都会误判（见 play() 里 inFlightForNow 的现成用法）。
+     * ⚠️ 判据里**不要**用 `landedPlaySeq`／`isContentListStale` 做「已离开」的否决：
+     * 前者同章重播也会换号；后者切章窗口内恒为 true，只用来识别「nowSpeak 不可用」。
      */
     private fun stillWorthSynthesizing(index: Int, chapterIdx: Int?, bookUrl: String): Boolean {
         if (!isRun) return false
@@ -1218,6 +1222,10 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
             val limit = AppConfig.audioPreDownloadNum.coerceAtLeast(0)
             return ch in (cur + 1)..(cur + limit)
         }
+        // 换章窗口内段表还是旧章，nowSpeak 也是旧章段号：拿它比新章 index 会恒假
+        // ⇒ 被换章 stop 掐掉的那笔被当成「已播放过」直接放弃。此时段表未跟上就
+        // 放行补做（仍受 immediateRetryLimit 限制），不把活留到播放该段时现场合成。
+        if (isContentListStale()) return true
         return index < 0 || index >= nowSpeak
     }
 
