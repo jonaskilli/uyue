@@ -113,6 +113,9 @@ abstract class HorizontalPageDelegate(readView: ReadView) : PageDelegate(readVie
     }
 
     override fun abortAnim() {
+        // 中断前是否正处于交互中：拖拽时 scroller 是空闲的（isFinished=true），
+        // 但 isRunning 仍为 true、屏幕上正画着被拖到一半的翻页帧。
+        val animating = isRunning || !scroller.isFinished
         isStarted = false
         isMoved = false
         isRunning = false
@@ -125,6 +128,12 @@ abstract class HorizontalPageDelegate(readView: ReadView) : PageDelegate(readVie
             readView.invalidate()
         } else {
             readView.isAbortAnim = false
+            // 拖拽进行中被别的识别接管（上滑进朗读面板、顶部下滑、朗读面板上下滑等
+            // 都会调 abortAnim）：此时 scroller 早已空闲，但画面上还留着拖到一半的
+            // 半页帧。不重绘的话这一帧会一直停在屏幕上 = 覆盖翻页「卡在中间」。
+            if (animating) {
+                readView.invalidate()
+            }
         }
     }
 
