@@ -268,11 +268,19 @@ class ReadView(context: Context, attrs: AttributeSet) :
                 if (isMove) {
                     longPressed = false
                     removeCallbacks(longPressRunnable)
+                    // 12-26：翻页拖拽一旦成立（横向位移过阈值，画面上已画出半页帧），
+                    // 就不再让上下滑手势接管。横向滑与上滑角度接近，正常速度横滑时
+                    // 手指略斜就会被判成上滑、抢走事件并调 abortAnim——页帧停在半页。
+                    // 手势方向以「先成立的那个」为准：已开始翻页就继续翻页，已开始
+                    // 上滑/下滑就继续原手势。
+                    val pageDragging = pageDelegate?.let {
+                        it is HorizontalPageDelegate && it.isMoved
+                    } == true
                     //朗读界面已弹出时，穿透到阅读页的触摸接管为朗读手势。
                     //必须排在原上下滑手势之前，否则上滑会重复弹出朗读界面。
                     //限定 !isScroll：上下滚动模式下纵向滑动即滚动正文，
                     //与上下滑手势同义会互相冲突（与原生 bottomSwipeUp / topSwipeDown 保持一致）。
-                    if (!isScroll && !isTextSelected && readAloudPanelShowing) {
+                    if (!pageDragging && !isScroll && !isTextSelected && readAloudPanelShowing) {
                         if (!readAloudPanelSwipeUp && !readAloudPanelSwipeDown
                             && event.y < startY - bottomSwipeSlop
                             && isVerticalGesture(absX, absY)
@@ -294,7 +302,8 @@ class ReadView(context: Context, attrs: AttributeSet) :
                     }
                     //非滚动、非仿真翻页模式下，从屏幕下半部分（竖直中线以下）任意位置向上滑动进入朗读界面
                     //仿真模式灵敏度高，上滑阈值前已画出页角预览，再弹朗读面板观感割裂，故在该模式下禁用
-                    if (!isScroll
+                    if (!pageDragging
+                        && !isScroll
                         && ReadBook.pageAnim() != PageAnim.simulationPageAnim
                         && !isTextSelected
                         && !bottomSwipeUp
@@ -309,7 +318,8 @@ class ReadView(context: Context, attrs: AttributeSet) :
                     if (bottomSwipeUp) return true
                     //非滚动翻页模式下，从屏幕上半部分（排除顶部10%，避免与下拉状态栏冲突）任意位置向下滑动停止朗读
                     //手势总开关（readAloudImageInReadPage）关闭时，不识别该手势，让触摸正常落到翻页/其它操作
-                    if (!isScroll
+                    if (!pageDragging
+                        && !isScroll
                         && !isTextSelected
                         && !topSwipeDown
                         && !bottomSwipeUp
