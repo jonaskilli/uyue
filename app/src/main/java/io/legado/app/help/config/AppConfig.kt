@@ -1243,21 +1243,34 @@ object AppConfig : SharedPreferences.OnSharedPreferenceChangeListener {
      */
     fun notifyUtssClearSynthCache() {
         val startedAt = System.currentTimeMillis()
-        // 12-26 改：**只发握手信号，不再跨 App 删共享 synth-cache 目录**。
-        // 12-26 起 UTTS 的分笔 .raw 已迁它自己的私有 cacheDir（/data f2fs），
-        // 本 App 删不到，也**不需要删**——旧共享目录只是 12-23~12-26 的历史遗留，
-        // UTTS 收到握手后会自己：清私有池 + 扫尾删遗留共享目录 + 清旧 segmap，
-        // 全在 UTTS 进程内做，毫秒级。这里若再去 /sdcard 删几千个文件只会白等几十秒
-        // （FUSE 删一个 4~9ms，用户 12-26 10:50 实报清空卡很久就是这条路）。
-        // 新 UTTS 未装时握手没人消费，缓存只多留旧音频，不影响正确性。
+        val now = startedAt
+        // 12-27 改：**同步写缓存代次信号**，不删 UTTS 私有缓存、不删 segmap、不等 UTTS 回执。
+        //   · UTTS 分笔 .raw 在它私有 cacheDir（/data f2fs），本 App 删不到；
+        //   · U阅 自己的 systemTTS wav 已在本函数之前删完（f2fs，毫秒级）；
+        //   · 这里同步写 `synth_cache_generation`（新版 UTTS 读它切代次：新缓存键带新代次，
+        //     旧条目立刻不命中，后台再删旧文件）；同时写旧 `.clear_synth_cache` 兼容旧 UTTS；
+        //   · 清空立刻返回，不等待 UTTS 清文件，也不依赖 UTTS 是否在后台运行——
+        //     下一笔合成入口 UTTS 会读到新代次，立刻按新缓存键重新合成。
+        // segmap 由 UTTS 切代次后的后台任务按 mtime 清理，U阅 不碰（/sdcard FUSE 删得慢）。
         runCatching {
             val dir = File(io.legado.app.help.EngineDataDir.baseDir())
             if (!dir.exists()) dir.mkdirs()
-            File(dir, ".clear_synth_cache").writeText(System.currentTimeMillis().toString())
+            writeAtomic(File(dir, "synth_cache_generation"), now.toString())
+            writeAtomic(File(dir, ".clear_synth_cache"), now.toString())
         }.onSuccess {
-            AppLog.put("UTTS清空信号: 握手已写入，耗时 ${System.currentTimeMillis() - startedAt}ms")
+            AppLog.put("UTTS清空信号: 代次已写入 ts=$now，耗时 ${System.currentTimeMillis() - startedAt}ms")
         }.onFailure {
-            AppLog.put("UTTS清空信号: 握手写入失败 ${it.localizedMessage}")
+            AppLog.put("UTTS清空信号: 代次写入失败 ${it.localizedMessage}")
+        }
+    }
+
+    /** 12-27：先写临时文件再原子改名，避免 UTTS 读到写了一半的时间戳。 */
+    private fun writeAtomic(target: File, text: String) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(target)) {
+            target.writeText(text)
+            tmp.delete()
         }
     }
 
