@@ -579,19 +579,6 @@ class ReadAloudDialog : BaseDialogFragment(R.layout.dialog_read_aloud),
                     dismiss()
                     return true
                 }
-                //半屏（底部控制面板）模式：中底部大拇指下滑同样收起面板，
-                //与全屏下滑、上半屏穿透区下滑统一为「上滑出、下滑收」。
-                //排除封面与拖动条起手，避免调进度/语速时误关。
-                if (!isFullscreen
-                    && startY > window.decorView.height * 0.1f
-                    && dy > touchSlop * 3
-                    && dy > abs(dx)
-                    && !isInGestureExcludeZone(startX, startY)
-                ) {
-                    gestureHandled = true
-                    dismiss()
-                    return true
-                }
                 // 明显横向 → 切换朗读界面模式。
                 // 阈值取 4 倍 slop 并要求明显横向，避免误伤点击与斜向滚动；
                 // 封面（左右滑切图）与拖动条（调语速/定时/进度）区域内不触发。
