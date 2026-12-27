@@ -1363,6 +1363,8 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                 var isCancelled = false
                 // 12-23（用户令）：这一笔已经「立刻补做」过几次（见下方循环与 stillWorthSynthesizing）
                 var quickRetried = 0
+                // 12-27：提交这一笔时的中断代次，用来分辨「这次失败是不是 play() 主动掐的」
+                val genAtSubmit = abortGeneration
                 try {
                     // ===== 12-23（用户令）：没成功就**立刻**重试，别等到播放该段才现场合成 =====
                     //
@@ -1374,6 +1376,9 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                     // 「读到这里卡一下、现合一段」。现在失败（含被掐）当场补做
                     // [immediateRetryLimit] 次，只在这一段/这一章仍值得做时才补
                     //（判据见 [stillWorthSynthesizing]，用户已经翻走就不硬做）。
+                    //
+                    // 12-27 收窄：被 play() 主动掐掉的**跨章预取**（PRELOAD_）不再补做，
+                    // 见下方 abortedPreload 注释；主播放链的段仍照旧当场补做。
                     //
                     // ⚠️ 重试**必须在持有者内部**跑：期间 inFlightSyntheses 一直挂着同一个
                     // mine、也不写 canceledAt，现有去重表/等待方/缓存键口径全部不变。
@@ -1397,7 +1402,22 @@ class TTSReadAloudService : BaseReadAloudService(), TextToSpeech.OnInitListener,
                             null
                         }
                         if (result != null) break
-                        if (quickRetried < immediateRetryLimit &&
+                        // 12-27：被 play()/stop() 主动掐掉（abortGeneration 已变）的
+                        // **跨章预取**，不再走「立刻补做」。它会重排回 UTTS 那条串行
+                        // 队列的末尾，既堵住后续段，又让自己成功落盘的行晚于后续段
+                        // 几十秒出现在日志页（12-27 13:24 第 8 章 35/38 vs 56；
+                        // 当时播放还在第 6 章，35/38 直到 13:25:38/44 才成，而播放
+                        // 13:28 才走到第 8 章，补做换不来听感收益）。
+                        // 播放真走到那一章时，主循环 for (i in nowSpeak until endIndex)
+                        // 会按段序滚动补，不会漏。
+                        //
+                        // 放行条件仍保留两类：① 没被主动掐（真实合成失败/引擎超时，
+                        // 12-23「读到这里不现场合成」那条成果不动）；② 主播放链
+                        // 的段（非 PRELOAD_），马上就要念，照旧当场补做。
+                        val abortedPreload = utteranceId.startsWith(PRELOAD_UTTERANCE_PREFIX) &&
+                            abortGeneration != genAtSubmit
+                        if (!abortedPreload &&
+                            quickRetried < immediateRetryLimit &&
                             stillWorthSynthesizing(index, synthChapterIdx, bookUrlAtEntry)
                         ) {
                             quickRetried++
