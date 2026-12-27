@@ -5,6 +5,7 @@ import io.legado.app.ui.book.read.page.ReadView
 import io.legado.app.ui.book.read.page.entities.PageDirection
 import io.legado.app.utils.canvasrecorder.CanvasRecorderFactory
 import io.legado.app.utils.screenshot
+import kotlin.math.abs
 
 abstract class HorizontalPageDelegate(readView: ReadView) : PageDelegate(readView) {
 
@@ -89,7 +90,14 @@ abstract class HorizontalPageDelegate(readView: ReadView) : PageDelegate(readVie
             //起点落在屏幕顶部 10% 内时不翻页：该区域让给下拉状态栏，避免误触。
             //注意只能在这里（!isMoved 分支）判定：一旦翻页开始，startY 会被
             //setStartPoint 重置为当前触点，届时再判定会误伤正在进行的翻页。
-            isMoved = distance > slopSquare && startY >= viewHeight * 0.1f
+            //必须横向主导才算翻页拖拽：原先只算欧氏距离、不分方向，纯竖滑
+            //第一帧也会点亮 isMoved，使 ReadView 的 pageDragging 为真并自第 2 帧
+            //起吞掉中底部上滑/下滑手势，ACTION_UP 还会被误当翻页收尾。
+            //加横向主导后竖滑不进入翻页，横滑（含略斜）照常成立，12-26 的
+            //「翻页已成立就不被上下滑抢走」锁继续生效。
+            isMoved = distance > slopSquare
+                    && abs(deltaX) >= abs(deltaY)
+                    && startY >= viewHeight * 0.1f
             if (isMoved) {
                 if (sumX - startX > 0) {
                     //如果上一页不存在
